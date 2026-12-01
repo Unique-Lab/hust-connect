@@ -5,18 +5,22 @@
 package hustauth
 
 import (
-	"bufio"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
-	"os"
 	"os/exec"
-	"syscall"
+	"strings"
 
 	"github.com/HIkaede/hust-connect/internal/core/authchallenge"
+	"github.com/chromedp/cdproto/browser"
+	"github.com/chromedp/cdproto/cdp"
+	"github.com/chromedp/cdproto/fetch"
+	"github.com/chromedp/cdproto/inspector"
+	"github.com/chromedp/cdproto/network"
+	"github.com/chromedp/cdproto/page"
+	"github.com/chromedp/chromedp"
 )
 
 func findOAuth2Browser() string {
@@ -38,7 +42,7 @@ func (h *handler) browserOAuth2(ctx context.Context, challenge authchallenge.Ext
 	return authchallenge.ExternalLoginResponse{CallbackURL: callback}, err
 }
 
-func captureOAuth2Callback(ctx context.Context, executable string, challenge authchallenge.ExternalLoginChallenge, extraArgs ...string) (string, error) {
+func captureOAuth2Callback(ctx context.Context, executable string, challenge authchallenge.ExternalLoginChallenge, extraOptions ...chromedp.ExecAllocatorOption) (string, error) {
 	login, err := url.Parse(challenge.LoginURL)
 	if err != nil || login.Scheme != "https" || login.Hostname() == "" || login.User != nil {
 		return "", errors.New("the gateway did not supply a valid HTTPS login URL")
@@ -48,199 +52,111 @@ func captureOAuth2Callback(ctx context.Context, executable string, challenge aut
 		return "", errors.New("the gateway did not supply a valid HTTPS callback endpoint")
 	}
 
-	profile, err := os.MkdirTemp("", "hust-connect-browser-*")
-	if err != nil {
-		return "", fmt.Errorf("create temporary browser profile: %w", err)
+	options := []chromedp.ExecAllocatorOption{
+		chromedp.ExecPath(executable),
+		chromedp.Flag("remote-debugging-pipe", true),
+		chromedp.Flag("no-startup-window", true),
+		chromedp.Flag("no-first-run", true),
+		chromedp.Flag("no-default-browser-check", true),
+		chromedp.Flag("disable-background-networking", true),
+		chromedp.Flag("disable-breakpad", true),
+		chromedp.Flag("disable-crash-reporter", true),
+		chromedp.Flag("no-sandbox", false),
 	}
-	defer os.RemoveAll(profile)
+	allocator, stopAllocator := chromedp.NewExecAllocator(ctx, append(options, extraOptions...)...)
+	defer stopAllocator()
+	browserCtx, closeBrowser := chromedp.NewContext(allocator)
+	defer closeBrowser()
+	if _, err := chromedp.CallBrowser(browserCtx, browser.GetVersion, cdp.Empty{}); err != nil {
+		return "", fmt.Errorf("start authorization browser: %w", err)
+	}
+	tab, closeTab := chromedp.NewContext(browserCtx, chromedp.WithNewBrowserContext())
+	defer closeTab()
+	return captureAuthorization(tab, challenge, callback.EscapedPath())
+}
 
-	browserRead, send, err := os.Pipe()
+func captureAuthorization(tab context.Context, challenge authchallenge.ExternalLoginChallenge, path string) (string, error) {
+	tree, err := chromedp.Call(tab, page.GetFrameTree, cdp.Empty{})
 	if err != nil {
-		return "", fmt.Errorf("create DevTools pipe: %w", err)
+		return "", errors.New("could not open the authorization window")
 	}
-	defer send.Close()
-	defer browserRead.Close()
-	receive, browserWrite, err := os.Pipe()
-	if err != nil {
-		return "", fmt.Errorf("create DevTools pipe: %w", err)
-	}
-	defer receive.Close()
-	defer browserWrite.Close()
+	mainFrame := tree.FrameTree.Frame.ID
+	ctx, cancel := context.WithCancelCause(tab)
+	defer cancel(nil)
 
-	args := []string{
-		"--user-data-dir=" + profile, "--remote-debugging-pipe", "--no-startup-window",
-		"--no-first-run", "--no-default-browser-check", "--disable-background-networking",
-		"--disable-breakpad", "--disable-crash-reporter",
+	requests := make(chan *fetch.EventRequestPaused, 16)
+	windowClosed := errors.New("the authorization window closed before login finished")
+	if err := chromedp.Listen(ctx, func(event any) {
+		switch event := event.(type) {
+		case *fetch.EventRequestPaused:
+			select {
+			case requests <- event:
+			default:
+				cancel(errors.New("too many browser authorization requests"))
+			}
+		case *inspector.EventDetached, *inspector.EventTargetCrashed:
+			cancel(windowClosed)
+		}
+	}); err != nil {
+		return "", windowClosed
 	}
-	cmd := exec.CommandContext(ctx, executable, append(args, extraArgs...)...)
-	cmd.ExtraFiles = []*os.File{browserRead, browserWrite}
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
-	if err := cmd.Start(); err != nil {
-		return "", fmt.Errorf("start browser: %w", err)
+	detached, err := chromedp.Detached(tab)
+	if err != nil {
+		return "", windowClosed
 	}
-	defer func() {
-		_ = cmd.Cancel()
-		_ = cmd.Wait()
+	escapedPath := strings.NewReplacer(`\`, `\\`, "*", `\*`, "?", `\?`).Replace(path)
+	if _, err := chromedp.Call(ctx, fetch.Enable, fetch.EnableParams{Patterns: []*fetch.RequestPattern{{
+		URLPattern:   "https://*" + escapedPath + "*",
+		ResourceType: network.ResourceTypeDocument,
+		RequestStage: fetch.RequestStageRequest,
+	}}}); err != nil {
+		return "", errors.New("could not enable browser authorization interception")
+	}
+
+	// Navigation can wait for an intercepted redirect before returning.
+	navigation := make(chan error, 1)
+	go func() {
+		result, err := chromedp.Call(ctx, page.Navigate, page.NavigateParams{URL: challenge.LoginURL})
+		if err == nil && result.ErrorText != "" {
+			err = errors.New("the browser could not open the school login page")
+		}
+		navigation <- err
 	}()
-	_ = browserRead.Close()
-	_ = browserWrite.Close()
-	stopIO := context.AfterFunc(ctx, func() {
-		_ = receive.Close()
-		_ = send.Close()
-	})
-	defer stopIO()
-
-	cdp := devToolsPipe{send: send, receive: bufio.NewReader(receive)}
-	return cdp.authorize(challenge, callback.EscapedPath())
-}
-
-type devToolsPipe struct {
-	send    *os.File
-	receive *bufio.Reader
-	id      int
-	session string
-}
-
-type devToolsMessage struct {
-	ID        int             `json:"id"`
-	Method    string          `json:"method"`
-	SessionID string          `json:"sessionId"`
-	Error     json.RawMessage `json:"error"`
-	Result    json.RawMessage `json:"result"`
-	Params    json.RawMessage `json:"params"`
-}
-
-type devToolsParams map[string]any
-
-func (p *devToolsPipe) command(method string, params devToolsParams) (int, error) {
-	p.id++
-	command := devToolsParams{"id": p.id, "method": method, "params": params}
-	if p.session != "" {
-		command["sessionId"] = p.session
-	}
-	data, err := json.Marshal(command)
-	if err == nil {
-		_, err = p.send.Write(append(data, 0))
-	}
-	if err != nil {
-		return 0, fmt.Errorf("could not send browser command %s", method)
-	}
-	return p.id, nil
-}
-
-func (p *devToolsPipe) read() (devToolsMessage, error) {
-	data, err := p.receive.ReadBytes(0)
-	if err != nil {
-		return devToolsMessage{}, errors.New("browser closed before authorization finished (or could not start)")
-	}
-	var msg devToolsMessage
-	if err := json.Unmarshal(data[:len(data)-1], &msg); err != nil {
-		return devToolsMessage{}, errors.New("invalid DevTools pipe response")
-	}
-	return msg, nil
-}
-
-func (p *devToolsPipe) call(method string, params devToolsParams, result any) error {
-	id, err := p.command(method, params)
-	if err != nil {
-		return err
-	}
 	for {
-		msg, err := p.read()
-		if err != nil {
-			return err
-		}
-		if msg.ID != id {
-			continue
-		}
-		if len(msg.Error) != 0 || (result != nil && json.Unmarshal(msg.Result, result) != nil) {
-			return fmt.Errorf("browser command %s failed", method)
-		}
-		return nil
-	}
-}
-
-func (p *devToolsPipe) authorize(challenge authchallenge.ExternalLoginChallenge, path string) (string, error) {
-	var privateContext struct{ BrowserContextID string }
-	if err := p.call("Target.createBrowserContext", devToolsParams{"disposeOnDetach": true}, &privateContext); err != nil {
-		return "", err
-	}
-	var tab struct{ TargetID string }
-	if err := p.call("Target.createTarget", devToolsParams{
-		"url": "about:blank", "browserContextId": privateContext.BrowserContextID, "newWindow": true,
-	}, &tab); err != nil {
-		return "", err
-	}
-	var attached struct{ SessionID string }
-	if err := p.call("Target.attachToTarget", devToolsParams{"targetId": tab.TargetID, "flatten": true}, &attached); err != nil {
-		return "", err
-	}
-	p.session = attached.SessionID
-
-	var page struct {
-		FrameTree struct {
-			Frame struct{ ID string }
-		}
-	}
-	if err := p.call("Page.getFrameTree", nil, &page); err != nil {
-		return "", err
-	}
-	if err := p.call("Fetch.enable", devToolsParams{"patterns": []devToolsParams{
-		{"urlPattern": "https://*" + path + "*", "resourceType": "Document", "requestStage": "Request"},
-	}}, nil); err != nil {
-		return "", err
-	}
-	navigation, err := p.command("Page.navigate", devToolsParams{"url": challenge.LoginURL})
-	if err != nil {
-		return "", err
-	}
-	for {
-		msg, err := p.read()
-		if err != nil {
-			return "", err
-		}
-		if msg.Method == "Target.detachedFromTarget" || msg.Method == "Inspector.detached" || msg.Method == "Inspector.targetCrashed" {
-			return "", errors.New("the authorization window closed before login finished")
-		}
-		if len(msg.Error) != 0 {
-			return "", errors.New("browser could not navigate or handle an authorization request")
-		}
-		if msg.ID == navigation {
-			var result struct{ ErrorText string }
-			if json.Unmarshal(msg.Result, &result) != nil || result.ErrorText != "" {
+		select {
+		case <-ctx.Done():
+			return "", context.Cause(ctx)
+		case <-detached:
+			return "", windowClosed
+		case err := <-navigation:
+			if err != nil {
+				if cause := context.Cause(ctx); cause != nil {
+					return "", cause
+				}
 				return "", errors.New("the browser could not open the school login page")
 			}
-		}
-		if msg.Method != "Fetch.requestPaused" || msg.SessionID != p.session {
-			continue
-		}
-		var paused struct {
-			RequestID string
-			FrameID   string
-			Request   struct{ URL, Method string }
-		}
-		if err := json.Unmarshal(msg.Params, &paused); err != nil {
-			return "", errors.New("invalid browser authorization request")
-		}
-		params := devToolsParams{"requestId": paused.RequestID}
-		if !authchallenge.MatchesOAuth2Callback(paused.Request.URL, challenge.CallbackURL) {
-			if _, err := p.command("Fetch.continueRequest", params); err != nil {
+			navigation = nil
+		case paused := <-requests:
+			raw := paused.Request.URL
+			if !authchallenge.MatchesOAuth2Callback(raw, challenge.CallbackURL) {
+				if _, err := chromedp.Call(ctx, fetch.ContinueRequest, fetch.ContinueRequestParams{RequestID: paused.RequestID}); err != nil {
+					return "", errors.New("could not continue a browser authorization request")
+				}
+				continue
+			}
+			// The aTrust session must be the first client to redeem the code.
+			if _, err := chromedp.Call(ctx, fetch.FailRequest, fetch.FailRequestParams{
+				RequestID: paused.RequestID, ErrorReason: network.ErrorReasonAborted,
+			}); err != nil {
+				return "", errors.New("could not stop the browser from sending the authorization callback")
+			}
+			if paused.FrameID != mainFrame || paused.Request.Method != http.MethodGet {
+				return "", errors.New("the school callback was not a top-level HTTPS GET navigation")
+			}
+			if err := authchallenge.ValidateOAuth2Callback(raw, challenge.CallbackURL); err != nil {
 				return "", err
 			}
-			continue
+			return raw, nil
 		}
-
-		params["errorReason"] = "Aborted"
-		if err := p.call("Fetch.failRequest", params, nil); err != nil {
-			return "", err
-		}
-		if paused.FrameID != page.FrameTree.Frame.ID || paused.Request.Method != http.MethodGet {
-			return "", errors.New("the school callback was not a top-level HTTPS GET navigation")
-		}
-		if err := authchallenge.ValidateOAuth2Callback(paused.Request.URL, challenge.CallbackURL); err != nil {
-			return "", err
-		}
-		return paused.Request.URL, nil
 	}
 }

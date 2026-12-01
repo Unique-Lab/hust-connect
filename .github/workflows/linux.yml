@@ -33,6 +33,10 @@ jobs:
       - run: go build ./cmd/hust-connect
       - run: go test ./...
       - run: go test -race ./...
+      - name: Check Chrome OAuth callback
+        env:
+          HUST_CONNECT_TEST_BROWSER: '1'
+        run: go test -race ./internal/hustauth -run '^TestBrowserOAuth2Handoff$'
       - run: |
           go list -deps -f '{{with .Module}}{{.Path}}{{end}}' ./cmd/hust-connect > "$RUNNER_TEMP/hust-connect-deps"
           if grep -Fxi 'github.com/mythologyli/zju-connect' "$RUNNER_TEMP/hust-connect-deps"; then

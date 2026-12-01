@@ -8,6 +8,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -17,6 +18,7 @@ import (
 	"time"
 
 	"github.com/HIkaede/hust-connect/internal/core/authchallenge"
+	"github.com/chromedp/chromedp"
 )
 
 func TestBrowserOAuth2Handoff(t *testing.T) {
@@ -50,6 +52,9 @@ func TestBrowserOAuth2Handoff(t *testing.T) {
 			http.Redirect(w, r, path+"?"+query, http.StatusFound)
 		case "/deny":
 			http.Redirect(w, r, path+"?error=access_denied&state=mock", http.StatusFound)
+		case "/iframe":
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = io.WriteString(w, `<iframe src="`+path+`?code=iframe"></iframe>`)
 		case path:
 			callbackHits.Add(1)
 			w.WriteHeader(http.StatusNoContent)
@@ -62,9 +67,12 @@ func TestBrowserOAuth2Handoff(t *testing.T) {
 	defer cancel()
 	fingerprint := sha256.Sum256(gateway.Certificate().RawSubjectPublicKeyInfo)
 	// Trust only the fixture certificate. Both httptest servers use the same certificate.
-	args := []string{"--headless", "--ignore-certificate-errors-spki-list=" + base64.StdEncoding.EncodeToString(fingerprint[:])}
+	options := []chromedp.ExecAllocatorOption{
+		chromedp.Flag("headless", true),
+		chromedp.Flag("ignore-certificate-errors-spki-list", base64.StdEncoding.EncodeToString(fingerprint[:])),
+	}
 	challenge := authchallenge.ExternalLoginChallenge{Kind: authchallenge.ExternalLoginOAuth2, LoginURL: gateway.URL + "/login", CallbackURL: gateway.URL + path}
-	callback, err := captureOAuth2Callback(ctx, browser, challenge, args...)
+	callback, err := captureOAuth2Callback(ctx, browser, challenge, options...)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -76,8 +84,12 @@ func TestBrowserOAuth2Handoff(t *testing.T) {
 	}
 
 	challenge.LoginURL = gateway.URL + "/deny"
-	if callback, err := captureOAuth2Callback(ctx, browser, challenge, args...); callback != "" || err == nil || err.Error() != "the school declined OAuth2 authorization; restart login" {
+	if callback, err := captureOAuth2Callback(ctx, browser, challenge, options...); callback != "" || err == nil || err.Error() != "the school declined OAuth2 authorization; restart login" {
 		t.Fatalf("denial: callback = %q, err = %v", callback, err)
+	}
+	challenge.LoginURL = gateway.URL + "/iframe"
+	if callback, err := captureOAuth2Callback(ctx, browser, challenge, options...); callback != "" || err == nil || err.Error() != "the school callback was not a top-level HTTPS GET navigation" {
+		t.Fatalf("subframe: callback = %q, err = %v", callback, err)
 	}
 	if got := callbackHits.Load(); got != 0 {
 		t.Fatalf("browser sent %d callbacks to the gateway", got)
