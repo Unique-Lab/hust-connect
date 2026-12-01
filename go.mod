@@ -11,7 +11,7 @@ require (
 	github.com/boombuler/barcode v1.1.0
 	github.com/patrickmn/go-cache v2.1.0+incompatible
 	github.com/pquerna/otp v1.5.0
-	github.com/things-go/go-socks5 v0.1.1
+	github.com/things-go/go-socks5 v0.1.4
 	gvisor.dev/gvisor v0.0.0-20261201024737-dc196e533fb0
 )
 
