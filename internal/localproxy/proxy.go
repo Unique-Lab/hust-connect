@@ -52,6 +52,7 @@ func (l *Listeners) Serve(ctx context.Context, dial DialContext) error {
 	transport.Proxy = nil
 	transport.DialContext = dial
 	transport.MaxConnsPerHost = 50
+	transport.MaxIdleConnsPerHost = 10
 	transport.ResponseHeaderTimeout = 30 * time.Second
 	defer transport.CloseIdleConnections()
 
@@ -128,7 +129,11 @@ func serveSOCKS(ctx context.Context, listener net.Listener, dial DialContext) er
 			if err != nil {
 				return nil, err
 			}
-			return &socksConn{Conn: conn, stop: context.AfterFunc(ctx, func() { _ = conn.Close() })}, nil
+			stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+			if tcp, ok := conn.(*net.TCPConn); ok {
+				return &socksTCPConn{TCPConn: tcp, stop: stop}, nil
+			}
+			return &socksConn{Conn: conn, stop: stop}, nil
 		}),
 	)
 	for {
@@ -149,6 +154,17 @@ func serveSOCKS(ctx context.Context, listener net.Listener, dial DialContext) er
 type socksConn struct {
 	net.Conn
 	stop func() bool
+}
+
+// Embedding TCPConn preserves its ReaderFrom and WriterTo fast paths.
+type socksTCPConn struct {
+	*net.TCPConn
+	stop func() bool
+}
+
+func (c *socksTCPConn) Close() error {
+	c.stop()
+	return c.TCPConn.Close()
 }
 
 func (c *socksConn) Close() error {

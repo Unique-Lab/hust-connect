@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -96,6 +97,74 @@ func TestProxiesUseCoreDialer(t *testing.T) {
 			t.Fatalf("CONNECT after cancellation = %v", err)
 		}
 	})
+}
+
+func TestHTTPProxyReusesConcurrentUpstreamConnections(t *testing.T) {
+	const requests = 8
+	arrived := make(chan struct{}, requests)
+	release := map[string]chan struct{}{"/1": make(chan struct{}), "/2": make(chan struct{})}
+	upstream := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		arrived <- struct{}{}
+		select {
+		case <-r.Context().Done():
+		case <-release[r.URL.Path]:
+		}
+	}))
+	defer upstream.Close()
+
+	listeners, err := Listen("127.0.0.1:0", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listeners.Close()
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	var dials atomic.Int32
+	go func() {
+		done <- listeners.Serve(ctx, func(ctx context.Context, network, _ string) (net.Conn, error) {
+			dials.Add(1)
+			return (&net.Dialer{}).DialContext(ctx, network, upstream.Listener.Addr().String())
+		})
+	}()
+	defer func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	}()
+	transport := &http.Transport{Proxy: http.ProxyURL(&url.URL{Scheme: "http", Host: listeners.http.Addr().String()})}
+	defer transport.CloseIdleConnections()
+	client := &http.Client{Transport: transport, Timeout: 5 * time.Second}
+	for _, path := range []string{"/1", "/2"} {
+		errs := make(chan error, requests)
+		for range requests {
+			go func() {
+				resp, err := client.Get("http://reuse.test" + path)
+				if err == nil {
+					_, err = io.Copy(io.Discard, resp.Body)
+					resp.Body.Close()
+				}
+				errs <- err
+			}()
+		}
+		timeout := time.After(4 * time.Second)
+		for range requests {
+			select {
+			case <-arrived:
+			case <-timeout:
+				t.Fatal("requests did not reach the upstream concurrently")
+			}
+		}
+		close(release[path])
+		for range requests {
+			if err := <-errs; err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if got := dials.Load(); got != requests {
+		t.Fatalf("upstream dials = %d, want %d across both waves", got, requests)
+	}
 }
 
 func assertBody(t *testing.T, response *http.Response, want string) {
