@@ -4,7 +4,7 @@
 
 ## 构建
 
-需要 Go 1.25.6 或更高版本。CI 使用 Go 1.25.6。首版构建和发布目标为 Linux amd64。
+需要 Go 1.27.4 或更高版本。CI 使用 Go 1.27.4。首版构建和发布目标为 Linux amd64。
 
 ```sh
 GOWORK=off go build ./cmd/hust-connect
@@ -46,7 +46,7 @@ HUST_CONNECT_TEST_BROWSER=1 GOWORK=off go test -race -run '^TestBrowserOAuth2Han
 
 浏览器测试使用 Chrome 或 Chromium 和本地模拟网关。真实登录和 VPN 路由验收需要华科账户以及可访问的校园资源。
 
-在干净的版本标签检出中运行 `./scripts/release.sh v0.1.0`。脚本在 `dist/` 生成 Linux amd64 二进制压缩包、同一提交的完整源码压缩包和 SHA-256 校验文件。执行 `go version -m ./hust-connect` 可查看二进制的源码提交。在源码压缩包中可用 Go 1.25.6 运行 `GOWORK=off GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags '-X main.version=v0.1.0' ./cmd/hust-connect` 重新构建。GitHub Actions 在版本标签通过 Linux 检查后将二进制和对应源码发布到同一个 Release。
+在干净的版本标签检出中运行 `./scripts/release.sh v0.1.0`。脚本在 `dist/` 生成 Linux amd64 二进制压缩包、同一提交的完整源码压缩包和 SHA-256 校验文件。执行 `go version -m ./hust-connect` 可查看二进制的源码提交。在源码压缩包中可用 Go 1.27.4 运行 `GOWORK=off GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags '-X main.version=v0.1.0' ./cmd/hust-connect` 重新构建。GitHub Actions 在版本标签通过 Linux 检查后将二进制和对应源码发布到同一个 Release。
 
 ## 来源与许可
 
