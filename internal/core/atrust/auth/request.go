@@ -82,13 +82,7 @@ func (s *Session) authConfigContext(ctx context.Context, mod, needTicket, refres
 	defer func(Body io.ReadCloser) {
 		_ = Body.Close()
 	}(resp.Body)
-	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
-		return 0, nil, fmt.Errorf("%w: authConfig HTTP %d", ErrSessionInvalid, resp.StatusCode)
-	}
-	if resp.StatusCode != http.StatusOK {
-		return 0, nil, fmt.Errorf("authConfig HTTP %d", resp.StatusCode)
-	}
-	body, err := io.ReadAll(resp.Body)
+	body, err := sessionResponseBody("authConfig", resp)
 	if err != nil {
 		return 0, nil, err
 	}
@@ -112,16 +106,18 @@ func (s *Session) authConfigContext(ctx context.Context, mod, needTicket, refres
 	if err != nil {
 		return 0, nil, err
 	}
-	if re.Code != nil && *re.Code != 0 {
-		if *re.Code == 10000004 || *re.Code == 75500002 {
-			return 0, nil, fmt.Errorf("%w: authConfig code %d", ErrSessionInvalid, *re.Code)
+	if re.Code != nil {
+		if err := sessionResponseCode("authConfig", *re.Code); err != nil {
+			return 0, nil, err
 		}
-		return 0, nil, fmt.Errorf("authConfig failed with code %d", *re.Code)
 	}
 	if refresh && (re.Code == nil || re.Data.IsLogin == nil) {
 		return 0, nil, fmt.Errorf("authConfig response missing code or isLogin")
 	}
-	if refresh && *re.Data.IsLogin != 1 {
+	if re.Data.IsLogin != nil && *re.Data.IsLogin != 0 && *re.Data.IsLogin != 1 {
+		return 0, nil, fmt.Errorf("authConfig returned invalid login state")
+	}
+	if refresh && *re.Data.IsLogin == 0 {
 		return 0, nil, ErrSessionInvalid
 	}
 	responseCSRFToken := re.Data.CSRF
@@ -145,7 +141,7 @@ func (s *Session) authConfigContext(ctx context.Context, mod, needTicket, refres
 	s.antiReplayRand = re.Data.AntiReplayRand
 	s.signKey = sangforSignatureKey(re.Data.AntiMITM)
 
-	isLogin := 0
+	isLogin := -1 // Missing is distinct from an explicit logged-out state.
 	if re.Data.IsLogin != nil {
 		isLogin = *re.Data.IsLogin
 	}
@@ -634,10 +630,13 @@ func (s *Session) onlineInfo() (string, error) {
 	defer func(Body io.ReadCloser) {
 		_ = Body.Close()
 	}(resp.Body)
-	body, _ := io.ReadAll(resp.Body)
+	body, err := sessionResponseBody("onlineInfo", resp)
+	if err != nil {
+		return "", err
+	}
 
 	var re struct {
-		Code int `json:"code"`
+		Code *int `json:"code"`
 		Data struct {
 			Username string `json:"username"`
 		}
@@ -648,11 +647,15 @@ func (s *Session) onlineInfo() (string, error) {
 		return "", err
 	}
 
-	if re.Code != 0 {
-		log.Printf("onlineInfo failed with code %d", re.Code)
-		return "", fmt.Errorf("onlineInfo failed with code %d", re.Code)
+	if re.Code == nil {
+		return "", fmt.Errorf("onlineInfo response missing code")
 	}
-
+	if err := sessionResponseCode("onlineInfo", *re.Code); err != nil {
+		return "", err
+	}
+	if re.Data.Username == "" {
+		return "", fmt.Errorf("onlineInfo response missing username")
+	}
 	return re.Data.Username, nil
 }
 
@@ -685,9 +688,49 @@ func (s *Session) ClientResource() ([]byte, error) {
 	defer func(Body io.ReadCloser) {
 		_ = Body.Close()
 	}(resp.Body)
-	body, _ := io.ReadAll(resp.Body)
-
+	body, err := sessionResponseBody("clientResource", resp)
+	if err != nil {
+		return nil, err
+	}
+	var envelope struct {
+		Code *int      `json:"code"`
+		Data *struct{} `json:"data"`
+	}
+	if err := json.Unmarshal(body, &envelope); err != nil {
+		return nil, err
+	}
+	if envelope.Code == nil {
+		return nil, fmt.Errorf("clientResource response missing code")
+	}
+	if err := sessionResponseCode("clientResource", *envelope.Code); err != nil {
+		return nil, err
+	}
+	if envelope.Data == nil {
+		return nil, fmt.Errorf("clientResource response missing data")
+	}
 	return body, nil
+}
+
+func sessionResponseBody(operation string, resp *http.Response) ([]byte, error) {
+	switch resp.StatusCode {
+	case http.StatusOK:
+		return io.ReadAll(resp.Body)
+	case http.StatusUnauthorized, http.StatusForbidden:
+		return nil, fmt.Errorf("%s HTTP %d: %w", operation, resp.StatusCode, ErrSessionInvalid)
+	default:
+		return nil, fmt.Errorf("%s HTTP %d", operation, resp.StatusCode)
+	}
+}
+
+func sessionResponseCode(operation string, code int) error {
+	switch code {
+	case 0:
+		return nil
+	case 10000004, 75500002:
+		return fmt.Errorf("%s code %d: %w", operation, code, ErrSessionInvalid)
+	default:
+		return fmt.Errorf("%s failed with code %d", operation, code)
+	}
 }
 
 func parsePortalTicketFromRedirect(redirectLocation, baseHost string) (string, error) {

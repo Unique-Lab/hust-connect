@@ -7,6 +7,7 @@ package atrust
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -33,8 +34,8 @@ func TestSessionRefreshPublishesAndPersists(t *testing.T) {
 		<-ctx.Done()
 		return auth.LoginResult{}, ctx.Err()
 	}, auth.ClientAuthData{DeviceID: "device", ServerVersionInfo: json.RawMessage(`{"code":0}`)}, func(data []byte) error {
-		if sid, err := c.sessionSID(); sid != "new" || err != nil {
-			t.Errorf("published SID = %q, %v", sid, err)
+		if sid, err := c.sessionSID(); sid.sid != "new" || err != nil {
+			t.Errorf("published SID = %v, %v", sid, err)
 		}
 		persisted <- data
 		return nil
@@ -61,11 +62,11 @@ func TestSessionRefreshPublishesAndPersists(t *testing.T) {
 	if saved.DeviceID != "device" || len(saved.ServerVersionInfo) == 0 || saved.Cookies[0].Value != "new" {
 		t.Fatalf("saved = %+v", saved)
 	}
-	if sid, err := c.sessionSID(); sid != "new" || err != nil {
-		t.Fatalf("retained SID = %q, %v", sid, err)
+	if sid, err := c.sessionSID(); sid.sid != "new" || err != nil {
+		t.Fatalf("retained SID = %v, %v", sid, err)
 	}
-	if sid, err := (clientInfo{sidProvider: c.sessionSID}).currentSID(); sid != "new" || err != nil {
-		t.Fatalf("L3 SID = %q, %v", sid, err)
+	if sid, err := (clientInfo{sidProvider: c.sessionSID}).currentSID(); sid.sid != "new" || err != nil {
+		t.Fatalf("L3 SID = %v, %v", sid, err)
 	}
 }
 
@@ -88,8 +89,8 @@ func TestSessionRefreshPreservesSIDOnTransientFailureAndCancels(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("no retry")
 	}
-	if sid, err := c.sessionSID(); sid != "old" || err != nil {
-		t.Fatalf("SID = %q, %v", sid, err)
+	if sid, err := c.sessionSID(); sid.sid != "old" || err != nil {
+		t.Fatalf("SID = %v, %v", sid, err)
 	}
 	done := make(chan struct{})
 	go func() { c.Close(); close(done) }()
@@ -179,11 +180,74 @@ func TestTunnelAuthenticationReportsInvalidSession(t *testing.T) {
 			}
 
 			var got error
-			conn := &l3TunnelConn{info: clientInfo{onSessionInvalid: func(err error) { got = err }}}
+			conn := &l3TunnelConn{tlsConn: tls.Client(&trackingNetConn{closed: make(chan struct{})}, &tls.Config{}), closeCh: make(chan struct{}), info: clientInfo{onSessionInvalid: func(_ uint64, err error) { got = err }}}
 			conn.handleAuthResp(authImmediateRetryStatus, []byte(payload))
 			if !errors.Is(got, auth.ErrSessionInvalid) {
 				t.Errorf("L3 resource error = %v, want session invalid", got)
 			}
 		})
+	}
+}
+
+func TestLateSessionRejectionAfterRefresh(t *testing.T) {
+	c := NewClient(ClientOptions{Session: SessionOptions{SID: "old"}})
+	defer c.Close()
+	old, _ := c.sessionSID()
+	c.setSessionSID("new", nil)
+	// The gateway can reject an L3 resource request without echoing its ID.
+	conn := &l3TunnelConn{
+		info:              clientInfo{onSessionInvalid: c.invalidateSession},
+		sessionGeneration: old.generation,
+		tlsConn:           tls.Client(&trackingNetConn{closed: make(chan struct{})}, &tls.Config{}),
+		closeCh:           make(chan struct{}),
+	}
+	conn.handleAuthResp(1, []byte(`{"code":75500002}`))
+	select {
+	case <-conn.closeCh:
+	default:
+		t.Fatal("rejected L3 connection remained open")
+	}
+	if ticket, err := c.sessionSID(); ticket.sid != "new" || err != nil || c.Context().Err() != nil {
+		t.Fatal("late rejection invalidated refreshed session")
+	}
+	current, _ := c.sessionSID()
+	c.invalidateSession(current.generation, auth.ErrSessionInvalid)
+	if !errors.Is(context.Cause(c.Context()), auth.ErrSessionInvalid) {
+		t.Fatal("current generation rejection did not terminate session")
+	}
+}
+
+func TestConcurrentVIPUpdatesCommitTogether(t *testing.T) {
+	c := NewClient(ClientOptions{})
+	defer c.Close()
+	tunnel := &L3Tunnel{client: c}
+	first, second := net.IPv4(192, 0, 2, 1), net.IPv4(192, 0, 2, 2)
+	entered, release := make(chan struct{}), make(chan struct{})
+	var applied net.IP
+	secondEntered := make(chan struct{})
+	c.SetIPUpdateHandler(func(ip net.IP) error {
+		applied = ip
+		if ip.Equal(first) {
+			close(entered)
+			<-release
+		} else {
+			close(secondEntered)
+		}
+		return nil
+	})
+	var wg sync.WaitGroup
+	wg.Go(func() { tunnel.updateVIP([]net.IP{first}) })
+	<-entered
+	wg.Go(func() { tunnel.updateVIP([]net.IP{second}) })
+	select {
+	case <-secondEntered:
+		t.Error("second VIP reached the stack before first VIP was committed")
+	case <-time.After(20 * time.Millisecond):
+	}
+	close(release)
+	wg.Wait()
+	got, err := c.IP()
+	if err != nil || !got.Equal(second) || !tunnel.ip.Equal(second) || !applied.Equal(second) || !tunnel.vipList[0].Equal(second) {
+		t.Fatalf("VIP mismatch: client=%v tunnel=%v list=%v stack=%v err=%v", got, tunnel.ip, tunnel.vipList, applied, err)
 	}
 }

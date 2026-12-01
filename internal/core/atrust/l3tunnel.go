@@ -8,28 +8,30 @@ package atrust
 import (
 	"context"
 	"crypto/tls"
-	"errors"
 	"fmt"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
-	"github.com/HIkaede/hust-connect/internal/core/atrust/auth"
-	"github.com/HIkaede/hust-connect/internal/core/client"
-	"github.com/HIkaede/hust-connect/internal/core/ipresource"
 	"github.com/HIkaede/hust-connect/internal/core/log"
+	"github.com/HIkaede/hust-connect/internal/core/policy"
 )
 
 type L3Tunnel struct {
-	client *Client
+	fragmentMu sync.Mutex
+	fragments  map[fragmentKey]fragmentRoute
+	client     *Client
 
 	ip net.IP
 
-	resourceIndex *ipresource.Index
+	resourceIndex *policy.IPIndex
+	flowRoutes    sync.Map
 
 	conns             map[string]*l3TunnelConn
 	connsMu           sync.Mutex
 	connecting        map[string]*l3TunnelConnectCall
+	pendingBytes      atomic.Int64
 	conntrackMgrs     map[string]*conntrackMgr
 	connect           func(context.Context, string, *conntrackMgr) (*l3TunnelConn, error)
 	reconnectInterval time.Duration
@@ -43,12 +45,14 @@ type L3Tunnel struct {
 }
 
 type l3TunnelConnectCall struct {
-	done chan struct{}
-	conn *l3TunnelConn
-	err  error
+	waitUntil time.Time
+	done      chan struct{}
+	conn      *l3TunnelConn
+	err       error
 }
 
 const (
+	foregroundConnectWait    = 250 * time.Millisecond
 	defaultReconnectInterval = 5 * time.Second
 )
 
@@ -70,17 +74,13 @@ func NewL3Tunnel(aTrustClient *Client) (*L3Tunnel, error) {
 			connectionID:     aTrustClient.ConnectionID,
 			username:         aTrustClient.Username,
 		}
-		dialTLS := func(ctx context.Context, network, address string, config *tls.Config) (*tls.Conn, error) {
-			return dialTLSContext(ctx, aTrustClient.underlayDialer, network, address, tlsConfig(config, aTrustClient.tlsKeyLogWriter))
+		dialTLS := func(ctx context.Context, address string) (*tls.Conn, error) {
+			return dialTLSContext(ctx, aTrustClient.underlayDialer, "tcp", address, aTrustClient.tunnelTLSConfig())
 		}
 		return newL3TunnelConn(ctx, dialTLS, addr, info, aTrustClient.SignKey, conntrackMgr, t.updateVIP)
 	}
 
-	ipResources, err := aTrustClient.IPResources()
-	if ipResources == nil {
-		ipResources = []client.IPResource{}
-	}
-	t.resourceIndex = ipresource.New(ipResources)
+	t.resourceIndex = aTrustClient.resourceIndex
 
 	ip, err := aTrustClient.IP()
 	if err != nil {
@@ -105,22 +105,18 @@ func (t *L3Tunnel) updateVIP(ips []net.IP) {
 		}
 	}
 	t.vipMu.Lock()
+	defer t.vipMu.Unlock()
 	changed := ipv4 != nil && !t.ip.Equal(ipv4)
-	t.vipList = updated
-	t.vipMu.Unlock()
 	if changed && t.client != nil {
 		if err := t.client.applyIPUpdate(ipv4); err != nil {
 			log.Printf("Failed to apply updated l3-tunnel virtual IP %s: %v", ipv4, err)
 			return
 		}
-		t.vipMu.Lock()
-		t.ip = append(net.IP(nil), ipv4...)
-		t.vipMu.Unlock()
+		t.ip = ipv4
 		t.client.setIP(ipv4)
-		if t.client.underlayDialer != nil {
-		}
 		log.Printf("Updated l3-tunnel virtual IP: %s", ipv4)
 	}
+	t.vipList = updated
 }
 
 func (t *L3Tunnel) Close() {
@@ -160,7 +156,7 @@ func (t *L3Tunnel) getConn(nodeGroupID string) (*l3TunnelConn, error) {
 		t.connsMu.Unlock()
 		return t.waitConnectCall(call)
 	}
-	call := &l3TunnelConnectCall{done: make(chan struct{})}
+	call := &l3TunnelConnectCall{done: make(chan struct{}), waitUntil: time.Now().Add(foregroundConnectWait)}
 	if t.connecting == nil {
 		t.connecting = make(map[string]*l3TunnelConnectCall)
 	}
@@ -171,7 +167,15 @@ func (t *L3Tunnel) getConn(nodeGroupID string) (*l3TunnelConn, error) {
 }
 
 func (t *L3Tunnel) waitConnectCall(call *l3TunnelConnectCall) (*l3TunnelConn, error) {
+	remaining := time.Until(call.waitUntil)
+	if remaining <= 0 {
+		return nil, context.DeadlineExceeded
+	}
+	timer := time.NewTimer(remaining)
+	defer timer.Stop()
 	select {
+	case <-timer.C:
+		return nil, context.DeadlineExceeded
 	case <-call.done:
 		return call.conn, call.err
 	case <-t.closeCh:
@@ -196,11 +200,7 @@ func (t *L3Tunnel) connectConn(nodeGroupID string) (*l3TunnelConn, error) {
 	if err != nil {
 		return nil, err
 	}
-	conn, err := t.connect(ctx, addr, conntrackMgr)
-	if errors.Is(err, auth.ErrSessionInvalid) {
-		t.client.invalidateSession(err)
-	}
-	return conn, err
+	return t.connect(ctx, addr, conntrackMgr)
 }
 
 func (t *L3Tunnel) getConntrackMgr(nodeGroupID string) (*conntrackMgr, error) {
@@ -218,6 +218,7 @@ func (t *L3Tunnel) getConntrackMgr(nodeGroupID string) (*conntrackMgr, error) {
 		return manager, nil
 	}
 	manager := newConntrackMgr()
+	manager.pendingBytes = &t.pendingBytes
 	t.conntrackMgrs[nodeGroupID] = manager
 	return manager, nil
 }
@@ -257,11 +258,13 @@ func (t *L3Tunnel) evictStaleConns(bestNodes map[string]string, majorNodeGroup s
 }
 
 func (t *L3Tunnel) forwardFromConn(nodeGroupID string, conn *l3TunnelConn) {
+	defer func() {
+		t.evictConn(nodeGroupID, conn)
+		t.startReconnect(nodeGroupID)
+	}()
 	for {
 		pkt, err := conn.ReadPacket()
 		if err != nil {
-			t.evictConn(nodeGroupID, conn)
-			t.startReconnect(nodeGroupID)
 			return
 		}
 		logPacket("recv", pkt)
@@ -292,7 +295,7 @@ func (t *L3Tunnel) startReconnect(nodeGroupID string) {
 	if t.connecting == nil {
 		t.connecting = make(map[string]*l3TunnelConnectCall)
 	}
-	call := &l3TunnelConnectCall{done: make(chan struct{})}
+	call := &l3TunnelConnectCall{done: make(chan struct{}), waitUntil: time.Now().Add(foregroundConnectWait)}
 	t.connecting[nodeGroupID] = call
 	t.connsMu.Unlock()
 	go t.connectWithRetry(nodeGroupID, call, false)

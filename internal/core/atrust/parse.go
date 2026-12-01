@@ -6,14 +6,14 @@
 package atrust
 
 import (
+	"bytes"
 	"encoding/json"
 	"net"
 	"strconv"
 	"strings"
 
-	"github.com/HIkaede/hust-connect/internal/core/client"
-	"github.com/HIkaede/hust-connect/internal/core/ipresource"
 	"github.com/HIkaede/hust-connect/internal/core/log"
+	"github.com/HIkaede/hust-connect/internal/core/policy"
 )
 
 type ClientResource struct {
@@ -99,9 +99,9 @@ func (c *Client) parseResource(resource []byte) error {
 		return err
 	}
 
-	c.ipResources = make([]client.IPResource, 0)
-	c.domainResources = make(client.DomainResources)
-	c.dnsResource = make(map[string][]net.IP)
+	c.ipResources = make([]policy.IPResource, 0)
+	c.domainResources = make(policy.DomainResources)
+	order := 0
 
 	for _, app := range clientResource.Data.AppList.Data.AppInfo {
 		for _, appItem := range app.Apps {
@@ -110,6 +110,7 @@ func (c *Client) parseResource(resource []byte) error {
 				continue
 			}
 			for _, address := range appItem.AddressList {
+				order++
 				if address.Protocol == "tcp" || address.Protocol == "udp" || address.Protocol == "all" {
 					// Handle port
 					portStr := address.Port
@@ -141,6 +142,10 @@ func (c *Client) parseResource(resource []byte) error {
 						portMax = portMin // Single port means min and max are the same
 					}
 
+					if portMin < 0 || portMax > 65535 || portMax < portMin {
+						continue
+					}
+
 					// Handle host
 					hostStr := address.Host
 					isDomain := false
@@ -156,7 +161,7 @@ func (c *Client) parseResource(resource []byte) error {
 									ipMax4[i] = ip4[i] | ^ipNet.Mask[i]
 								}
 
-								c.ipResources = append(c.ipResources, client.IPResource{
+								c.ipResources = append(c.ipResources, policy.IPResource{
 									IPMin:           ip4.To16(),
 									IPMax:           ipMax4.To16(),
 									PortMin:         portMin,
@@ -176,9 +181,9 @@ func (c *Client) parseResource(resource []byte) error {
 							ipMax := net.ParseIP(ipParts[1])
 							if ipMin != nil && ipMax != nil {
 								// It's a range of IP addresses
-								if ipMin.To4() != nil {
+								if ipMin.To4() != nil && ipMax.To4() != nil && bytes.Compare(ipMin.To4(), ipMax.To4()) <= 0 {
 
-									c.ipResources = append(c.ipResources, client.IPResource{
+									c.ipResources = append(c.ipResources, policy.IPResource{
 										IPMin:           ipMin,
 										IPMax:           ipMax,
 										PortMin:         portMin,
@@ -203,7 +208,7 @@ func (c *Client) parseResource(resource []byte) error {
 						// It's an IP address
 						if ip.To4() != nil {
 
-							c.ipResources = append(c.ipResources, client.IPResource{
+							c.ipResources = append(c.ipResources, policy.IPResource{
 								IPMin:           ip,
 								IPMax:           ip,
 								PortMin:         portMin,
@@ -226,44 +231,26 @@ func (c *Client) parseResource(resource []byte) error {
 							log.DebugPrintf("Ignore unsupported domain pattern: %s", hostStr)
 							continue
 						}
-						c.domainResources[domain] = append(c.domainResources[domain], client.DomainResource{
-							PortMin:         portMin,
-							PortMax:         portMax,
-							Protocol:        address.Protocol,
-							AppID:           appItem.ID,
-							NodeGroupID:     appItem.NodeGroupID,
-							EnableTCPPrefL3: appItem.EnableTCPPrefL3,
-							AddrPretend:     resourceAddrPretend(appItem.AddrPretend),
-						})
-
-						log.DebugPrintf("Add domain: %s, Port range: %d ~ %d, [%s]", hostStr, portMin, portMax, address.Protocol)
-					}
-
-					// Handle DNS rules
-					if address.IP != nil {
-						if !isDomain {
-							log.DebugPrintln("IP address found, but no domain name, skipping")
-							continue
+						rule := policy.DomainResource{
+							Order: order, PortMin: portMin, PortMax: portMax, Protocol: address.Protocol,
+							AppID: appItem.ID, NodeGroupID: appItem.NodeGroupID,
+							EnableTCPPrefL3: appItem.EnableTCPPrefL3, AddrPretend: resourceAddrPretend(appItem.AddrPretend),
 						}
-
-						for _, ipStr := range address.IP {
-							ip := net.ParseIP(ipStr)
-							if ip != nil {
-								if ip.To4() != nil {
-									c.dnsResource[hostStr] = append(c.dnsResource[hostStr], ip)
-									c.ipResources = append(c.ipResources, client.IPResource{
-										IPMin: ip, IPMax: ip, PortMin: portMin, PortMax: portMax,
-										Protocol: address.Protocol, AppID: appItem.ID, NodeGroupID: appItem.NodeGroupID,
-										EnableTCPPrefL3: appItem.EnableTCPPrefL3,
-									})
-									log.DebugPrintf("Add DNS rule: %s -> %s", hostStr, ipStr)
-								} else {
-									log.DebugPrintf("IPv6 address found: %s, skipping", ip)
-								}
-							} else {
-								log.DebugPrintf("Invalid IP: %s", ipStr)
+						for _, text := range address.IP {
+							ip := net.ParseIP(text)
+							if ip == nil {
+								continue
+							}
+							rule.Addresses = append(rule.Addresses, ip)
+							if ip := ip.To4(); ip != nil {
+								c.ipResources = append(c.ipResources, policy.IPResource{
+									IPMin: ip, IPMax: ip, PortMin: portMin, PortMax: portMax,
+									Protocol: address.Protocol, AppID: appItem.ID, NodeGroupID: appItem.NodeGroupID,
+									EnableTCPPrefL3: appItem.EnableTCPPrefL3,
+								})
 							}
 						}
+						c.domainResources[domain] = append(c.domainResources[domain], rule)
 					}
 				}
 			}
@@ -271,7 +258,7 @@ func (c *Client) parseResource(resource []byte) error {
 	}
 
 	dnsOption := clientResource.Data.SDPPolicy.Data.ClientOption.DNSOption
-	if dnsOption.FirstDNS == "" {
+	if dnsOption.FirstDNS == "" && dnsOption.SecondDNS == "" {
 		dnsOption = clientResource.Data.SDPPolicy.Data.ClientOption.DNSOptionV2
 	}
 	c.dnsServers = c.dnsServers[:0]
@@ -280,13 +267,7 @@ func (c *Client) parseResource(resource []byte) error {
 			c.dnsServers = append(c.dnsServers, server)
 		}
 	}
-	if len(c.dnsServers) > 0 {
-		c.dnsServer = c.dnsServers[0]
-		log.DebugPrintf("Set DNS servers: %v", c.dnsServers)
-	} else {
-		c.dnsServer = ""
-		log.DebugPrintf("No DNS server found")
-	}
+	log.DebugPrintf("Gateway DNS servers: %v", c.dnsServers)
 	c.MajorNodeGroup = clientResource.Data.AppList.Data.Config.NodeGroupConf.MajorNodeGroup.ID
 	c.NodeGroups = make(map[string]NodeGroup)
 	for _, nodeGroup := range clientResource.Data.AppList.Data.Config.NodeGroupConf.NodeGroupList {
@@ -296,8 +277,10 @@ func (c *Client) parseResource(resource []byte) error {
 			if address == "{{sdpcHost}}" {
 				address = c.serverAddress
 			}
-			if !strings.Contains(address, ":") {
-				address += ":441"
+			address, ok := normalizeNodeAddress(address)
+			if !ok {
+				log.DebugPrintf("Ignore invalid node address: %s", addressInfo.Address)
+				continue
 			}
 			switch strings.ToLower(addressInfo.Type) {
 			case "wan":
@@ -318,15 +301,15 @@ func (c *Client) parseResource(resource []byte) error {
 		)
 	}
 
-	c.resourceIndex = ipresource.New(c.ipResources)
+	c.resourceIndex = policy.NewIPIndex(c.ipResources)
 
 	return nil
 }
 
 func normalizePolicyDomain(domain string) string {
-	domain = strings.TrimSpace(domain)
+	domain = policy.NormalizeHostname(domain)
 	if strings.HasPrefix(domain, "*.") {
-		return domain[1:]
+		domain = domain[1:]
 	}
 	if strings.Contains(domain, "*") {
 		return ""

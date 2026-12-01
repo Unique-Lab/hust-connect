@@ -8,19 +8,20 @@ package auth
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	mathrand "math/rand"
+	"net"
 	"net/http"
 	"net/http/cookiejar"
 	"net/url"
 	"time"
 
 	"github.com/HIkaede/hust-connect/internal/core/authchallenge"
-	"github.com/HIkaede/hust-connect/internal/core/client"
 	"github.com/HIkaede/hust-connect/internal/core/log"
 )
 
@@ -121,22 +122,32 @@ type Session struct {
 	challengeHandler authchallenge.Handler
 }
 
-func NewSession(server string, tlsKeyLogWriter io.Writer, dialContext ...client.DialContextFunc) *Session {
-	return NewSessionContext(context.Background(), server, tlsKeyLogWriter, dialContext...)
+func NewSession(server string, tlsKeyLogWriter io.Writer, dialContext ...func(context.Context, string, string) (net.Conn, error)) *Session {
+	return NewSessionContext(context.Background(), server, nil, tlsKeyLogWriter, dialContext...)
 }
 
-func NewSessionContext(ctx context.Context, server string, tlsKeyLogWriter io.Writer, dialContext ...client.DialContextFunc) *Session {
+func NewSessionContext(ctx context.Context, server string, roots *x509.CertPool, tlsKeyLogWriter io.Writer, dialContext ...func(context.Context, string, string) (net.Conn, error)) *Session {
 	tr := &http.Transport{
 		TLSClientConfig: &tls.Config{
-			InsecureSkipVerify: true,
-			KeyLogWriter:       tlsKeyLogWriter,
+			RootCAs:      roots,
+			KeyLogWriter: tlsKeyLogWriter,
 		},
 	}
 	if len(dialContext) > 0 && dialContext[0] != nil {
 		tr.DialContext = dialContext[0]
 	}
 	jar, _ := cookiejar.New(nil)
-	httpClient := &http.Client{Transport: tr, Jar: jar, Timeout: 20 * time.Second}
+	httpClient := &http.Client{Transport: tr, Jar: jar, Timeout: 20 * time.Second,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if req.URL.Scheme != "https" || req.URL.Host != via[0].URL.Host {
+				return fmt.Errorf("unexpected aTrust redirect origin")
+			}
+			if len(via) >= 10 {
+				return fmt.Errorf("too many aTrust redirects")
+			}
+			return nil
+		},
+	}
 
 	return &Session{
 		ctx:      ctx,
@@ -311,28 +322,18 @@ func (s *Session) Login(method LoginMethod, opts LoginOptions) (LoginResult, err
 	}
 	s.env = base64.StdEncoding.EncodeToString([]byte(`{"deviceId":"` + opts.DeviceID + `"}`))
 
-	isLogin, authInfoList, err := s.authConfig(false, true)
-	if errors.Is(err, ErrSessionInvalid) && len(opts.Cookies) > 0 && method != nil {
+	resuming := len(opts.Cookies) > 0
+	result, authInfoList, err := s.loginState(resuming)
+	if errors.Is(err, ErrSessionInvalid) && resuming && method != nil {
 		log.Println("Saved aTrust session expired; starting a new login")
 		s.client.Jar, _ = cookiejar.New(nil)
-		isLogin, authInfoList, err = s.authConfig(false, true)
+		result, authInfoList, err = s.loginState(false)
 	}
 	if err != nil {
 		return LoginResult{}, err
 	}
-	if isLogin == 1 {
-		log.Println("Already logged in")
-		username, err := s.onlineInfo()
-		if err != nil {
-			return LoginResult{}, err
-		}
-		sid, cookies := sessionCookies(s)
-		return LoginResult{
-			Username: username,
-			Resumed:  true,
-			SID:      sid,
-			Cookies:  cookies,
-		}, nil
+	if result != nil {
+		return *result, nil
 	}
 
 	if method == nil {
@@ -373,6 +374,32 @@ func (s *Session) Login(method LoginMethod, opts LoginOptions) (LoginResult, err
 		SID:      sid,
 		Cookies:  cookies,
 	}, nil
+}
+
+func (s *Session) loginState(resuming bool) (*LoginResult, []AuthInfo, error) {
+	isLogin, methods, err := s.authConfig(false, true)
+	if err != nil {
+		return nil, nil, err
+	}
+	if isLogin != 1 {
+		if resuming {
+			if isLogin == 0 {
+				return nil, nil, ErrSessionInvalid
+			}
+			return nil, nil, fmt.Errorf("authConfig returned invalid login state")
+		}
+		return nil, methods, nil
+	}
+	username, err := s.onlineInfo()
+	if err != nil {
+		return nil, nil, err
+	}
+	result, err := s.Snapshot()
+	if err != nil {
+		return nil, nil, err
+	}
+	result.Username, result.Resumed = username, resuming
+	return &result, nil, nil
 }
 
 func sessionCookies(s *Session) (string, []Cookie) {

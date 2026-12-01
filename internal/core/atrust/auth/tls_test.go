@@ -18,12 +18,16 @@ import (
 	"testing"
 )
 
-func TestAuthenticationTLSAcceptsSelfSignedCertificate(t *testing.T) {
+func TestAuthenticationTLSRequiresTrustedCertificate(t *testing.T) {
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte(`{"code":0,"data":{}}`))
 	}))
 	defer server.Close()
 
+	untrusted := NewSession(strings.TrimPrefix(server.URL, "https://"), nil)
+	if _, err := untrusted.accessCheck(); err == nil {
+		t.Fatal("authentication accepted an untrusted server")
+	}
 	session := newTLSTestSession(server)
 	if _, err := session.accessCheck(); err != nil {
 		t.Fatal(err)

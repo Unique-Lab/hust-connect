@@ -6,6 +6,7 @@ package main
 
 import (
 	"context"
+	"crypto/x509"
 	"errors"
 	"flag"
 	"fmt"
@@ -27,14 +28,16 @@ import (
 var version = "dev"
 
 type options struct {
-	gateway     string
-	domain      string
-	stateFile   string
-	loginMode   string
-	loginWait   time.Duration
-	socksAddr   string
-	httpAddr    string
-	showVersion bool
+	gateway          string
+	caFile           string
+	tunnelServerName string
+	domain           string
+	stateFile        string
+	loginMode        string
+	loginWait        time.Duration
+	socksAddr        string
+	httpAddr         string
+	showVersion      bool
 }
 
 func parseOptions(args []string, output io.Writer) (options, error) {
@@ -42,6 +45,8 @@ func parseOptions(args []string, output io.Writer) (options, error) {
 	flags := flag.NewFlagSet("hust-connect", flag.ContinueOnError)
 	flags.SetOutput(output)
 	flags.StringVar(&cfg.gateway, "gateway", "vpn1.hust.edu.cn:443", "aTrust gateway host:port")
+	flags.StringVar(&cfg.caFile, "ca-file", "", "PEM file containing additional trusted gateway and tunnel CAs")
+	flags.StringVar(&cfg.tunnelServerName, "tunnel-server-name", "", "certificate identity for tunnel nodes (default advertised node hostname or IP)")
 	flags.StringVar(&cfg.domain, "auth-domain", "", "authentication domain (default customOAuth39725 with gateway discovery)")
 	flags.StringVar(&cfg.stateFile, "state-file", "", "session JSON path (default under XDG_STATE_HOME)")
 	flags.StringVar(&cfg.loginMode, "login", "auto", "login mode: auto, browser, or qr")
@@ -75,7 +80,29 @@ func parseOptions(args []string, output io.Writer) (options, error) {
 	return cfg, nil
 }
 
+func loadRootCAs(path string) (*x509.CertPool, error) {
+	if path == "" {
+		return nil, nil // Use the system roots.
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	roots, err := x509.SystemCertPool()
+	if err != nil {
+		return nil, err
+	}
+	if !roots.AppendCertsFromPEM(data) {
+		return nil, fmt.Errorf("%s contains no PEM certificates", path)
+	}
+	return roots, nil
+}
+
 func run(ctx context.Context, cfg options) error {
+	roots, err := loadRootCAs(cfg.caFile)
+	if err != nil {
+		return fmt.Errorf("load trusted CAs: %w", err)
+	}
 	handler, err := hustauth.NewHandler(cfg.loginMode, cfg.loginWait, os.Stderr)
 	if err != nil {
 		return err
@@ -92,6 +119,8 @@ func run(ctx context.Context, cfg options) error {
 
 	conn, err := core.Connect(ctx, core.Options{
 		Gateway:          cfg.gateway,
+		RootCAs:          roots,
+		TunnelServerName: cfg.tunnelServerName,
 		LoginMethod:      hustauth.LoginMethod(cfg.domain),
 		ChallengeHandler: handler,
 		ClientData:       clientData,

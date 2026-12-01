@@ -6,60 +6,127 @@
 package atrust
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"strings"
+	"time"
 
-	"github.com/HIkaede/hust-connect/internal/core/client"
-	"github.com/HIkaede/hust-connect/internal/core/ipresource"
 	"github.com/HIkaede/hust-connect/internal/core/log"
-	"github.com/HIkaede/hust-connect/internal/core/zctcpip"
+	"github.com/HIkaede/hust-connect/internal/core/policy"
+	"gvisor.dev/gvisor/pkg/tcpip/header"
 )
 
-func (t *L3Tunnel) processIPV4(packet zctcpip.IPv4Packet) error {
-	protocol := ""
-	port := -1
-	switch packet.Protocol() {
-	case zctcpip.TCP:
-		protocol = "tcp"
-		port = int(zctcpip.TCPPacket(packet.Payload()).DestinationPort())
-	case zctcpip.UDP:
-		protocol = "udp"
-		port = int(zctcpip.UDPPacket(packet.Payload()).DestinationPort())
-	case zctcpip.ICMP:
-		protocol = "icmp"
-	default:
-		return fmt.Errorf("protocol %d: %w", packet.Protocol(), client.ErrResourceNotFound)
+var errInvalidPacketLength = errors.New("invalid packet length")
+
+func (t *L3Tunnel) processIPV4(packet header.IPv4) error {
+	if !packet.IsValid(len(packet)) {
+		return errInvalidPacketLength
 	}
-
-	resource, ok := matchL3IPResource(t.resourceIndex, packet.DestinationIP(), protocol, port)
-	if ok {
-		return t.writePacket(packet, resource.AppID, resource.NodeGroupID)
+	packet = packet[:packet.TotalLength()]
+	more := packet.More()
+	if packet.FragmentOffset() != 0 {
+		route, ok := t.fragmentFor(packet, !more)
+		if !ok {
+			return nil // The first fragment holds the ports and the selected resource.
+		}
+		return t.writePacket(packet, route.meta, route.appID, route.nodeGroupID)
 	}
-
-	if port != -1 {
-		return fmt.Errorf("%s:%d, [%s]: %w", packet.DestinationIP(), port, protocol, client.ErrResourceNotFound)
+	if more {
+		t.fragmentFor(packet, true) // An IPv4 ID may be reused.
 	}
-	return fmt.Errorf("%s, [%s]: %w", packet.DestinationIP(), protocol, client.ErrResourceNotFound)
-}
-
-func matchL3IPResource(index *ipresource.Index, destination net.IP, protocol string, port int) (client.IPResource, bool) {
-	return index.MatchWhere(destination, protocol, port, func(resource client.IPResource) bool {
-		return protocol != "tcp" || resource.EnableTCPPrefL3
-	})
-}
-
-func (t *L3Tunnel) writePacket(packet zctcpip.IPv4Packet, appID, nodeGroupID string) error {
 	meta, err := buildPacketMeta(packet)
 	if err != nil {
 		return err
 	}
 	meta.key = connTrackKey(meta)
+	protocol := protoName(meta.proto)
+	port := int(meta.dstPort)
+	if packet.TransportProtocol() == header.ICMPv4ProtocolNumber {
+		port = -1
+	}
+	resource, ok := t.selectL3Resource(meta, protocol, port)
+	if ok {
+		if more && !t.rememberFragment(packet, fragmentRoute{meta: meta, appID: resource.AppID, nodeGroupID: resource.NodeGroupID}) {
+			return nil
+		}
+		return t.writePacket(packet, meta, resource.AppID, resource.NodeGroupID)
+	}
 
+	if port != -1 {
+		return fmt.Errorf("%s:%d, [%s]: %w", net.IP(packet.DestinationAddressSlice()), port, protocol, policy.ErrResourceNotFound)
+	}
+	return fmt.Errorf("%s, [%s]: %w", net.IP(packet.DestinationAddressSlice()), protocol, policy.ErrResourceNotFound)
+}
+
+func matchL3IPResource(index *policy.IPIndex, destination net.IP, protocol string, port int) (policy.IPResource, bool) {
+	return index.MatchWhere(destination, protocol, port, func(resource policy.IPResource) bool {
+		return protocol != "tcp" || resource.EnableTCPPrefL3
+	})
+}
+
+type fragmentKey struct {
+	src, dst [4]byte
+	id       uint16
+	protocol byte
+}
+
+func keyForFragment(packet header.IPv4) fragmentKey {
+	return fragmentKey{src: [4]byte(packet.SourceAddressSlice()), dst: [4]byte(packet.DestinationAddressSlice()), id: packet.ID(), protocol: packet.Protocol()}
+}
+
+type fragmentRoute struct {
+	meta               packetMeta
+	appID, nodeGroupID string
+	expires            time.Time
+}
+
+func (t *L3Tunnel) fragmentFor(packet header.IPv4, remove bool) (fragmentRoute, bool) {
+	t.fragmentMu.Lock()
+	defer t.fragmentMu.Unlock()
+	key := keyForFragment(packet)
+	route, ok := t.fragments[key]
+	if !ok {
+		return fragmentRoute{}, false
+	}
+	valid := time.Now().Before(route.expires)
+	if remove || !valid {
+		delete(t.fragments, key)
+	}
+	return route, valid
+}
+
+func (t *L3Tunnel) rememberFragment(packet header.IPv4, route fragmentRoute) bool {
+	t.fragmentMu.Lock()
+	defer t.fragmentMu.Unlock()
+	const maxDatagrams = 1024
+	now := time.Now()
+	if len(t.fragments) >= maxDatagrams {
+		for key, entry := range t.fragments {
+			if !now.Before(entry.expires) {
+				delete(t.fragments, key)
+			}
+		}
+		if len(t.fragments) >= maxDatagrams {
+			return false
+		}
+	}
+	if t.fragments == nil {
+		t.fragments = make(map[fragmentKey]fragmentRoute)
+	}
+	route.expires = now.Add(30 * time.Second)
+	t.fragments[keyForFragment(packet)] = route
+	return true
+}
+
+func (t *L3Tunnel) writePacket(packet header.IPv4, meta packetMeta, appID, nodeGroupID string) error {
 	conn, err := t.getConn(nodeGroupID)
 	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			return nil // The group is reconnecting in the background.
+		}
 		if isClosedConnErr(err) {
 			log.Printf("Drop packet while l3-tunnel reconnects after connection failure: %v", err)
 			return nil
@@ -76,6 +143,9 @@ func (t *L3Tunnel) writePacket(packet zctcpip.IPv4Packet, appID, nodeGroupID str
 		t.startReconnect(nodeGroupID)
 		retryConn, retryErr := t.getConn(nodeGroupID)
 		if retryErr != nil {
+			if errors.Is(retryErr, context.DeadlineExceeded) {
+				return nil
+			}
 			if isClosedConnErr(retryErr) {
 				err = retryErr
 				continue
@@ -115,37 +185,42 @@ func isAuthTimeoutErr(err error) bool {
 	return errors.Is(err, errL3TunnelAuthTimeout)
 }
 
-func buildPacketMeta(packet zctcpip.IPv4Packet) (packetMeta, error) {
-	if packet.Protocol() == zctcpip.ICMP {
-		return packetMeta{
-			atype:   4,
-			proto:   int(packet.Protocol()),
-			srcIP:   packet.SourceIP(),
-			dstIP:   packet.DestinationIP(),
-			srcPort: 0,
-			dstPort: 0,
-		}, nil
+func buildPacketMeta(packet header.IPv4) (packetMeta, error) {
+	if !packet.IsValid(len(packet)) || packet.FragmentOffset() != 0 {
+		return packetMeta{}, errInvalidPacketLength
 	}
-
+	payload := packet.Payload()
+	firstFragment := packet.More()
+	if firstFragment && (len(payload) == 0 || len(payload)%8 != 0) {
+		return packetMeta{}, errInvalidPacketLength
+	}
 	var srcPort, dstPort uint16
-	switch packet.Protocol() {
-	case zctcpip.TCP:
-		tcpPacket := zctcpip.TCPPacket(packet.Payload())
-		srcPort = tcpPacket.SourcePort()
-		dstPort = tcpPacket.DestinationPort()
-	case zctcpip.UDP:
-		udpPacket := zctcpip.UDPPacket(packet.Payload())
-		srcPort = udpPacket.SourcePort()
-		dstPort = udpPacket.DestinationPort()
+	switch packet.TransportProtocol() {
+	case header.TCPProtocolNumber:
+		tcp := header.TCP(payload)
+		if !firstFragment && (len(tcp) < header.TCPMinimumSize || tcp.DataOffset() < header.TCPMinimumSize || int(tcp.DataOffset()) > len(tcp)) {
+			return packetMeta{}, errInvalidPacketLength
+		}
+		srcPort, dstPort = tcp.SourcePort(), tcp.DestinationPort()
+	case header.UDPProtocolNumber:
+		udp := header.UDP(payload)
+		if len(udp) < header.UDPMinimumSize || udp.Length() < header.UDPMinimumSize || (!firstFragment && int(udp.Length()) > len(udp)) {
+			return packetMeta{}, errInvalidPacketLength
+		}
+		srcPort, dstPort = udp.SourcePort(), udp.DestinationPort()
+	case header.ICMPv4ProtocolNumber:
+		if len(payload) < 4 {
+			return packetMeta{}, errInvalidPacketLength
+		}
 	default:
-		return packetMeta{}, fmt.Errorf("unsupported protocol %d", packet.Protocol())
+		return packetMeta{}, fmt.Errorf("protocol %d: %w", packet.TransportProtocol(), policy.ErrResourceNotFound)
 	}
 
 	return packetMeta{
 		atype:   4,
-		proto:   int(packet.Protocol()),
-		srcIP:   packet.SourceIP(),
-		dstIP:   packet.DestinationIP(),
+		proto:   int(packet.TransportProtocol()),
+		srcIP:   net.IP(packet.SourceAddressSlice()),
+		dstIP:   net.IP(packet.DestinationAddressSlice()),
 		srcPort: srcPort,
 		dstPort: dstPort,
 	}, nil
@@ -160,45 +235,42 @@ func logPacket(direction string, packet []byte) {
 		return
 	}
 
-	version := packet[0] >> 4
+	version := header.IPVersion(packet)
 	switch version {
-	case zctcpip.IPv4Version:
-		ipHeader := zctcpip.IPv4Packet(packet)
-		if !ipHeader.Valid() {
+	case header.IPv4Version:
+		ipHeader := header.IPv4(packet)
+		if !ipHeader.IsValid(len(ipHeader)) {
 			log.DebugPrintf("l3-tunnel %s ipv4 invalid len=%d", direction, len(packet))
 			return
 		}
-		switch ipHeader.Protocol() {
-		case zctcpip.TCP:
+		src, dst := net.IP(ipHeader.SourceAddressSlice()), net.IP(ipHeader.DestinationAddressSlice())
+		switch ipHeader.TransportProtocol() {
+		case header.TCPProtocolNumber:
 			payload := ipHeader.Payload()
-			if len(payload) < zctcpip.TCPHeaderSize {
-				log.DebugPrintf("l3-tunnel %s tcp %s -> %s len=%d invalid", direction, ipHeader.SourceIP(), ipHeader.DestinationIP(), len(packet))
+			if len(payload) < header.TCPMinimumSize {
+				log.DebugPrintf("l3-tunnel %s tcp %s -> %s len=%d invalid", direction, src, dst, len(packet))
 				return
 			}
-			tcpHeader := zctcpip.TCPPacket(payload)
-			if !tcpHeader.Valid() {
-				log.DebugPrintf("l3-tunnel %s tcp %s -> %s len=%d invalid", direction, ipHeader.SourceIP(), ipHeader.DestinationIP(), len(packet))
-				return
-			}
-			log.DebugPrintf("l3-tunnel %s tcp %s:%d -> %s:%d len=%d", direction, ipHeader.SourceIP(), tcpHeader.SourcePort(), ipHeader.DestinationIP(), tcpHeader.DestinationPort(), len(packet))
-		case zctcpip.UDP:
+			tcpHeader := header.TCP(payload)
+			log.DebugPrintf("l3-tunnel %s tcp %s:%d -> %s:%d len=%d", direction, src, tcpHeader.SourcePort(), dst, tcpHeader.DestinationPort(), len(packet))
+		case header.UDPProtocolNumber:
 			payload := ipHeader.Payload()
-			if len(payload) < zctcpip.UDPHeaderSize {
-				log.DebugPrintf("l3-tunnel %s udp %s -> %s len=%d invalid", direction, ipHeader.SourceIP(), ipHeader.DestinationIP(), len(packet))
+			if len(payload) < header.UDPMinimumSize {
+				log.DebugPrintf("l3-tunnel %s udp %s -> %s len=%d invalid", direction, src, dst, len(packet))
 				return
 			}
-			udpHeader := zctcpip.UDPPacket(payload)
-			if !udpHeader.Valid() {
-				log.DebugPrintf("l3-tunnel %s udp %s -> %s len=%d invalid", direction, ipHeader.SourceIP(), ipHeader.DestinationIP(), len(packet))
+			udpHeader := header.UDP(payload)
+			if int(udpHeader.Length()) > len(udpHeader) {
+				log.DebugPrintf("l3-tunnel %s udp %s -> %s len=%d invalid", direction, src, dst, len(packet))
 				return
 			}
-			log.DebugPrintf("l3-tunnel %s udp %s:%d -> %s:%d len=%d", direction, ipHeader.SourceIP(), udpHeader.SourcePort(), ipHeader.DestinationIP(), udpHeader.DestinationPort(), len(packet))
-		case zctcpip.ICMP:
-			log.DebugPrintf("l3-tunnel %s icmp %s -> %s len=%d", direction, ipHeader.SourceIP(), ipHeader.DestinationIP(), len(packet))
+			log.DebugPrintf("l3-tunnel %s udp %s:%d -> %s:%d len=%d", direction, src, udpHeader.SourcePort(), dst, udpHeader.DestinationPort(), len(packet))
+		case header.ICMPv4ProtocolNumber:
+			log.DebugPrintf("l3-tunnel %s icmp %s -> %s len=%d", direction, src, dst, len(packet))
 		default:
-			log.DebugPrintf("l3-tunnel %s proto %d %s -> %s len=%d", direction, ipHeader.Protocol(), ipHeader.SourceIP(), ipHeader.DestinationIP(), len(packet))
+			log.DebugPrintf("l3-tunnel %s proto %d %s -> %s len=%d", direction, ipHeader.TransportProtocol(), src, dst, len(packet))
 		}
-	case 6:
+	case header.IPv6Version:
 		log.DebugPrintf("l3-tunnel %s ipv6 len=%d", direction, len(packet))
 	default:
 		log.DebugPrintf("l3-tunnel %s ipver %d len=%d", direction, version, len(packet))

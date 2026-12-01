@@ -9,13 +9,11 @@ package ping
 import (
 	"context"
 	"crypto/tls"
-	"fmt"
-	"io"
 	"net"
+	"strconv"
 	"sync"
 	"time"
 
-	"github.com/HIkaede/hust-connect/internal/core/client"
 	"github.com/HIkaede/hust-connect/internal/core/log"
 )
 
@@ -25,8 +23,8 @@ type TCPing struct {
 	done   chan struct{}
 	stop   chan struct{}
 	result *Result
-	dial   client.DialContextFunc
-	keyLog io.Writer
+	dial   func(context.Context, string, string) (net.Conn, error)
+	tls    *tls.Config
 
 	startOnce sync.Once
 	stopOnce  sync.Once
@@ -35,13 +33,13 @@ type TCPing struct {
 }
 
 // SetDialContext overrides the system dialer used by TCPing.
-func (tcping *TCPing) SetDialContext(dial client.DialContextFunc) {
+func (tcping *TCPing) SetDialContext(dial func(context.Context, string, string) (net.Conn, error)) {
 	tcping.dial = dial
 }
 
-// SetKeyLogWriter records probe TLS secrets in NSS key log format.
-func (tcping *TCPing) SetKeyLogWriter(writer io.Writer) {
-	tcping.keyLog = writer
+// SetTLSConfig sets the node identity and trust roots used for probes.
+func (tcping *TCPing) SetTLSConfig(config *tls.Config) {
+	tcping.tls = config
 }
 
 var _ Pinger = (*TCPing)(nil)
@@ -111,7 +109,16 @@ func (tcping *TCPing) run(ctx context.Context) {
 			return
 		case <-tcping.stop:
 			return
-		case <-ticker.C:
+		default:
+		}
+		if tcping.result.Counter > 0 {
+			select {
+			case <-ctx.Done():
+				return
+			case <-tcping.stop:
+				return
+			case <-ticker.C:
+			}
 		}
 
 		duration, remoteAddr, err := tcping.ping(ctx)
@@ -162,18 +169,21 @@ func (tcping *TCPing) ping(parent context.Context) (time.Duration, net.Addr, err
 	if tcping.dial != nil {
 		dial = tcping.dial
 	}
-	conn, err := dial(ctx, "tcp", fmt.Sprintf("%s:%d", tcping.target.Host, tcping.target.Port))
+	conn, err := dial(ctx, "tcp", net.JoinHostPort(tcping.target.Host, strconv.Itoa(tcping.target.Port)))
 	if err != nil {
 		return 0, nil, contextError(ctx, err)
 	}
 	defer conn.Close()
 	remoteAddr := conn.RemoteAddr()
 
-	tlsConn := tls.Client(conn, &tls.Config{
-		ServerName:         tcping.target.Host,
-		InsecureSkipVerify: true,
-		KeyLogWriter:       tcping.keyLog,
-	})
+	config := &tls.Config{}
+	if tcping.tls != nil {
+		config = tcping.tls.Clone()
+	}
+	if config.ServerName == "" {
+		config.ServerName = tcping.target.Host
+	}
+	tlsConn := tls.Client(conn, config)
 	stopClose := context.AfterFunc(ctx, func() {
 		_ = tlsConn.Close()
 	})

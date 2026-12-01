@@ -3,25 +3,14 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-only
 
-package client
+package policy
 
 import (
-	"context"
 	"errors"
-	"io"
 	"net"
 )
 
 var ErrResourceNotFound = errors.New("resource not found")
-
-type DialContextFunc func(context.Context, string, string) (net.Conn, error)
-
-// UnderlayDialer provides network connections used to reach the VPN server.
-// Implementations must be safe for concurrent use. The caller owns the
-// dialer lifecycle; clients do not close it.
-type UnderlayDialer interface {
-	DialContext(ctx context.Context, network, address string) (net.Conn, error)
-}
 
 type IPResource struct {
 	IPMin           net.IP
@@ -42,9 +31,35 @@ type DomainResource struct {
 	NodeGroupID     string
 	EnableTCPPrefL3 bool
 	AddrPretend     bool
+	Order           int
+	Addresses       []net.IP
+}
+
+// Route identifies the gateway application chosen for a single dial.
+type Route struct {
+	AppID, NodeGroupID, Host     string
+	EnableTCPPrefL3, AddrPretend bool
+}
+
+func (r IPResource) Route() Route {
+	return Route{AppID: r.AppID, NodeGroupID: r.NodeGroupID, EnableTCPPrefL3: r.EnableTCPPrefL3}
+}
+
+func (r DomainResource) Route(host string) Route {
+	return Route{AppID: r.AppID, NodeGroupID: r.NodeGroupID, EnableTCPPrefL3: r.EnableTCPPrefL3,
+		Host: host, AddrPretend: r.AddrPretend}
 }
 
 type DomainResources map[string][]DomainResource
+
+func MatchDomainTunnel(resources []DomainResource, network string, port int) (DomainResource, bool) {
+	if network == "tcp" {
+		if resource, ok := MatchDomainResourceWhere(resources, network, port, func(r DomainResource) bool { return !r.EnableTCPPrefL3 }); ok {
+			return resource, true
+		}
+	}
+	return MatchDomainResource(resources, network, port)
+}
 
 func MatchDomainResource(resources []DomainResource, network string, port int) (DomainResource, bool) {
 	return MatchDomainResourceWhere(resources, network, port, nil)
@@ -59,23 +74,4 @@ func MatchDomainResourceWhere(resources []DomainResource, network string, port i
 		}
 	}
 	return DomainResource{}, false
-}
-
-type Client interface {
-	IP() (net.IP, error)
-	CanUseTCPTunnel() bool
-	DialTCP(ctx context.Context, addr *net.TCPAddr) (net.Conn, error)
-	NewL3Conn() (io.ReadWriteCloser, error)
-}
-
-type IPUpdateHandlerSetter interface {
-	SetIPUpdateHandler(func(net.IP) error)
-}
-
-func RegisterIPUpdateHandler(c Client, handler func(net.IP) error) bool {
-	setter, ok := c.(IPUpdateHandlerSetter)
-	if ok {
-		setter.SetIPUpdateHandler(handler)
-	}
-	return ok
 }

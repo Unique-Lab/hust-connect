@@ -3,7 +3,7 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-only
 
-package client
+package policy
 
 import "testing"
 
@@ -37,5 +37,16 @@ func TestMatchDomainResourceIgnoresPortForICMP(t *testing.T) {
 	resource, ok := MatchDomainResource([]DomainResource{{Protocol: "icmp", AppID: "ping"}}, "icmp", -1)
 	if !ok || resource.AppID != "ping" {
 		t.Fatalf("MatchDomainResource() = (%#v, %v), want ICMP match", resource, ok)
+	}
+}
+
+func TestDomainTCPSelectionPrefersTCPTunnelResource(t *testing.T) {
+	resources := []DomainResource{
+		{PortMin: 443, PortMax: 443, Protocol: "tcp", AppID: "l3-app", EnableTCPPrefL3: true},
+		{PortMin: 443, PortMax: 443, Protocol: "tcp", AppID: "tcp-app"},
+	}
+	resource, ok := MatchDomainTunnel(resources, "tcp", 443)
+	if !ok || resource.AppID != "tcp-app" {
+		t.Fatalf("TCP tunnel domain match = (%#v, %t), want tcp-app", resource, ok)
 	}
 }

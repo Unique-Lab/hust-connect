@@ -6,13 +6,14 @@
 package gvisor
 
 import (
+	"context"
 	"errors"
 	"io"
 	"net"
 	"sync"
 
-	clientpkg "github.com/HIkaede/hust-connect/internal/core/client"
 	"github.com/HIkaede/hust-connect/internal/core/log"
+	"github.com/HIkaede/hust-connect/internal/core/policy"
 	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
@@ -21,6 +22,17 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/udp"
 )
+
+type Client interface {
+	IP() (net.IP, error)
+	CanUseTCPTunnel() bool
+	DialTCP(ctx context.Context, addr *net.TCPAddr, route policy.Route) (net.Conn, error)
+	NewL3Conn() (io.ReadWriteCloser, error)
+}
+
+type ipUpdateHandlerSetter interface {
+	SetIPUpdateHandler(func(net.IP) error)
+}
 
 type Stack struct {
 	gvisorStack *stack.Stack
@@ -37,7 +49,7 @@ const MTU uint32 = 1400
 const maxInboundPacketSize = 1500
 
 type Endpoint struct {
-	client clientpkg.Client
+	client Client
 
 	l3Conn io.ReadWriteCloser
 
@@ -96,7 +108,7 @@ func (ep *Endpoint) WritePackets(list stack.PacketBufferList) (int, tcpip.Error)
 		buf := joinPacketSlices(packetBuffer.AsSlices())
 
 		if _, err := ep.l3Conn.Write(buf); err != nil {
-			if errors.Is(err, clientpkg.ErrResourceNotFound) {
+			if errors.Is(err, policy.ErrResourceNotFound) {
 				log.Printf("%v", err)
 				continue
 			}
@@ -124,7 +136,7 @@ func joinPacketSlices(slices [][]byte) []byte {
 	return buf
 }
 
-func NewStack(client clientpkg.Client) (*Stack, error) {
+func NewStack(client Client) (*Stack, error) {
 	ip, err := client.IP()
 	if err != nil {
 		return nil, err
@@ -168,7 +180,9 @@ func NewStack(client clientpkg.Client) (*Stack, error) {
 		s.gvisorStack.Destroy()
 		return nil, errors.New(tcpipErr.String())
 	}
-	clientpkg.RegisterIPUpdateHandler(client, s.updateIP)
+	if setter, ok := client.(ipUpdateHandlerSetter); ok {
+		setter.SetIPUpdateHandler(s.updateIP)
+	}
 
 	sOpt := tcpip.TCPSACKEnabled(true)
 	s.gvisorStack.SetTransportProtocolOption(tcp.ProtocolNumber, &sOpt)
@@ -228,6 +242,9 @@ func (s *Stack) readPackets() error {
 	buf := make([]byte, maxInboundPacketSize)
 	for {
 		n, err := s.endpoint.l3Conn.Read(buf)
+		if errors.Is(err, io.ErrShortBuffer) {
+			continue // The packet-oriented reader already consumed the oversized packet.
+		}
 		if err != nil {
 			return err
 		}

@@ -9,33 +9,50 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
-	"io"
 	"net"
-
-	"github.com/HIkaede/hust-connect/internal/core/client"
+	"time"
 )
 
-func tlsConfig(config *tls.Config, keyLogWriter io.Writer) *tls.Config {
-	if config == nil {
-		config = &tls.Config{}
-	} else {
-		config = config.Clone()
+// withHandshakeDeadline bounds both directions of the protocol exchange. Wait
+// for the cancellation callback before clearing deadlines on a live connection.
+func withHandshakeDeadline(ctx context.Context, conn net.Conn, exchange func() error) error {
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-	if keyLogWriter != nil {
-		config.KeyLogWriter = keyLogWriter
+	deadline, hasDeadline := ctx.Deadline()
+	if hasDeadline {
+		if err := conn.SetDeadline(deadline); err != nil {
+			return err
+		}
 	}
-	return config
+	interrupted := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		_ = conn.SetDeadline(time.Now())
+		close(interrupted)
+	})
+	err := exchange()
+	if !stop() {
+		<-interrupted
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
+	}
+	if err == nil && hasDeadline {
+		return conn.SetDeadline(time.Time{})
+	}
+	return err
 }
 
-// tunnelTLSConfig mirrors the official client's standard TLS transport.
-func tunnelTLSConfig(keyLogWriter io.Writer) *tls.Config {
-	return tlsConfig(&tls.Config{
-		InsecureSkipVerify:     true,
+func (c *Client) tunnelTLSConfig() *tls.Config {
+	return &tls.Config{
+		RootCAs:                c.rootCAs,
+		ServerName:             c.tunnelServerName,
+		KeyLogWriter:           c.tlsKeyLogWriter,
 		SessionTicketsDisabled: true,
-	}, keyLogWriter)
+	}
 }
 
-func dialTLSContext(ctx context.Context, dialer client.UnderlayDialer, network, address string, config *tls.Config) (*tls.Conn, error) {
+func dialTLSContext(ctx context.Context, dialer UnderlayDialer, network, address string, config *tls.Config) (*tls.Conn, error) {
 	if dialer == nil {
 		return nil, errors.New("underlay dialer is required")
 	}

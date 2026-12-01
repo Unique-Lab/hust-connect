@@ -7,18 +7,19 @@ package atrust
 
 import (
 	"container/list"
-	"encoding/binary"
 	"errors"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
-	"github.com/HIkaede/hust-connect/internal/core/zctcpip"
+	"gvisor.dev/gvisor/pkg/tcpip/header"
 )
 
 const (
 	defaultConntrackMaxEntries = 16384
 	defaultPendingPacketLimit  = 1024
+	maxPendingBytes            = 8 << 20
 	tcpOutboundSynTTL          = 60 * time.Second
 	tcpInboundSynTTL           = 120 * time.Second
 	tcpSynAckTTL               = 60 * time.Second
@@ -66,6 +67,7 @@ type conntrack struct {
 	authRetryAt  time.Time
 	sendMu       sync.Mutex
 	pending      [][]byte
+	pendingSize  int64
 	lastSeen     time.Time
 	expiresAt    time.Time
 	tcpState     uint8
@@ -75,23 +77,25 @@ type conntrack struct {
 }
 
 type conntrackMgr struct {
-	mu         sync.Mutex
-	nextAuthID uint64
-	byKey      map[string]*conntrack
-	byID       map[uint64]*conntrack
-	lru        list.List
-	ttl        time.Duration
-	maxEntries int
-	now        func() time.Time
-	closed     bool
+	mu           sync.Mutex
+	nextAuthID   uint64
+	byKey        map[string]*conntrack
+	byID         map[uint64]*conntrack
+	lru          list.List
+	ttl          time.Duration
+	maxEntries   int
+	pendingBytes *atomic.Int64
+	now          func() time.Time
+	closed       bool
 }
 
 func newConntrackMgr() *conntrackMgr {
 	return &conntrackMgr{
-		byKey:      make(map[string]*conntrack),
-		byID:       make(map[uint64]*conntrack),
-		maxEntries: defaultConntrackMaxEntries,
-		now:        time.Now,
+		byKey:        make(map[string]*conntrack),
+		byID:         make(map[uint64]*conntrack),
+		maxEntries:   defaultConntrackMaxEntries,
+		pendingBytes: new(atomic.Int64),
+		now:          time.Now,
 	}
 }
 
@@ -110,12 +114,26 @@ func (m *conntrackMgr) getByID(authID uint64) *conntrack {
 func (m *conntrackMgr) getByAuthResponseIP(ip authIP) *conntrack {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	src, dst := net.ParseIP(ip.SrcAddr), net.ParseIP(ip.DestAddr)
+	if src == nil || dst == nil {
+		return nil
+	}
+	var match *conntrack
 	for _, ct := range m.byKey {
 		meta := ct.authMeta
-		if authIPType(meta.atype) == ip.Atype && meta.srcPort == ip.SrcPort && meta.dstPort == ip.DestPort &&
-			meta.srcIP.Equal(net.ParseIP(ip.SrcAddr)) && meta.dstIP.Equal(net.ParseIP(ip.DestAddr)) {
-			return ct
+		if ip.Protocol != 0 && meta.proto != ip.Protocol {
+			continue
 		}
+		if authIPType(meta.atype) == ip.Atype && meta.srcPort == ip.SrcPort && meta.dstPort == ip.DestPort &&
+			meta.srcIP.Equal(src) && meta.dstIP.Equal(dst) {
+			if match != nil {
+				return nil
+			}
+			match = ct
+		}
+	}
+	if match != nil && match.authStarted != 0 {
+		return match
 	}
 	return nil
 }
@@ -124,11 +142,13 @@ func (m *conntrackMgr) getOrCreate(key, appID, nodeGroupID string) *conntrack {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	now := m.now()
-	m.removeExpiredLocked(now)
 	if ct := m.byKey[key]; ct != nil {
-		ct.lastSeen = now
-		m.lru.MoveToBack(ct.lruElement)
-		return ct
+		if !m.expired(ct, now) && ct.appID == appID && ct.nodeGroupID == nodeGroupID {
+			ct.lastSeen = now
+			m.lru.MoveToBack(ct.lruElement)
+			return ct
+		}
+		m.removeLocked(ct, errConntrackEvicted)
 	}
 	m.nextAuthID++
 	ct := &conntrack{
@@ -164,16 +184,18 @@ func (m *conntrackMgr) observePacket(key string, packet []byte, incoming bool) b
 	now := m.now()
 	ct.lastSeen = now
 	m.lru.MoveToBack(ct.lruElement)
-	ipPacket := zctcpip.IPv4Packet(packet)
-	if !ipPacket.Valid() {
+	ipPacket := header.IPv4(packet)
+	if !ipPacket.IsValid(len(ipPacket)) {
 		ct.expiresAt = now.Add(defaultConntrackTTL)
 		return true
 	}
-	ct.authMeta.proto = int(ipPacket.Protocol())
-	switch ipPacket.Protocol() {
-	case zctcpip.TCP:
-		tcpPacket := zctcpip.TCPPacket(ipPacket.Payload())
-		if !tcpPacket.Valid() {
+	if ipPacket.FragmentOffset() != 0 {
+		return true
+	}
+	switch ipPacket.TransportProtocol() {
+	case header.TCPProtocolNumber:
+		tcpPacket := header.TCP(ipPacket.Payload())
+		if len(tcpPacket) < header.TCPMinimumSize {
 			ct.expiresAt = now.Add(defaultConntrackTTL)
 			return true
 		}
@@ -183,9 +205,9 @@ func (m *conntrackMgr) observePacket(key string, packet []byte, incoming bool) b
 		}
 		ct.observeTCP(tcpPacket, direction)
 		ct.expiresAt = now.Add(ct.tcpTTL)
-	case zctcpip.UDP:
+	case header.UDPProtocolNumber:
 		ct.expiresAt = now.Add(udpConntrackTTL)
-	case zctcpip.ICMP:
+	case header.ICMPv4ProtocolNumber:
 		ct.expiresAt = now.Add(icmpConntrackTTL)
 	default:
 		ct.expiresAt = now.Add(defaultConntrackTTL)
@@ -193,9 +215,9 @@ func (m *conntrackMgr) observePacket(key string, packet []byte, incoming bool) b
 	return true
 }
 
-func (ct *conntrack) observeTCP(packet zctcpip.TCPPacket, direction int) {
+func (ct *conntrack) observeTCP(packet header.TCP, direction int) {
 	flags := packet.Flags()
-	if flags&zctcpip.TCPRst != 0 {
+	if flags&header.TCPFlagRst != 0 {
 		ct.tcpState = tcpStateReset
 		ct.tcpTTL = tcpResetTTL
 		return
@@ -203,12 +225,12 @@ func (ct *conntrack) observeTCP(packet zctcpip.TCPPacket, direction int) {
 	if ct.tcpTTL == 0 {
 		ct.tcpTTL = defaultConntrackTTL
 	}
-	sequence := binary.BigEndian.Uint32(packet[4:8])
-	acknowledgment := binary.BigEndian.Uint32(packet[8:12])
+	sequence := packet.SequenceNumber()
+	acknowledgment := packet.AckNumber()
 
 	switch ct.tcpState {
 	case tcpStateReset:
-		if flags&zctcpip.TCPSyn == 0 {
+		if flags&header.TCPFlagSyn == 0 {
 			return
 		}
 		ct.tcpSeq = sequence
@@ -220,10 +242,10 @@ func (ct *conntrack) observeTCP(packet zctcpip.TCPPacket, direction int) {
 			ct.tcpTTL = tcpOutboundSynTTL
 		}
 	case tcpStateInboundSyn:
-		if direction != 0 || flags&zctcpip.TCPSyn == 0 {
+		if direction != 0 || flags&header.TCPFlagSyn == 0 {
 			return
 		}
-		if flags&zctcpip.TCPAck != 0 && acknowledgment == ct.tcpSeq+1 {
+		if flags&header.TCPFlagAck != 0 && acknowledgment == ct.tcpSeq+1 {
 			ct.tcpState = tcpStateEstablished
 			ct.tcpTTL = tcpEstablishedTTL
 			return
@@ -232,13 +254,13 @@ func (ct *conntrack) observeTCP(packet zctcpip.TCPPacket, direction int) {
 		ct.tcpSeq = sequence
 		ct.tcpTTL = tcpSynAckTTL
 	case tcpStateOutboundSyn:
-		if direction == 1 && flags&(zctcpip.TCPSyn|zctcpip.TCPAck) == zctcpip.TCPSyn|zctcpip.TCPAck && acknowledgment == ct.tcpSeq+1 {
+		if direction == 1 && flags&(header.TCPFlagSyn|header.TCPFlagAck) == header.TCPFlagSyn|header.TCPFlagAck && acknowledgment == ct.tcpSeq+1 {
 			ct.tcpState = tcpStateSynAck
 			ct.tcpSeq = sequence
 			ct.tcpTTL = tcpSynAckTTL
 		}
 	case tcpStateSynAck:
-		if direction == 0 && flags&zctcpip.TCPAck != 0 && acknowledgment == ct.tcpSeq+1 {
+		if direction == 0 && flags&header.TCPFlagAck != 0 && acknowledgment == ct.tcpSeq+1 {
 			ct.tcpState = tcpStateEstablished
 			ct.tcpTTL = tcpEstablishedTTL
 			return
@@ -247,20 +269,20 @@ func (ct *conntrack) observeTCP(packet zctcpip.TCPPacket, direction int) {
 	case tcpStateEstablished:
 		ct.observeTCPFin(flags, direction)
 	case tcpStateInboundFin:
-		if direction == 0 && flags&zctcpip.TCPFin != 0 {
+		if direction == 0 && flags&header.TCPFlagFin != 0 {
 			ct.tcpState = tcpStateInboundFirstClosed
 			ct.tcpTTL = tcpInboundFirstClosedTTL
 		}
 	case tcpStateOutboundFin:
-		if direction == 1 && flags&zctcpip.TCPFin != 0 {
+		if direction == 1 && flags&header.TCPFlagFin != 0 {
 			ct.tcpState = tcpStateOutboundFirstClosed
 			ct.tcpTTL = tcpOutboundFirstClosedTTL
 		}
 	}
 }
 
-func (ct *conntrack) observeTCPFin(flags uint16, direction int) {
-	if flags&zctcpip.TCPFin == 0 {
+func (ct *conntrack) observeTCPFin(flags header.TCPFlags, direction int) {
+	if flags&header.TCPFlagFin == 0 {
 		return
 	}
 	if direction == 1 {
@@ -268,10 +290,6 @@ func (ct *conntrack) observeTCPFin(flags uint16, direction int) {
 	} else {
 		ct.tcpState = tcpStateOutboundFin
 	}
-}
-
-func (m *conntrackMgr) markAuth(authID uint64, token string, err error) {
-	m.completeAuth(authID, token, err)
 }
 
 func (m *conntrackMgr) completeAuth(authID uint64, token string, err error) (*conntrack, [][]byte) {
@@ -287,7 +305,8 @@ func (m *conntrackMgr) completeAuth(authID uint64, token string, err error) (*co
 	default:
 	}
 	packets := ct.pending
-	ct.pending = nil
+	m.clearPendingLocked(ct)
+	ct.authDeadline = time.Time{}
 	if token != "" {
 		ct.connectToken = token
 	}
@@ -319,7 +338,17 @@ func (m *conntrackMgr) cachePacket(ct *conntrack, meta packetMeta, packet []byte
 	if len(ct.pending) >= defaultPendingPacketLimit {
 		return false, errPendingPacketCacheFull
 	}
-	ct.authMeta = meta
+	size := int64(len(packet))
+	if m.pendingBytes.Add(size) > maxPendingBytes {
+		m.pendingBytes.Add(-size)
+		return false, errPendingPacketCacheFull
+	}
+	ct.pendingSize += size
+	if len(ct.pending) == 0 {
+		meta.srcIP = append(net.IP(nil), meta.srcIP...)
+		meta.dstIP = append(net.IP(nil), meta.dstIP...)
+		ct.authMeta = meta
+	}
 	copyOfPacket := append([]byte(nil), packet...)
 	ct.pending = append(ct.pending, copyOfPacket)
 	return true, nil
@@ -427,15 +456,24 @@ func (m *conntrackMgr) removeExpiredLocked(now time.Time) {
 	for element := m.lru.Front(); element != nil; {
 		next := element.Next()
 		ct := element.Value.(*conntrack)
-		expiresAt := ct.expiresAt
-		if m.ttl > 0 {
-			expiresAt = ct.lastSeen.Add(m.ttl)
-		}
-		if !now.Before(expiresAt) {
+		if m.expired(ct, now) {
 			m.removeLocked(ct, errConntrackEvicted)
 		}
 		element = next
 	}
+}
+
+func (m *conntrackMgr) expired(ct *conntrack, now time.Time) bool {
+	if m.ttl > 0 {
+		return !now.Before(ct.lastSeen.Add(m.ttl))
+	}
+	return !now.Before(ct.expiresAt)
+}
+
+func (m *conntrackMgr) clearPendingLocked(ct *conntrack) {
+	m.pendingBytes.Add(-ct.pendingSize)
+	ct.pendingSize = 0
+	ct.pending = nil
 }
 
 func (m *conntrackMgr) removeOldestLocked() {
@@ -446,7 +484,7 @@ func (m *conntrackMgr) removeOldestLocked() {
 
 func (m *conntrackMgr) removeLocked(ct *conntrack, err error) {
 	m.removeIndexesLocked(ct)
-	ct.pending = nil
+	m.clearPendingLocked(ct)
 	select {
 	case <-ct.authCh:
 	default:

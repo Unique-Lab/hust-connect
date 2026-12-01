@@ -6,6 +6,8 @@
 package auth
 
 import (
+	"context"
+	"crypto/x509"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -13,7 +15,13 @@ import (
 )
 
 func newTLSTestSession(server *httptest.Server) *Session {
-	return NewSession(strings.TrimPrefix(server.URL, "https://"), nil)
+	return newTLSTestSessionContext(context.Background(), server)
+}
+
+func newTLSTestSessionContext(ctx context.Context, server *httptest.Server) *Session {
+	roots := x509.NewCertPool()
+	roots.AddCert(server.Certificate())
+	return NewSessionContext(ctx, strings.TrimPrefix(server.URL, "https://"), roots, nil)
 }
 
 func TestNewSessionUsesTLSKeyLogWriter(t *testing.T) {

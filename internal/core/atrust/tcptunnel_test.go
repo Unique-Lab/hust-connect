@@ -20,9 +20,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/HIkaede/hust-connect/internal/core/client"
-	"github.com/HIkaede/hust-connect/internal/core/ipresource"
-	"github.com/HIkaede/hust-connect/internal/core/resolve"
+	"github.com/HIkaede/hust-connect/internal/core/policy"
 )
 
 func TestTCPTunnelReadDecodesDownstreamFramesAcrossBufferSizes(t *testing.T) {
@@ -282,7 +280,7 @@ func (c *recordingConn) SetWriteDeadline(time.Time) error { return nil }
 func (c *recordingConn) CloseRead() error                 { c.readClosed = true; return nil }
 func (c *recordingConn) CloseWrite() error                { c.writeClosed = true; return nil }
 
-func TestTCPTunnelCloseSendsCloseFrame(t *testing.T) {
+func TestTCPTunnelCloseClosesTransport(t *testing.T) {
 	underlying := &recordingConn{}
 	conn := &tcpTunnelConn{tlsConn: underlying, reuse: true}
 
@@ -292,8 +290,8 @@ func TestTCPTunnelCloseSendsCloseFrame(t *testing.T) {
 	if !underlying.closed {
 		t.Fatal("Close() did not close the underlying connection")
 	}
-	if got, want := underlying.Bytes(), []byte{0x01, 0x01, 0x00, 0x00}; !bytes.Equal(got, want) {
-		t.Fatalf("Close() wrote % X, want % X", got, want)
+	if underlying.Len() != 0 {
+		t.Fatal("full close attempted to write to the transport")
 	}
 }
 
@@ -625,7 +623,7 @@ func TestConnectReplyParserPreservesFollowingPayload(t *testing.T) {
 	}()
 
 	reader := bufio.NewReader(client)
-	reuse, err := waitForTCPConnectReply(context.Background(), client, reader)
+	reuse, err := readTCPConnectReply(reader)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -730,6 +728,13 @@ func runTCPConnectExchange(t *testing.T, status byte) error {
 	return err
 }
 
+func waitForTCPConnect(ctx context.Context, conn net.Conn, reader *bufio.Reader) error {
+	return withHandshakeDeadline(ctx, conn, func() error {
+		_, err := readTCPConnectReply(reader)
+		return err
+	})
+}
+
 func TestWaitForTCPConnectStatus(t *testing.T) {
 	tests := []struct {
 		name       string
@@ -810,84 +815,52 @@ func TestWaitForTCPConnectRejectsMalformedResponse(t *testing.T) {
 	}
 }
 
-func TestMatchTCPIPResourceUsesLastMatchingRule(t *testing.T) {
-	resources := []client.IPResource{
-		{IPMin: net.IPv4(10, 0, 0, 1), IPMax: net.IPv4(10, 0, 0, 10), PortMin: 443, PortMax: 443, Protocol: "tcp", AppID: "first"},
-		{IPMin: net.IPv4(10, 0, 0, 1), IPMax: net.IPv4(10, 0, 0, 10), PortMin: 1, PortMax: 65535, Protocol: "all", AppID: "last"},
+func TestDialTCPUsesSelectedRoute(t *testing.T) {
+	ip := net.IPv4(10, 0, 0, 1)
+	atrustClient := &Client{resourceIndex: policy.NewIPIndex([]policy.IPResource{{IPMin: ip, IPMax: ip, Protocol: "tcp", PortMin: 443, PortMax: 443, AppID: "other", NodeGroupID: "other-node"}})}
+	addr := &net.TCPAddr{IP: ip, Port: 443}
+	_, err := atrustClient.DialTCP(context.Background(), addr, policy.Route{AppID: "selected", NodeGroupID: "selected-node"})
+	if err == nil || !strings.Contains(err.Error(), "selected-node") {
+		t.Fatalf("selected node error = %v", err)
 	}
-	resource, ok := matchTCPIPResource(ipresource.New(resources), &net.TCPAddr{IP: net.IPv4(10, 0, 0, 5), Port: 443}, false)
-	if !ok {
-		t.Fatal("matchTCPIPResource() did not find matching resource")
-	}
-	if resource.AppID != "last" {
-		t.Fatalf("matched AppID = %q, want last matching rule", resource.AppID)
-	}
-}
-
-func TestMatchTCPIPResourceRejectsTCPPrefL3(t *testing.T) {
-	resources := []client.IPResource{{
-		IPMin: net.IPv4(10, 0, 0, 1), IPMax: net.IPv4(10, 0, 0, 10), PortMin: 443, PortMax: 443,
-		Protocol: "tcp", AppID: "l3-app", EnableTCPPrefL3: true,
-	}}
-	if resource, ok := matchTCPIPResource(ipresource.New(resources), &net.TCPAddr{IP: net.IPv4(10, 0, 0, 5), Port: 443}, false); ok {
-		t.Fatalf("matchTCPIPResource() = %#v, want no TCP tunnel resource", resource)
+	_, err = atrustClient.DialTCP(context.Background(), addr, policy.Route{})
+	if !errors.Is(err, policy.ErrResourceNotFound) {
+		t.Fatalf("empty route error = %v", err)
 	}
 }
 
-func TestMatchTCPIPResourceAllowsTCPPrefL3Fallback(t *testing.T) {
-	resources := []client.IPResource{{
-		IPMin: net.IPv4(192, 0, 2, 1), IPMax: net.IPv4(192, 0, 2, 254), PortMin: 1, PortMax: 65535,
-		Protocol: "tcp", AppID: "l3-app", EnableTCPPrefL3: true,
-	}}
-	resource, ok := matchTCPIPResource(ipresource.New(resources), &net.TCPAddr{IP: net.IPv4(192, 0, 2, 120), Port: 2222}, true)
-	if !ok || resource.AppID != "l3-app" {
-		t.Fatalf("matchTCPIPResource() = (%#v, %t), want l3-app fallback", resource, ok)
-	}
+type writeSignalConn struct {
+	net.Conn
+	writing chan struct{}
 }
 
-func TestMatchTCPIPResourceFallbackStillPrefersRegularTCPResource(t *testing.T) {
-	resources := []client.IPResource{
-		{IPMin: net.IPv4(192, 0, 2, 1), IPMax: net.IPv4(192, 0, 2, 254), PortMin: 1, PortMax: 65535, Protocol: "tcp", AppID: "tcp-app"},
-		{IPMin: net.IPv4(192, 0, 2, 1), IPMax: net.IPv4(192, 0, 2, 254), PortMin: 1, PortMax: 65535, Protocol: "tcp", AppID: "l3-app", EnableTCPPrefL3: true},
-	}
-	resource, ok := matchTCPIPResource(ipresource.New(resources), &net.TCPAddr{IP: net.IPv4(192, 0, 2, 120), Port: 2222}, true)
-	if !ok || resource.AppID != "tcp-app" {
-		t.Fatalf("matchTCPIPResource() = (%#v, %t), want regular tcp-app", resource, ok)
-	}
+func (c *writeSignalConn) Write(p []byte) (int, error) {
+	close(c.writing)
+	return c.Conn.Write(p)
 }
 
-func TestDialTCPAllowsTCPPrefL3DomainFallback(t *testing.T) {
-	atrustClient := &Client{resourceIndex: ipresource.New(nil)}
-	resource := client.DomainResource{
-		PortMin: 1, PortMax: 65535, Protocol: "tcp", AppID: "l3-app", NodeGroupID: "test-node-group", EnableTCPPrefL3: true,
+func TestTCPTunnelFullCloseInterruptsWrite(t *testing.T) {
+	local, peer := net.Pipe()
+	defer peer.Close()
+	underlying := &writeSignalConn{Conn: local, writing: make(chan struct{})}
+	conn := &tcpTunnelConn{tlsConn: underlying, reuse: true}
+	wrote := make(chan error, 1)
+	go func() {
+		_, err := conn.Write([]byte{1})
+		wrote <- err
+	}()
+	<-underlying.writing
+	closed := make(chan error, 1)
+	go func() { closed <- conn.Close() }()
+	select {
+	case err := <-closed:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Close waited for the blocked writer")
 	}
-	ctx := context.WithValue(context.Background(), resolve.ContextKeyDomainResource, resource)
-	ctx = resolve.WithIgnoreTCPPrefL3(ctx)
-	_, err := atrustClient.DialTCP(ctx, &net.TCPAddr{IP: net.IPv4(192, 0, 2, 120), Port: 2222})
-	if err == nil || errors.Is(err, client.ErrResourceNotFound) || !strings.Contains(err.Error(), "no available aTrust node") {
-		t.Fatalf("DialTCP() error = %v, want resource accepted before missing-node error", err)
-	}
-}
-
-func TestDialTCPRejectsTCPPrefL3DomainWithoutFallback(t *testing.T) {
-	atrustClient := &Client{resourceIndex: ipresource.New(nil)}
-	resource := client.DomainResource{
-		PortMin: 1, PortMax: 65535, Protocol: "tcp", AppID: "l3-app", NodeGroupID: "test-node-group", EnableTCPPrefL3: true,
-	}
-	ctx := context.WithValue(context.Background(), resolve.ContextKeyDomainResource, resource)
-	_, err := atrustClient.DialTCP(ctx, &net.TCPAddr{IP: net.IPv4(192, 0, 2, 120), Port: 2222})
-	if !errors.Is(err, client.ErrResourceNotFound) || !strings.Contains(err.Error(), "prefers L3 tunnel") {
-		t.Fatalf("DialTCP() error = %v, want TCP-prefers-L3 rejection", err)
-	}
-}
-
-func TestDialTCPRejectsDestinationWithoutTCPResource(t *testing.T) {
-	atrustClient := &Client{resourceIndex: ipresource.New(nil)}
-	_, err := atrustClient.DialTCP(context.Background(), &net.TCPAddr{
-		IP:   net.IPv4(223, 5, 5, 5),
-		Port: 53,
-	})
-	if !errors.Is(err, client.ErrResourceNotFound) {
-		t.Fatalf("DialTCP() error = %v, want client.ErrResourceNotFound", err)
+	if err := <-wrote; err == nil {
+		t.Fatal("blocked write succeeded on a closed transport")
 	}
 }

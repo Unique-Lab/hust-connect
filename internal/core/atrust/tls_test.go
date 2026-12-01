@@ -7,19 +7,48 @@ package atrust
 
 import (
 	"bytes"
+	"context"
 	"crypto/tls"
+	"crypto/x509"
+	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
-func TestTunnelTLSConfigMatchesOfficialTransport(t *testing.T) {
-	config := tunnelTLSConfig(nil)
+func TestHandshakeCancellationInterruptsInitialWrite(t *testing.T) {
+	conn, peer := net.Pipe()
+	defer conn.Close()
+	defer peer.Close()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	started, result := make(chan struct{}), make(chan error, 1)
+	go func() {
+		result <- withHandshakeDeadline(ctx, conn, func() error {
+			close(started)
+			return writeTCPTunnelInitialMessages(conn, []byte("auth"), []byte("destination"))
+		})
+	}()
+	<-started
+	cancel()
+	select {
+	case err := <-result:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("handshake error = %v, want context cancellation", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("handshake write remained blocked after cancellation")
+	}
+}
 
-	if !config.InsecureSkipVerify {
-		t.Fatal("tunnel certificate verification must be disabled")
+func TestTunnelTLSConfigVerifiesPeerIdentity(t *testing.T) {
+	config := (&Client{}).tunnelTLSConfig()
+
+	if config.InsecureSkipVerify {
+		t.Fatal("tunnel certificate verification must be enabled")
 	}
 	if !config.SessionTicketsDisabled {
 		t.Fatal("tunnel TLS session tickets must be disabled")
@@ -34,7 +63,7 @@ func TestTunnelTLSConfigMatchesOfficialTransport(t *testing.T) {
 
 func TestTunnelTLSConfigUsesKeyLogWriter(t *testing.T) {
 	var writer bytes.Buffer
-	config := tunnelTLSConfig(&writer)
+	config := (&Client{tlsKeyLogWriter: &writer}).tunnelTLSConfig()
 	if config.KeyLogWriter != &writer {
 		t.Fatal("tunnel TLS config did not receive the client key-log writer")
 	}
@@ -46,9 +75,11 @@ func TestDialTLSContextUsesCallerKeyLogWriter(t *testing.T) {
 
 	dialer := &net.Dialer{}
 	var keyLog bytes.Buffer
+	roots := x509.NewCertPool()
+	roots.AddCert(server.Certificate())
 	base := &tls.Config{
-		InsecureSkipVerify: true,
-		KeyLogWriter:       &keyLog,
+		RootCAs:      roots,
+		KeyLogWriter: &keyLog,
 	}
 	conn, err := dialTLSContext(t.Context(), dialer, "tcp", server.Listener.Addr().String(), base)
 	if err != nil {
@@ -62,5 +93,35 @@ func TestDialTLSContextUsesCallerKeyLogWriter(t *testing.T) {
 	}
 	if !strings.Contains(keyLog.String(), "CLIENT_") {
 		t.Fatalf("key log does not contain client secrets: %q", keyLog.String())
+	}
+}
+
+func TestTunnelVerifiesNodeIdentityWithExplicitRoots(t *testing.T) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	defer server.Close()
+
+	roots := x509.NewCertPool()
+	roots.AddCert(server.Certificate())
+	for _, tt := range []struct {
+		name, identity string
+		roots          *x509.CertPool
+		wantOK         bool
+	}{
+		{"system distrusts test CA", "", nil, false},
+		{"advertised IP", "", roots, true},
+		{"configured DNS name", server.Certificate().DNSNames[0], roots, true},
+		{"wrong DNS name", "wrong.invalid", roots, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			c := NewClient(ClientOptions{RootCAs: tt.roots, TunnelServerName: tt.identity})
+			defer c.Close()
+			conn, err := dialTLSContext(t.Context(), &net.Dialer{}, "tcp", server.Listener.Addr().String(), c.tunnelTLSConfig())
+			if conn != nil {
+				conn.Close()
+			}
+			if (err == nil) != tt.wantOK {
+				t.Fatalf("TLS handshake error = %v, want success %t", err, tt.wantOK)
+			}
+		})
 	}
 }

@@ -3,18 +3,16 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-only
 
-package ipresource
+package policy
 
 import (
 	"encoding/binary"
 	"net"
 	"sort"
-
-	"github.com/HIkaede/hust-connect/internal/core/client"
 )
 
 type indexedResource struct {
-	resource client.IPResource
+	resource IPResource
 	start    uint32
 	end      uint32
 	order    int
@@ -27,11 +25,11 @@ type node struct {
 	right    *node
 }
 
-type Index struct {
+type IPIndex struct {
 	root *node
 }
 
-func New(resources []client.IPResource) *Index {
+func NewIPIndex(resources []IPResource) *IPIndex {
 	indexed := make([]indexedResource, 0, len(resources))
 	for order, resource := range resources {
 		start, startOK := IPv4Uint32(resource.IPMin)
@@ -42,7 +40,7 @@ func New(resources []client.IPResource) *Index {
 		indexed = append(indexed, indexedResource{resource: resource, start: start, end: end, order: order})
 	}
 	sort.SliceStable(indexed, func(i, j int) bool { return indexed[i].start < indexed[j].start })
-	return &Index{root: build(indexed)}
+	return &IPIndex{root: build(indexed)}
 }
 
 func build(resources []indexedResource) *node {
@@ -63,36 +61,36 @@ func build(resources []indexedResource) *node {
 	return n
 }
 
-func (i *Index) Match(destination net.IP, protocol string, port int) (client.IPResource, bool) {
+func (i *IPIndex) Match(destination net.IP, protocol string, port int) (IPResource, bool) {
 	return i.match(destination, protocol, port, false, nil)
 }
 
-func (i *Index) MatchLast(destination net.IP, protocol string, port int) (client.IPResource, bool) {
+func (i *IPIndex) MatchLast(destination net.IP, protocol string, port int) (IPResource, bool) {
 	return i.match(destination, protocol, port, true, nil)
 }
 
-func (i *Index) MatchWhere(destination net.IP, protocol string, port int, accept func(client.IPResource) bool) (client.IPResource, bool) {
+func (i *IPIndex) MatchWhere(destination net.IP, protocol string, port int, accept func(IPResource) bool) (IPResource, bool) {
 	return i.match(destination, protocol, port, false, accept)
 }
 
-func (i *Index) MatchLastWhere(destination net.IP, protocol string, port int, accept func(client.IPResource) bool) (client.IPResource, bool) {
+func (i *IPIndex) MatchLastWhere(destination net.IP, protocol string, port int, accept func(IPResource) bool) (IPResource, bool) {
 	return i.match(destination, protocol, port, true, accept)
 }
 
-func (i *Index) match(destination net.IP, protocol string, port int, preferLast bool, accept func(client.IPResource) bool) (client.IPResource, bool) {
+func (i *IPIndex) match(destination net.IP, protocol string, port int, preferLast bool, accept func(IPResource) bool) (IPResource, bool) {
 	ip, ok := IPv4Uint32(destination)
 	if !ok || i == nil || i.root == nil {
-		return client.IPResource{}, false
+		return IPResource{}, false
 	}
 	var best *indexedResource
 	i.root.match(ip, protocol, port, preferLast, accept, &best)
 	if best == nil {
-		return client.IPResource{}, false
+		return IPResource{}, false
 	}
 	return best.resource, true
 }
 
-func (n *node) match(ip uint32, protocol string, port int, preferLast bool, accept func(client.IPResource) bool, best **indexedResource) {
+func (n *node) match(ip uint32, protocol string, port int, preferLast bool, accept func(IPResource) bool, best **indexedResource) {
 	if n.maxEnd < ip {
 		return
 	}
@@ -118,4 +116,14 @@ func IPv4Uint32(ip net.IP) (uint32, bool) {
 		return 0, false
 	}
 	return binary.BigEndian.Uint32(ip), true
+}
+
+// MatchTunnel preserves gateway order among rules for the same tunnel type.
+func (i *IPIndex) MatchTunnel(ip net.IP, network string, port int) (IPResource, bool) {
+	if network == "tcp" {
+		if rule, ok := i.MatchWhere(ip, network, port, func(r IPResource) bool { return !r.EnableTCPPrefL3 }); ok {
+			return rule, true
+		}
+	}
+	return i.Match(ip, network, port)
 }

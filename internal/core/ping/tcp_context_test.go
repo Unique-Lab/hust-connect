@@ -23,7 +23,7 @@ func TestTCPingStartWithContextStopsBlockedDial(t *testing.T) {
 		Host:     "node.example.test",
 		Port:     443,
 		Counter:  1,
-		Interval: time.Millisecond,
+		Interval: time.Minute,
 		Timeout:  time.Minute,
 	})
 	tcping.SetDialContext(func(ctx context.Context, _, _ string) (net.Conn, error) {

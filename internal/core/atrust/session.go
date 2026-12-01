@@ -16,21 +16,40 @@ import (
 	"github.com/HIkaede/hust-connect/internal/core/log"
 )
 
-func (c *Client) sessionSID() (string, error) {
+type sessionTicket struct {
+	sid        string
+	generation uint64
+}
+
+func (c *Client) sessionSID() (sessionTicket, error) {
 	c.sessionMu.RLock()
 	defer c.sessionMu.RUnlock()
-	return c.SID, c.sessionErr
+	return c.ticket, c.sessionErr
 }
 
 func (c *Client) setSessionSID(sid string, err error) {
 	c.sessionMu.Lock()
-	c.SID, c.sessionErr = sid, err
+	c.ticket = sessionTicket{sid, c.ticket.generation + 1}
+	c.sessionErr = err
 	c.sessionMu.Unlock()
 }
 
-func (c *Client) invalidateSession(err error) {
-	c.setSessionSID("", err)
-	c.lifecycleCancel(err)
+func (c *Client) invalidateSession(generation uint64, err error) {
+	c.updateSession(generation, "", err)
+}
+
+func (c *Client) updateSession(generation uint64, sid string, err error) bool {
+	c.sessionMu.Lock()
+	defer c.sessionMu.Unlock()
+	if c.ticket.generation != generation {
+		return false
+	}
+	c.ticket = sessionTicket{sid, generation + 1}
+	c.sessionErr = err
+	if err != nil {
+		c.lifecycleCancel(err)
+	}
+	return true
 }
 
 func (c *Client) startSessionRefresh(refresh func(context.Context) (auth.LoginResult, error), data auth.ClientAuthData, save func([]byte) error, interval time.Duration) {
@@ -45,22 +64,26 @@ func (c *Client) startSessionRefresh(refresh func(context.Context) (auth.LoginRe
 				return
 			case <-timer.C:
 			}
+			ticket, _ := c.sessionSID()
 			snapshot, err := refresh(c.lifecycleCtx)
 			if c.lifecycleCtx.Err() != nil {
 				return
 			}
 			if errors.Is(err, auth.ErrSessionInvalid) {
-				c.invalidateSession(fmt.Errorf("aTrust session maintenance: %w", err))
-				return
+				c.invalidateSession(ticket.generation, fmt.Errorf("aTrust session maintenance: %w", err))
+				timer.Reset(interval)
+				continue
 			}
 			if err != nil {
 				log.Printf("aTrust authConfig refresh failed: %v", err)
 				timer.Reset(min(interval, time.Minute))
 				continue
 			}
-			oldSID, _ := c.sessionSID()
-			c.setSessionSID(snapshot.SID, nil)
-			log.Printf("aTrust session refreshed (SID changed: %t)", oldSID != snapshot.SID)
+			if !c.updateSession(ticket.generation, snapshot.SID, nil) {
+				timer.Reset(interval)
+				continue
+			}
+			log.Printf("aTrust session refreshed (SID changed: %t)", ticket.sid != snapshot.SID)
 			data.Cookies = snapshot.Cookies
 			if save != nil {
 				encoded, err := json.Marshal(data)

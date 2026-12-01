@@ -22,10 +22,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/HIkaede/hust-connect/internal/core/client"
-	"github.com/HIkaede/hust-connect/internal/core/ipresource"
 	zlog "github.com/HIkaede/hust-connect/internal/core/log"
-	"github.com/HIkaede/hust-connect/internal/core/zctcpip"
+	"github.com/HIkaede/hust-connect/internal/core/policy"
+	"gvisor.dev/gvisor/pkg/tcpip"
+	"gvisor.dev/gvisor/pkg/tcpip/header"
 )
 
 func newSessionTestClient() *Client {
@@ -158,18 +158,79 @@ func TestTunnelAuthUsesContextDeadline(t *testing.T) {
 	ctx, cancel := context.WithDeadline(context.Background(), wantDeadline)
 	defer cancel()
 
-	if err := conn.withContextDeadline(ctx, func() error {
+	if err := withHandshakeDeadline(ctx, conn.tlsConn, func() error {
 		deadlines := transport.recordedDeadlines()
 		if len(deadlines) != 1 || !deadlines[0].Equal(wantDeadline) {
 			t.Fatalf("active deadlines = %v, want [%v]", deadlines, wantDeadline)
 		}
 		return nil
 	}); err != nil {
-		t.Fatalf("withContextDeadline() error = %v", err)
+		t.Fatalf("withHandshakeDeadline() error = %v", err)
 	}
 	deadlines := transport.recordedDeadlines()
 	if len(deadlines) != 2 || !deadlines[1].IsZero() {
 		t.Fatalf("recorded deadlines = %v, want active deadline followed by zero", deadlines)
+	}
+}
+
+type writeDeadlinePipe struct {
+	net.Conn
+	deadline time.Time
+}
+
+func (p *writeDeadlinePipe) SetWriteDeadline(deadline time.Time) error {
+	p.deadline = deadline
+	// Exercise the real timeout path without waiting for the production budget.
+	return p.Conn.SetWriteDeadline(time.Now().Add(10 * time.Millisecond))
+}
+
+func TestL3FrameWriteTimeoutTriggersReconnectPath(t *testing.T) {
+	transport, peer := net.Pipe()
+	defer transport.Close()
+	defer peer.Close()
+	pipe := &writeDeadlinePipe{Conn: transport}
+	conn := &l3TunnelConn{tlsConn: tls.Client(pipe, &tls.Config{ServerName: "node.test"})}
+	start := time.Now()
+	err := conn.writeFrame([]byte{l3Version, cmdHeartbeatReq, 0, 0})
+	var timeout net.Error
+	if !isClosedConnErr(err) || !errors.As(err, &timeout) || !timeout.Timeout() {
+		t.Fatalf("frame write = %v, want a timeout eligible for reconnect", err)
+	}
+	if pipe.deadline.Before(start.Add(l3FrameWriteTimeout)) || pipe.deadline.After(time.Now().Add(l3FrameWriteTimeout)) {
+		t.Fatalf("frame deadline = %v, want write budget %v", pipe.deadline, l3FrameWriteTimeout)
+	}
+}
+
+func TestL3ForwarderEvictsClosedConnectionWhileBlocked(t *testing.T) {
+	conn := &l3TunnelConn{
+		tlsConn:  tls.Client(&trackingNetConn{closed: make(chan struct{})}, &tls.Config{}),
+		closeCh:  make(chan struct{}),
+		incoming: make(chan []byte),
+	}
+	tunnel := &L3Tunnel{
+		closeCh:  make(chan struct{}),
+		dataChan: make(chan []byte),
+		conns:    map[string]*l3TunnelConn{"group": conn},
+	}
+	defer tunnel.Close()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		tunnel.forwardFromConn("group", conn)
+	}()
+	select {
+	case conn.incoming <- make([]byte, 20):
+	case <-time.After(time.Second):
+		t.Fatal("forwarder did not read the packet")
+	}
+	_ = conn.Close()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("forwarder did not exit after close")
+	}
+	if tunnel.conns["group"] != nil {
+		t.Fatal("forwarder left a closed connection in the node cache")
 	}
 }
 
@@ -478,7 +539,7 @@ func TestTunnelRecoversFromDataWriteFailure(t *testing.T) {
 	client := newSessionTestClient()
 	client.BestNodes = map[string]string{"group": "node:443"}
 	manager := newConntrackMgr()
-	packet := zctcpip.IPv4Packet(makeUDPPacket(12345, 53))
+	packet := header.IPv4(makeUDPPacket(12345, 53))
 	meta, err := buildPacketMeta(packet)
 	if err != nil {
 		t.Fatal(err)
@@ -516,7 +577,7 @@ func TestTunnelRecoversFromDataWriteFailure(t *testing.T) {
 		}, nil
 	}
 
-	if err := tunnel.writePacket(packet, "app", "group"); err != nil {
+	if err := tunnel.writePacket(packet, meta, "app", "group"); err != nil {
 		t.Fatal(err)
 	}
 	select {
@@ -581,7 +642,6 @@ func TestReadLoopProcessesControlFramesWhenIncomingQueueIsFull(t *testing.T) {
 		conntrackMgr: newConntrackMgr(),
 	}
 	atomic.StoreInt32(&conn.heartbeatMisses, 2)
-	atomic.StoreUint32(&conn.heartbeatHasWrite, 1)
 	conn.incoming <- []byte("already queued")
 	done := make(chan struct{})
 	go func() {
@@ -596,9 +656,6 @@ func TestReadLoopProcessesControlFramesWhenIncomingQueueIsFull(t *testing.T) {
 	}
 	if misses := atomic.LoadInt32(&conn.heartbeatMisses); misses != 0 {
 		t.Fatalf("heartbeat misses = %d, want control response processed", misses)
-	}
-	if hasWrite := atomic.LoadUint32(&conn.heartbeatHasWrite); hasWrite != 0 {
-		t.Fatalf("heartbeat hasWrite = %d, want control response to clear activity", hasWrite)
 	}
 	if got := <-conn.incoming; !bytes.Equal(got, []byte("already queued")) {
 		t.Fatalf("full queue content changed to % X", got)
@@ -625,15 +682,15 @@ func TestIncomingFullQueueDropsPacket(t *testing.T) {
 
 func TestHeartbeatTimeoutClosesTunnelConnection(t *testing.T) {
 	transport := &trackingNetConn{closed: make(chan struct{})}
+	var probes atomic.Int32
 	conn := &l3TunnelConn{
 		tlsConn:            tls.Client(transport, &tls.Config{InsecureSkipVerify: true}),
 		closeCh:            make(chan struct{}),
 		conntrackMgr:       newConntrackMgr(),
 		heartbeatInterval:  5 * time.Millisecond,
 		heartbeatMissLimit: 2,
-		writeFrameHook:     func([]byte) error { return nil },
+		writeFrameHook:     func([]byte) error { probes.Add(1); return nil },
 	}
-	atomic.StoreInt32(&conn.heartbeatMisses, conn.heartbeatMissLimit)
 
 	go conn.heartbeatLoop()
 	select {
@@ -643,6 +700,9 @@ func TestHeartbeatTimeoutClosesTunnelConnection(t *testing.T) {
 	}
 	select {
 	case <-transport.closed:
+		if probes.Load() != conn.heartbeatMissLimit {
+			t.Fatalf("sent %d probes, want %d", probes.Load(), conn.heartbeatMissLimit)
+		}
 	case <-time.After(time.Second):
 		t.Fatal("heartbeat timeout did not close the transport")
 	}
@@ -674,89 +734,6 @@ func TestHeartbeatWaitsForFirstInterval(t *testing.T) {
 		t.Fatal("heartbeat was not sent after the first interval")
 	}
 	_ = conn.Close()
-}
-
-func TestHeartbeatSuccessfulCommandWriteSuppressesProbe(t *testing.T) {
-	transport := &trackingNetConn{closed: make(chan struct{})}
-	written := make(chan []byte, 2)
-	conn := &l3TunnelConn{
-		tlsConn:            tls.Client(transport, &tls.Config{InsecureSkipVerify: true}),
-		closeCh:            make(chan struct{}),
-		conntrackMgr:       newConntrackMgr(),
-		heartbeatInterval:  40 * time.Millisecond,
-		heartbeatMissLimit: 2,
-		writeFrameHook: func(frame []byte) error {
-			written <- append([]byte(nil), frame...)
-			return nil
-		},
-	}
-	atomic.StoreInt32(&conn.heartbeatMisses, 1)
-	if err := conn.writeFrame([]byte{l3Version, cmdDataReq}); err != nil {
-		t.Fatal(err)
-	}
-	<-written
-	go conn.heartbeatLoop()
-
-	time.Sleep(60 * time.Millisecond)
-	if misses := atomic.LoadInt32(&conn.heartbeatMisses); misses != 0 {
-		t.Fatalf("heartbeat misses = %d, want command activity to clear misses", misses)
-	}
-	select {
-	case frame := <-written:
-		t.Fatalf("heartbeat sent despite command activity: % X", frame)
-	default:
-	}
-	_ = conn.Close()
-}
-
-func TestSuccessfulHeartbeatWriteClearsMissesOnNextTick(t *testing.T) {
-	transport := &trackingNetConn{closed: make(chan struct{})}
-	written := make(chan []byte, 2)
-	conn := &l3TunnelConn{
-		tlsConn:            tls.Client(transport, &tls.Config{InsecureSkipVerify: true}),
-		closeCh:            make(chan struct{}),
-		conntrackMgr:       newConntrackMgr(),
-		heartbeatInterval:  30 * time.Millisecond,
-		heartbeatMissLimit: 2,
-		writeFrameHook: func(frame []byte) error {
-			written <- append([]byte(nil), frame...)
-			return nil
-		},
-	}
-	go conn.heartbeatLoop()
-
-	select {
-	case frame := <-written:
-		if !bytes.Equal(frame, []byte{l3Version, cmdHeartbeatReq, 0x00, 0x00}) {
-			t.Fatalf("first idle frame = % X, want heartbeat", frame)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("idle heartbeat was not sent")
-	}
-	if misses := atomic.LoadInt32(&conn.heartbeatMisses); misses != 1 {
-		t.Fatalf("misses after heartbeat = %d, want 1", misses)
-	}
-
-	time.Sleep(45 * time.Millisecond)
-	if misses := atomic.LoadInt32(&conn.heartbeatMisses); misses != 0 {
-		t.Fatalf("misses after successful heartbeat activity = %d, want 0", misses)
-	}
-	select {
-	case frame := <-written:
-		t.Fatalf("next tick sent a heartbeat instead of consuming hasWrite: % X", frame)
-	default:
-	}
-	_ = conn.Close()
-}
-
-func TestFailedCommandWriteDoesNotSetHeartbeatActivity(t *testing.T) {
-	conn := &l3TunnelConn{writeFrameHook: func([]byte) error { return io.ErrClosedPipe }}
-	if err := conn.writeFrame([]byte{l3Version, cmdDataReq}); !errors.Is(err, io.ErrClosedPipe) {
-		t.Fatalf("writeFrame() error = %v, want closed pipe", err)
-	}
-	if atomic.LoadUint32(&conn.heartbeatHasWrite) != 0 {
-		t.Fatal("failed command write set heartbeat activity")
-	}
 }
 
 func TestLogPacketDisabledAllocatesNothing(t *testing.T) {
@@ -873,7 +850,7 @@ func TestSplitIncomingIPPacketsHandlesMultipleAndPartialPackets(t *testing.T) {
 
 func TestSplitIncomingIPPacketsAcceptsLargePacketAcrossFrames(t *testing.T) {
 	packet := make([]byte, 2000)
-	packet[0] = zctcpip.IPv4Version<<4 | 5
+	packet[0] = header.IPv4Version<<4 | 5
 	binary.BigEndian.PutUint16(packet[2:4], uint16(len(packet)))
 
 	packets, remaining, err := splitIncomingIPPackets(packet[:1000])
@@ -897,7 +874,7 @@ func BenchmarkGetDataPayload(b *testing.B) {
 }
 
 func TestL3ConnWritePreservesLengthAndResourceError(t *testing.T) {
-	tunnel := &L3Tunnel{resourceIndex: ipresource.New(nil), closeCh: make(chan struct{})}
+	tunnel := &L3Tunnel{resourceIndex: policy.NewIPIndex(nil), closeCh: make(chan struct{})}
 	conn := &L3Conn{l3Tunnel: tunnel, closeCh: make(chan struct{})}
 	packet := makeUDPPacket(12345, 53)
 
@@ -905,18 +882,18 @@ func TestL3ConnWritePreservesLengthAndResourceError(t *testing.T) {
 	if n != len(packet) {
 		t.Fatalf("Write() length = %d, want %d", n, len(packet))
 	}
-	if !errors.Is(err, client.ErrResourceNotFound) {
+	if !errors.Is(err, policy.ErrResourceNotFound) {
 		t.Fatalf("Write() error = %v, want resource-not-found", err)
 	}
 }
 
 func TestL3TunnelAcceptsTCPOnlyWhenResourcePrefersL3(t *testing.T) {
 	destination := net.IPv4(10, 0, 0, 42)
-	resources := []client.IPResource{
+	resources := []policy.IPResource{
 		{IPMin: destination, IPMax: destination, PortMin: 443, PortMax: 443, Protocol: "tcp", AppID: "tcp-app"},
 		{IPMin: destination, IPMax: destination, PortMin: 443, PortMax: 443, Protocol: "tcp", AppID: "l3-app", EnableTCPPrefL3: true},
 	}
-	resource, ok := matchL3IPResource(ipresource.New(resources), destination, "tcp", 443)
+	resource, ok := matchL3IPResource(policy.NewIPIndex(resources), destination, "tcp", 443)
 	if !ok || resource.AppID != "l3-app" {
 		t.Fatalf("L3 match = (%#v, %t), want l3-app", resource, ok)
 	}
@@ -1349,6 +1326,7 @@ func TestAuthResponseFallsBackToIPTuple(t *testing.T) {
 	if _, err := manager.cachePacket(ct, meta, nil); err != nil {
 		t.Fatal(err)
 	}
+	manager.nextAuthBatch(1)
 	response, err := json.Marshal(authResponseIP{Data: authResponseIPData{
 		ConnectToken: "token",
 		IP: authIP{
@@ -1680,27 +1658,27 @@ func TestTCPConntrackUsesDirectionalStateTimeouts(t *testing.T) {
 	manager.now = func() time.Time { return now }
 	ct := manager.getOrCreate("tcp", "app", "group")
 
-	manager.observePacket(ct.key, makeTCPPacketWithSeq(zctcpip.TCPSyn, 100, 0), false)
+	manager.observePacket(ct.key, makeTCPPacketWithSeq(header.TCPFlagSyn, 100, 0), false)
 	if got := ct.expiresAt.Sub(now); got != tcpOutboundSynTTL {
 		t.Fatalf("SYN timeout = %s, want %s", got, tcpOutboundSynTTL)
 	}
-	manager.observePacket(ct.key, makeTCPPacketWithSeq(zctcpip.TCPSyn|zctcpip.TCPAck, 200, 101), true)
+	manager.observePacket(ct.key, makeTCPPacketWithSeq(header.TCPFlagSyn|header.TCPFlagAck, 200, 101), true)
 	if got := ct.expiresAt.Sub(now); got != tcpSynAckTTL {
 		t.Fatalf("SYN-ACK timeout = %s, want %s", got, tcpSynAckTTL)
 	}
-	manager.observePacket(ct.key, makeTCPPacketWithSeq(zctcpip.TCPAck, 101, 201), false)
+	manager.observePacket(ct.key, makeTCPPacketWithSeq(header.TCPFlagAck, 101, 201), false)
 	if got := ct.expiresAt.Sub(now); got != tcpEstablishedTTL {
 		t.Fatalf("established timeout = %s, want %s", got, tcpEstablishedTTL)
 	}
-	manager.observePacket(ct.key, makeTCPPacket(zctcpip.TCPFin|zctcpip.TCPAck), false)
+	manager.observePacket(ct.key, makeTCPPacket(header.TCPFlagFin|header.TCPFlagAck), false)
 	if got := ct.expiresAt.Sub(now); got != tcpEstablishedTTL {
 		t.Fatalf("first FIN timeout = %s, want %s", got, tcpEstablishedTTL)
 	}
-	manager.observePacket(ct.key, makeTCPPacket(zctcpip.TCPAck), true)
+	manager.observePacket(ct.key, makeTCPPacket(header.TCPFlagAck), true)
 	if got := ct.expiresAt.Sub(now); got != tcpEstablishedTTL {
 		t.Fatalf("FIN ACK timeout = %s, want %s", got, tcpEstablishedTTL)
 	}
-	manager.observePacket(ct.key, makeTCPPacket(zctcpip.TCPFin|zctcpip.TCPAck), true)
+	manager.observePacket(ct.key, makeTCPPacket(header.TCPFlagFin|header.TCPFlagAck), true)
 	if got := ct.expiresAt.Sub(now); got != tcpOutboundFirstClosedTTL {
 		t.Fatalf("closed timeout = %s, want %s", got, tcpOutboundFirstClosedTTL)
 	}
@@ -1711,7 +1689,7 @@ func TestTCPResetUsesCleanupTimeout(t *testing.T) {
 	manager := newConntrackMgr()
 	manager.now = func() time.Time { return now }
 	ct := manager.getOrCreate("tcp", "app", "group")
-	manager.observePacket(ct.key, makeTCPPacket(zctcpip.TCPRst), true)
+	manager.observePacket(ct.key, makeTCPPacket(header.TCPFlagRst), true)
 	if manager.getByKey(ct.key) != ct {
 		t.Fatal("RST removed conntrack before cleanup timeout")
 	}
@@ -1726,16 +1704,16 @@ func TestInboundTCPHandshakeAndCloseTimeouts(t *testing.T) {
 	manager.now = func() time.Time { return now }
 	ct := manager.getOrCreate("tcp", "app", "group")
 
-	manager.observePacket(ct.key, makeTCPPacketWithSeq(zctcpip.TCPSyn, 300, 0), true)
+	manager.observePacket(ct.key, makeTCPPacketWithSeq(header.TCPFlagSyn, 300, 0), true)
 	if got := ct.expiresAt.Sub(now); got != tcpInboundSynTTL {
 		t.Fatalf("inbound SYN timeout = %s, want %s", got, tcpInboundSynTTL)
 	}
-	manager.observePacket(ct.key, makeTCPPacketWithSeq(zctcpip.TCPSyn|zctcpip.TCPAck, 400, 301), false)
+	manager.observePacket(ct.key, makeTCPPacketWithSeq(header.TCPFlagSyn|header.TCPFlagAck, 400, 301), false)
 	if got := ct.expiresAt.Sub(now); got != tcpEstablishedTTL {
 		t.Fatalf("inbound established timeout = %s, want %s", got, tcpEstablishedTTL)
 	}
-	manager.observePacket(ct.key, makeTCPPacket(zctcpip.TCPFin|zctcpip.TCPAck), true)
-	manager.observePacket(ct.key, makeTCPPacket(zctcpip.TCPFin|zctcpip.TCPAck), false)
+	manager.observePacket(ct.key, makeTCPPacket(header.TCPFlagFin|header.TCPFlagAck), true)
+	manager.observePacket(ct.key, makeTCPPacket(header.TCPFlagFin|header.TCPFlagAck), false)
 	if got := ct.expiresAt.Sub(now); got != tcpInboundFirstClosedTTL {
 		t.Fatalf("inbound-first close timeout = %s, want %s", got, tcpInboundFirstClosedTTL)
 	}
@@ -1754,9 +1732,9 @@ func TestIncomingPacketRefreshesReverseConntrack(t *testing.T) {
 	ct := manager.getOrCreate(meta.key, "app", "group")
 	now = now.Add(time.Minute)
 
-	incoming := zctcpip.IPv4Packet(makeUDPPacket(53, 12345))
-	incoming.SetSourceIP(meta.dstIP)
-	incoming.SetDestinationIP(meta.srcIP)
+	incoming := header.IPv4(makeUDPPacket(53, 12345))
+	incoming.SetSourceAddress(tcpip.AddrFrom4Slice(meta.dstIP))
+	incoming.SetDestinationAddress(tcpip.AddrFrom4Slice(meta.srcIP))
 	conn := &l3TunnelConn{conntrackMgr: manager}
 	conn.refreshIncomingConntrack(incoming)
 
@@ -1770,12 +1748,12 @@ func TestIncomingPacketRefreshesReverseConntrack(t *testing.T) {
 
 func TestConntrackKeyIncludesTransportProtocol(t *testing.T) {
 	meta := packetMeta{
-		atype: 4, proto: int(zctcpip.TCP),
+		atype: 4, proto: int(header.TCPProtocolNumber),
 		srcIP: net.IPv4(192, 0, 2, 1), dstIP: net.IPv4(198, 51, 100, 1),
 		srcPort: 12345, dstPort: 443,
 	}
 	tcpKey := connTrackKey(meta)
-	meta.proto = int(zctcpip.UDP)
+	meta.proto = int(header.UDPProtocolNumber)
 	udpKey := connTrackKey(meta)
 	if tcpKey == udpKey {
 		t.Fatalf("TCP and UDP conntrack keys collided: %q", tcpKey)
@@ -1856,35 +1834,30 @@ func TestInitialVIPHeaderValidation(t *testing.T) {
 	}
 }
 
-func makeTCPPacket(flags uint16) []byte {
+func makeTCPPacket(flags header.TCPFlags) []byte {
 	return makeTCPPacketWithSeq(flags, 0, 0)
 }
 
-func makeTCPPacketWithSeq(flags uint16, sequence, acknowledgment uint32) []byte {
-	packet := make(zctcpip.IPv4Packet, zctcpip.IPv4HeaderSize+zctcpip.TCPHeaderSize)
-	packet[0] = zctcpip.IPv4Version << 4
-	packet.SetHeaderLen(zctcpip.IPv4HeaderSize)
-	packet.SetTotalLength(uint16(len(packet)))
-	packet.SetProtocol(zctcpip.TCP)
-	tcpPacket := zctcpip.TCPPacket(packet.Payload())
-	binary.BigEndian.PutUint32(tcpPacket[4:8], sequence)
-	binary.BigEndian.PutUint32(tcpPacket[8:12], acknowledgment)
-	tcpPacket[13] = byte(flags)
+func makeTCPPacketWithSeq(flags header.TCPFlags, sequence, acknowledgment uint32) []byte {
+	packet := make(header.IPv4, header.IPv4MinimumSize+header.TCPMinimumSize)
+	packet.Encode(&header.IPv4Fields{TotalLength: uint16(len(packet)), Protocol: uint8(header.TCPProtocolNumber)})
+	tcpPacket := header.TCP(packet.Payload())
+	tcpPacket.SetSequenceNumber(sequence)
+	tcpPacket.SetAckNumber(acknowledgment)
+	tcpPacket.SetDataOffset(header.TCPMinimumSize)
+	tcpPacket.SetFlags(uint8(flags))
 	return packet
 }
 
 func makeUDPPacket(srcPort, dstPort uint16) []byte {
-	packet := make(zctcpip.IPv4Packet, zctcpip.IPv4HeaderSize+zctcpip.UDPHeaderSize)
-	packet[0] = zctcpip.IPv4Version << 4
-	packet.SetHeaderLen(zctcpip.IPv4HeaderSize)
-	packet.SetTotalLength(uint16(len(packet)))
-	packet.SetProtocol(zctcpip.UDP)
-	packet.SetSourceIP(net.IPv4(192, 0, 2, 1))
-	packet.SetDestinationIP(net.IPv4(198, 51, 100, 1))
-	udpPacket := zctcpip.UDPPacket(packet.Payload())
+	packet := make(header.IPv4, header.IPv4MinimumSize+header.UDPMinimumSize)
+	packet.Encode(&header.IPv4Fields{TotalLength: uint16(len(packet)), Protocol: uint8(header.UDPProtocolNumber)})
+	packet.SetSourceAddress(tcpip.AddrFrom4([4]byte{192, 0, 2, 1}))
+	packet.SetDestinationAddress(tcpip.AddrFrom4([4]byte{198, 51, 100, 1}))
+	udpPacket := header.UDP(packet.Payload())
 	udpPacket.SetSourcePort(srcPort)
 	udpPacket.SetDestinationPort(dstPort)
-	udpPacket.SetLength(zctcpip.UDPHeaderSize)
+	udpPacket.SetLength(header.UDPMinimumSize)
 	return packet
 }
 
@@ -1926,4 +1899,210 @@ func (c *trackingNetConn) recordedDeadlines() []time.Time {
 	c.deadlineMu.Lock()
 	defer c.deadlineMu.Unlock()
 	return append([]time.Time(nil), c.deadlines...)
+}
+
+func TestConntrackSharedPendingBudget(t *testing.T) {
+	tunnel := &L3Tunnel{}
+	first, err := tunnel.getConntrackMgr("one")
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := tunnel.getConntrackMgr("two")
+	if err != nil {
+		t.Fatal(err)
+	}
+	firstFlow := first.getOrCreate("first", "app", "one")
+	secondFlow := second.getOrCreate("second", "app", "two")
+	if _, err := first.cachePacket(firstFlow, packetMeta{}, make([]byte, maxPendingBytes)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := second.cachePacket(secondFlow, packetMeta{}, []byte{1}); !errors.Is(err, errPendingPacketCacheFull) {
+		t.Fatalf("cache beyond shared budget: %v", err)
+	}
+	first.completeAuth(firstFlow.authID, "token", nil)
+	if _, err := second.cachePacket(secondFlow, packetMeta{}, []byte{1}); err != nil {
+		t.Fatal(err)
+	}
+	second.remove(secondFlow.key)
+	if got := tunnel.pendingBytes.Load(); got != 0 {
+		t.Fatalf("reserved %d bytes after flush and eviction", got)
+	}
+}
+
+func TestAuthBatchContinuesOnReplacementConnection(t *testing.T) {
+	manager := newConntrackMgr()
+	var flows []*conntrack
+	for _, key := range []string{"first", "second", "third"} {
+		ct := manager.getOrCreate(key, "app", "group")
+		flows = append(flows, ct)
+		if _, err := manager.cachePacket(ct, packetMeta{}, []byte(key)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writes := 0
+	conn := &l3TunnelConn{
+		tlsConn: tls.Client(&trackingNetConn{closed: make(chan struct{})}, &tls.Config{}),
+		closeCh: make(chan struct{}), conntrackMgr: manager,
+		writeFrameHook: func([]byte) error {
+			writes++
+			if writes == 2 {
+				return net.ErrClosed
+			}
+			return nil
+		},
+	}
+	if conn.dispatchPendingAuth() {
+		t.Fatal("failed batch left transport running")
+	}
+	var retried []uint64
+	replacement := &l3TunnelConn{conntrackMgr: manager, writeFrameHook: func(frame []byte) error {
+		var req authRequestIP
+		if err := json.Unmarshal(frame[4:], &req); err != nil {
+			t.Fatal(err)
+		}
+		retried = append(retried, req.ConntrackHash)
+		return nil
+	}}
+	if !replacement.dispatchPendingAuth() || len(retried) != 2 || retried[0] != flows[1].authID || retried[1] != flows[2].authID {
+		t.Fatalf("retried auth IDs %v", retried)
+	}
+	manager.completeAuth(flows[0].authID, "token", nil)
+	for range defaultAuthMaxAttempts {
+		manager.expireAuth(time.Now().Add(time.Hour), errL3TunnelAuthTimeout)
+	}
+	if !flows[0].authDeadline.IsZero() || manager.getByID(flows[0].authID) != flows[0] {
+		t.Fatal("successful authentication retained its old deadline")
+	}
+}
+
+func TestAuthTupleRequiresUniqueProtocolMatch(t *testing.T) {
+	manager := newConntrackMgr()
+	meta := packetMeta{atype: 4, srcIP: net.IPv4(192, 0, 2, 1), dstIP: net.IPv4(192, 0, 2, 2), srcPort: 12345, dstPort: 443}
+	var tcp *conntrack
+	for _, proto := range []int{6, 17} {
+		meta.proto = proto
+		flow := manager.getOrCreate(connTrackKey(meta), "app", "group")
+		if _, err := manager.cachePacket(flow, meta, []byte{1}); err != nil {
+			t.Fatal(err)
+		}
+		if proto == 6 {
+			tcp = flow
+		}
+	}
+	manager.nextAuthBatch(2)
+	tuple := authIP{Atype: authIPType(4), SrcAddr: meta.srcIP.String(), DestAddr: meta.dstIP.String(), SrcPort: meta.srcPort, DestPort: meta.dstPort}
+	if manager.getByAuthResponseIP(tuple) != nil {
+		t.Fatal("ambiguous response matched a flow")
+	}
+	tuple.Protocol = 6
+	if manager.getByAuthResponseIP(tuple) != tcp {
+		t.Fatal("TCP response did not match the TCP flow")
+	}
+	conn := &l3TunnelConn{conntrackMgr: manager}
+	response, err := json.Marshal(authResponseIP{Data: authResponseIPData{IP: tuple, ConntrackHash: tcp.authID + 100, ConnectToken: "stale"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn.handleAuthResp(0, response)
+	if _, _, complete := manager.authResult(tcp); complete {
+		t.Fatal("a response for an unknown request ID authenticated a different flow")
+	}
+}
+
+func TestOutboundFragmentsUseFirstFragmentRoute(t *testing.T) {
+	first := header.IPv4(makeUDPPacket(12345, 53))
+	first.SetFlagsFragmentOffset(header.IPv4FlagMoreFragments, 0)
+	header.UDP(first.Payload()).SetLength(9)
+	last := append(header.IPv4(nil), first[:21]...)
+	last.SetFlagsFragmentOffset(0, 8)
+	last.SetTotalLength(uint16(len(last)))
+
+	manager := newConntrackMgr()
+	conn := &l3TunnelConn{conntrackMgr: manager}
+	resource := policy.IPResource{IPMin: net.IP(first.DestinationAddressSlice()), IPMax: net.IP(first.DestinationAddressSlice()), Protocol: "udp", PortMin: 53, PortMax: 53, AppID: "dns", NodeGroupID: "campus"}
+	tunnel := &L3Tunnel{resourceIndex: policy.NewIPIndex([]policy.IPResource{resource}), conns: map[string]*l3TunnelConn{"campus": conn}}
+	if err := tunnel.processIPV4(first); err != nil {
+		t.Fatal(err)
+	}
+	if err := tunnel.processIPV4(last); err != nil {
+		t.Fatal(err)
+	}
+	jobs, _ := manager.nextAuthBatch(10)
+	if len(jobs) != 1 || jobs[0].conntrack.appID != "dns" || len(jobs[0].conntrack.pending) != 2 || !bytes.Equal(jobs[0].conntrack.pending[1], last) {
+		t.Fatalf("fragments were not queued together on the selected flow: %v", jobs)
+	}
+	if _, err := buildPacketMeta(last); err == nil {
+		t.Fatal("tail fragment provided transport metadata")
+	}
+	conn.refreshIncomingConntrack(last)
+	if len(tunnel.fragments) != 0 {
+		t.Fatal("completed datagram retained a fragment route")
+	}
+}
+
+func TestReconnectForegroundBoundAndHealthyGroup(t *testing.T) {
+	client := newSessionTestClient()
+	client.BestNodes = map[string]string{"offline": "offline:443"}
+	healthy := &l3TunnelConn{closeCh: make(chan struct{}), tlsConn: tls.Client(&trackingNetConn{closed: make(chan struct{})}, &tls.Config{}), conntrackMgr: newConntrackMgr()}
+	tunnel := &L3Tunnel{client: client, closeCh: make(chan struct{}), conns: map[string]*l3TunnelConn{"healthy": healthy}, reconnectInterval: time.Millisecond}
+	defer tunnel.Close()
+	firstAttempt := make(chan struct{})
+	retry := make(chan struct{})
+	var calls atomic.Int32
+	tunnel.connect = func(context.Context, string, *conntrackMgr) (*l3TunnelConn, error) {
+		switch calls.Add(1) {
+		case 1:
+			close(firstAttempt)
+		case 2:
+			close(retry)
+		}
+		return nil, io.EOF
+	}
+	packet := makeUDPPacket(12345, 53)
+	meta, err := buildPacketMeta(packet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	meta.key = connTrackKey(meta)
+	done := make(chan error, 1)
+	go func() { done <- tunnel.writePacket(packet, meta, "app", "offline") }()
+	<-firstAttempt
+	if err := tunnel.writePacket(packet, meta, "app", "healthy"); err != nil {
+		t.Fatal(err)
+	}
+	if healthy.conntrackMgr.getByKey(meta.key) == nil {
+		t.Fatal("healthy group did not queue its packet")
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("foreground write did not finish")
+	}
+	<-retry
+	tunnel.connsMu.Lock()
+	defer tunnel.connsMu.Unlock()
+	if tunnel.connecting["offline"] == nil {
+		t.Fatal("foreground timeout stopped background retries")
+	}
+}
+
+func BenchmarkConntrackHit(b *testing.B) {
+	for _, size := range []int{1, 128, 1024, 8192} {
+		b.Run(stringKey(size), func(b *testing.B) {
+			manager := newConntrackMgr()
+			now := time.Now()
+			manager.now = func() time.Time { return now }
+			for i := range size {
+				manager.getOrCreate(stringKey(i), "app", "group")
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				manager.getOrCreate("0", "app", "group")
+			}
+		})
+	}
 }

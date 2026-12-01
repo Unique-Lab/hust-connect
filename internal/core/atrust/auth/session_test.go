@@ -36,7 +36,7 @@ func TestLoginReturnsRefreshedCookiesForExistingSession(t *testing.T) {
 	defer server.Close()
 
 	host := strings.TrimPrefix(server.URL, "https://")
-	session := NewSession(host, nil)
+	session := newTLSTestSession(server)
 	result, err := session.Login(HTTPSOauth2Login{Domain: "mock"}, LoginOptions{
 		ChallengeHandler: authchallenge.HandlerFuncs{
 			ExternalLogin: func(authchallenge.ExternalLoginChallenge) (authchallenge.ExternalLoginResponse, error) {
@@ -84,8 +84,7 @@ func TestAuthInfoPreservesAuthIDAndSubType(t *testing.T) {
 	}))
 	defer server.Close()
 
-	host := strings.TrimPrefix(server.URL, "https://")
-	list, err := NewSession(host, nil).GetAuthInfoList()
+	list, err := newTLSTestSession(server).GetAuthInfoList()
 	if err != nil {
 		t.Fatalf("GetAuthInfoList() error = %v", err)
 	}
@@ -132,5 +131,91 @@ func TestLoginRetriesExpiredSavedSessionWithoutCookies(t *testing.T) {
 	}
 	if got := rejected.Load(); got != 1 {
 		t.Fatalf("expired cookie was submitted %d times, want 1", got)
+	}
+}
+
+func TestRestoreClassifiesOnlineInfoBeforePrompt(t *testing.T) {
+	for _, tt := range []struct {
+		name       string
+		status     int
+		response   string
+		wantPrompt bool
+	}{
+		{"expired SID", 200, `{"code":75500002}`, true},
+		{"HTTP unauthorized", 401, "", true},
+		{"temporary HTTP failure", 503, `{"code":75500002}`, false},
+		{"temporary business failure", 200, `{"code":123}`, false},
+		{"malformed success", 200, `{}`, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var configs, prompts int
+			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/passport/v1/public/authConfig":
+					configs++
+					if configs == 1 {
+						fmt.Fprint(w, `{"code":0,"data":{"isLogin":1}}`)
+					} else {
+						if _, err := r.Cookie("sid"); err == nil {
+							t.Error("fresh authConfig sent the expired SID")
+						}
+						fmt.Fprint(w, `{"code":0,"data":{"isLogin":0,"authServerInfoList":[{"loginDomain":"mock","authType":"auth/httpsOauth2","loginUrl":"https://idp.example/login"}]}}`)
+					}
+				case "/passport/v1/user/onlineInfo":
+					w.WriteHeader(tt.status)
+					fmt.Fprint(w, tt.response)
+				default:
+					t.Errorf("unexpected request %v", r.URL.Path)
+				}
+			}))
+			defer server.Close()
+			s := newTLSTestSession(server)
+			promptErr := errors.New("end of mock login")
+			_, err := s.Login(HTTPSOauth2Login{Domain: "mock"}, LoginOptions{
+				Cookies: []Cookie{{Scheme: "https", Host: s.baseHost, Name: "sid", Value: "saved"}},
+				ChallengeHandler: authchallenge.HandlerFuncs{ExternalLogin: func(authchallenge.ExternalLoginChallenge) (authchallenge.ExternalLoginResponse, error) {
+					prompts++
+					return authchallenge.ExternalLoginResponse{}, promptErr
+				}},
+			})
+			if err == nil || errors.Is(err, promptErr) != tt.wantPrompt {
+				t.Fatalf("login error = %v, expected prompt %t", err, tt.wantPrompt)
+			}
+			if tt.wantPrompt && (prompts != 1 || configs != 2) || !tt.wantPrompt && (prompts != 0 || configs != 1) {
+				t.Fatalf("configs=%d prompts=%d", configs, prompts)
+			}
+		})
+	}
+}
+
+func TestResourceResponseErrors(t *testing.T) {
+	for _, tt := range []struct {
+		name               string
+		status             int
+		body               string
+		truncated, invalid bool
+	}{
+		{"business rejection", 200, `{"code":10000004}`, false, true},
+		{"HTTP rejection", 403, `{}`, false, true},
+		{"service failure", 503, `{"code":75500002}`, false, false},
+		{"business failure", 200, `{"code":123,"data":{}}`, false, false},
+		{"no envelope", 200, `{}`, false, false},
+		{"missing data", 200, `{"code":0}`, false, false},
+		{"truncated body", 200, `{"code":0,"data":{}}`, true, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				if tt.truncated {
+					w.Header().Set("Content-Length", "1024")
+				}
+				w.WriteHeader(tt.status)
+				fmt.Fprint(w, tt.body)
+			}))
+			defer server.Close()
+			body, err := newTLSTestSession(server).ClientResource()
+			if err == nil || body != nil || errors.Is(err, ErrSessionInvalid) != tt.invalid {
+				t.Fatalf("ClientResource = %s, %v", body, err)
+			}
+		})
 	}
 }

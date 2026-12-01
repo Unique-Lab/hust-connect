@@ -27,7 +27,8 @@ func TestNewClientMapsOptions(t *testing.T) {
 	})
 	t.Cleanup(c.Close)
 
-	if c.Username != "user" || c.SID != "sid" || c.DeviceID != "device-id" || c.SignKey != "sign-key" {
+	ticket, err := c.sessionSID()
+	if err != nil || c.Username != "user" || ticket.sid != "sid" || c.DeviceID != "device-id" || c.SignKey != "sign-key" {
 		t.Fatalf("session options were not mapped: %+v", c)
 	}
 	if c.underlayDialer != dialer || c.tlsKeyLogWriter != &keyLogWriter {

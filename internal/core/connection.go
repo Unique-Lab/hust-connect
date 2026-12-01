@@ -7,6 +7,7 @@ package core
 
 import (
 	"context"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"net"
@@ -18,14 +19,14 @@ import (
 	"github.com/HIkaede/hust-connect/internal/core/atrust"
 	"github.com/HIkaede/hust-connect/internal/core/atrust/auth"
 	"github.com/HIkaede/hust-connect/internal/core/authchallenge"
-	"github.com/HIkaede/hust-connect/internal/core/dial"
-	"github.com/HIkaede/hust-connect/internal/core/log"
-	"github.com/HIkaede/hust-connect/internal/core/resolve"
+	"github.com/HIkaede/hust-connect/internal/core/routing"
 	"github.com/HIkaede/hust-connect/internal/core/stack/gvisor"
 )
 
 type Options struct {
 	Gateway          string
+	RootCAs          *x509.CertPool
+	TunnelServerName string
 	LoginMethod      auth.LoginMethod
 	ChallengeHandler authchallenge.Handler
 	ClientData       []byte
@@ -38,8 +39,7 @@ type Connection struct {
 	closeOnce sync.Once
 	vpn       *atrust.Client
 	stack     *gvisor.Stack
-	resolver  *resolve.Resolver
-	dialer    *dial.Dialer
+	router    *routing.Router
 }
 
 // Connect starts the aTrust session and user-space network stack.
@@ -54,8 +54,10 @@ func Connect(ctx context.Context, options Options) (*Connection, error) {
 	}
 
 	vpn := atrust.NewClient(atrust.ClientOptions{
-		Context:        ctx,
-		UnderlayDialer: &net.Dialer{},
+		Context:          ctx,
+		UnderlayDialer:   &net.Dialer{},
+		RootCAs:          options.RootCAs,
+		TunnelServerName: options.TunnelServerName,
 	})
 	if _, err := vpn.SetupContext(ctx, atrust.SetupOptions{
 		ServerAddress:            host,
@@ -78,17 +80,8 @@ func Connect(ctx context.Context, options Options) (*Connection, error) {
 	}
 
 	domainResources, _ := vpn.DomainResources()
-	dnsResource, _ := vpn.DNSResource()
-	remoteDNS, _ := vpn.DNSServer()
-	var secondaryDNS string
-	if servers, _ := vpn.DNSServers(); len(servers) > 1 {
-		secondaryDNS = servers[1]
-	}
-	if remoteDNS != "" {
-		log.Printf("Use DNS server %s provided by gateway", remoteDNS)
-	}
-	resolver := resolve.NewResolver(vpnStack, remoteDNS, secondaryDNS, 3600, domainResources, dnsResource, remoteDNS != "")
-	ipResources, _ := vpn.IPResources()
+	servers, _ := vpn.DNSServers()
+	index := vpn.ResourceIndex()
 
 	lifecycle, cancel := context.WithCancelCause(vpn.Context())
 	c := &Connection{
@@ -96,8 +89,7 @@ func Connect(ctx context.Context, options Options) (*Connection, error) {
 		cancel:    cancel,
 		vpn:       vpn,
 		stack:     vpnStack,
-		resolver:  resolver,
-		dialer:    dial.NewDialer(vpnStack, resolver, ipResources),
+		router:    routing.New(vpnStack, servers, domainResources, index),
 	}
 	go func() {
 		select {
@@ -119,7 +111,7 @@ func (c *Connection) DialContext(ctx context.Context, network, address string) (
 	defer cancel()
 	stop := context.AfterFunc(c.lifecycle, cancel)
 	defer stop()
-	return c.dialer.Dial(dialCtx, network, address)
+	return c.router.DialContext(dialCtx, network, address)
 }
 
 // Done is closed when the session, packet reader, or caller ends the connection.
@@ -135,7 +127,7 @@ func (c *Connection) Err() error {
 func (c *Connection) Close() error {
 	c.closeOnce.Do(func() {
 		c.cancel(context.Canceled)
-		c.resolver.Close()
+		c.router.Close()
 		c.vpn.Close()
 		c.stack.Close()
 	})

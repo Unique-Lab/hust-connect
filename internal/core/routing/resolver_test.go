@@ -3,126 +3,24 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-only
 
-package resolve
+package routing
 
 import (
 	"context"
 	"errors"
-	"fmt"
 	"net"
-	"strings"
 	"testing"
 	"time"
 
-	"github.com/HIkaede/hust-connect/internal/core/client"
+	"github.com/HIkaede/hust-connect/internal/core/policy"
 	"github.com/patrickmn/go-cache"
 )
 
-var domainResourceMatchSink bool
-
-func TestTCPPrefersL3UsesSelectedResource(t *testing.T) {
-	if TCPPrefersL3(context.Background()) {
-		t.Fatal("empty context unexpectedly prefers L3")
-	}
-	domainCtx := context.WithValue(context.Background(), ContextKeyDomainResource, client.DomainResource{EnableTCPPrefL3: true})
-	if !TCPPrefersL3(domainCtx) {
-		t.Fatal("domain resource preference was ignored")
-	}
-	ipCtx := context.WithValue(context.Background(), ContextKeyIPResource, client.IPResource{EnableTCPPrefL3: true})
-	if !TCPPrefersL3(ipCtx) {
-		t.Fatal("IP resource preference was ignored")
-	}
-}
-
-func TestMatchDomainResourcePreservesNormalizedSuffixMatching(t *testing.T) {
-	want := client.DomainResource{AppID: "vpn-app"}
-	index := newDomainResourceIndex(client.DomainResources{".Example.COM.": {want}})
-	domain, got, ok := matchDomainResource(index, "service.example.com")
-	if !ok {
-		t.Fatal("matchDomainResource() did not find normalized suffix")
-	}
-	if domain != ".Example.COM." || len(got) != 1 || got[0] != want {
-		t.Fatalf("matchDomainResource() = (%q, %#v), want original domain and %#v", domain, got, want)
-	}
-}
-
-func TestDomainResourceMatchRequiresLabelBoundary(t *testing.T) {
-	index := newDomainResourceIndex(client.DomainResources{"example.com": {{AppID: "vpn"}}})
-	for _, host := range []string{"example.com", "service.example.com"} {
-		if _, _, ok := index.Match(host); !ok {
-			t.Fatalf("expected %s to match", host)
-		}
-	}
-	if _, _, ok := index.Match("notexample.com"); ok {
-		t.Fatal("partial label suffix matched domain resource")
-	}
-}
-
-func TestWildcardDomainResourceRequiresSubdomain(t *testing.T) {
-	index := newDomainResourceIndex(client.DomainResources{"*.example.com": {{AppID: "vpn"}}})
-	if _, _, ok := index.Match("service.example.com"); !ok {
-		t.Fatal("wildcard did not match subdomain")
-	}
-	if _, _, ok := index.Match("example.com"); ok {
-		t.Fatal("wildcard unexpectedly matched apex domain")
-	}
-}
-
-func BenchmarkDomainResourceMatch(b *testing.B) {
-	resources := make(client.DomainResources, 1000)
-	for i := 0; i < 1000; i++ {
-		resources[fmt.Sprintf(".resource-%04d.example", i)] = []client.DomainResource{{}}
-	}
-	index := newDomainResourceIndex(resources)
-	const host = "missing.example.com"
-
-	b.Run("index", func(b *testing.B) {
-		b.ReportAllocs()
-		for i := 0; i < b.N; i++ {
-			_, _, domainResourceMatchSink = index.Match(host)
-		}
-	})
-	b.Run("linear", func(b *testing.B) {
-		b.ReportAllocs()
-		for i := 0; i < b.N; i++ {
-			matched := false
-			for domain := range resources {
-				if strings.HasSuffix(host, normalizeHostname(domain)) {
-					matched = true
-					break
-				}
-			}
-			domainResourceMatchSink = matched
-		}
-	})
-}
-
-func TestDomainResourceMatchPrefersMostSpecificDomain(t *testing.T) {
-	index := newDomainResourceIndex(client.DomainResources{
-		".cnki.net":    {{PortMin: 443, PortMax: 443, Protocol: "tcp", AppID: "wildcard"}},
-		"www.cnki.net": {{PortMin: 80, PortMax: 80, Protocol: "tcp", AppID: "exact"}},
-	})
-
-	domain, resources, ok := index.Match("www.cnki.net")
-	if !ok || domain != "www.cnki.net" || len(resources) != 2 || resources[0].AppID != "exact" {
-		t.Fatalf("Match() = (%q, %#v, %v), want exact domain resource", domain, resources, ok)
-	}
-	if resource, matched := client.MatchDomainResource(resources, "tcp", 443); !matched || resource.AppID != "wildcard" {
-		t.Fatalf("443 match = (%#v, %v), want wildcard fallback", resource, matched)
-	}
-}
-
 func TestResolverReleasesCoordinationEntry(t *testing.T) {
 	failing := failingNetResolver()
-	resolver := &Resolver{
-		remoteUDPResolver: failing,
-		remoteTCPResolver: failing,
-		secondaryResolver: failing,
-		dnsCache:          cache.New(time.Minute, 0),
-		useRemoteDNS:      true,
-	}
+	resolver := testDNSResolver(failing, failing)
 
-	_, _, _ = resolver.Resolve(context.Background(), "missing.example")
+	_, _, _ = resolver.resolve(context.Background(), "missing.example", "tcp", 443)
 	if entries := resolver.coordinationEntryCount(); entries != 0 {
 		t.Fatalf("coordination entries after Resolve = %d, want 0", entries)
 	}
@@ -131,21 +29,17 @@ func TestResolverReleasesCoordinationEntry(t *testing.T) {
 func TestResolverRotatesConfiguredDNSAddresses(t *testing.T) {
 	first := net.ParseIP("192.0.2.1")
 	second := net.ParseIP("192.0.2.2")
-	resolver := &Resolver{
-		domainIndex: newDomainResourceIndex(nil),
-		dnsResource: map[string][]net.IP{"service.example": {first, second}},
-		dnsCache:    cache.New(time.Minute, 0),
-	}
+	resolver := New(nil, nil, policy.DomainResources{"service.example": {{Protocol: "tcp", PortMin: 443, PortMax: 443, Addresses: []net.IP{first, second}}}}, nil)
 
-	_, gotFirst, err := resolver.Resolve(context.Background(), "service.example")
+	gotFirst, _, err := resolver.resolve(context.Background(), "service.example", "tcp", 443)
 	if err != nil {
 		t.Fatalf("first Resolve() error = %v", err)
 	}
-	_, gotSecond, err := resolver.Resolve(context.Background(), "service.example")
+	gotSecond, _, err := resolver.resolve(context.Background(), "service.example", "tcp", 443)
 	if err != nil {
 		t.Fatalf("second Resolve() error = %v", err)
 	}
-	if !gotFirst.Equal(first) || !gotSecond.Equal(second) {
+	if !gotFirst[0].Equal(first) || !gotSecond[0].Equal(second) {
 		t.Fatalf("rotated addresses = %s, %s, want %s, %s", gotFirst, gotSecond, first, second)
 	}
 }
@@ -163,19 +57,13 @@ func TestResolverWaitingCallerHonorsContext(t *testing.T) {
 			return nil, ctx.Err()
 		},
 	}
-	resolver := &Resolver{
-		remoteUDPResolver: blocking,
-		remoteTCPResolver: blocking,
-		secondaryResolver: failingNetResolver(),
-		dnsCache:          cache.New(time.Minute, 0),
-		useRemoteDNS:      true,
-	}
+	resolver := testDNSResolver(blocking, blocking)
 
 	leaderCtx, cancelLeader := context.WithCancel(context.Background())
 	defer cancelLeader()
 	leaderDone := make(chan struct{})
 	go func() {
-		_, _, _ = resolver.Resolve(leaderCtx, "blocked.example")
+		_, _, _ = resolver.resolve(leaderCtx, "blocked.example", "tcp", 443)
 		close(leaderDone)
 	}()
 	select {
@@ -188,7 +76,7 @@ func TestResolverWaitingCallerHonorsContext(t *testing.T) {
 	cancelWaiter()
 	result := make(chan error, 1)
 	go func() {
-		_, _, err := resolver.Resolve(waiterCtx, "blocked.example")
+		_, _, err := resolver.resolve(waiterCtx, "blocked.example", "tcp", 443)
 		result <- err
 	}()
 
@@ -217,15 +105,15 @@ func TestResolverWaitingCallerHonorsContext(t *testing.T) {
 }
 
 func TestResolverLeaderCancellationDoesNotCancelWaiter(t *testing.T) {
-	resolver := &Resolver{}
+	resolver := &Router{}
 	started := make(chan struct{})
 	release := make(chan struct{})
 	want := net.ParseIP("192.0.2.20")
-	lookup := func(ctx context.Context) (net.IP, error) {
+	lookup := func(ctx context.Context) ([]net.IP, error) {
 		close(started)
 		select {
 		case <-release:
-			return want, nil
+			return []net.IP{want}, nil
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		}
@@ -245,14 +133,14 @@ func TestResolverLeaderCancellationDoesNotCancelWaiter(t *testing.T) {
 	}, 1)
 	unexpectedLookup := make(chan struct{}, 1)
 	go func() {
-		ip, err := resolver.resolveCoordinated(context.Background(), "shared.example", func(context.Context) (net.IP, error) {
+		ip, err := resolver.resolveCoordinated(context.Background(), "shared.example", func(context.Context) ([]net.IP, error) {
 			unexpectedLookup <- struct{}{}
 			return nil, errors.New("waiter unexpectedly started a second lookup")
 		})
 		waiterResult <- struct {
 			ip  net.IP
 			err error
-		}{ip: ip, err: err}
+		}{ip: firstOrNil(ip), err: err}
 	}()
 	deadline := time.Now().Add(time.Second)
 	for {
@@ -361,4 +249,15 @@ func failingNetResolver() *net.Resolver {
 			return nil, errors.New("DNS unavailable")
 		},
 	}
+}
+
+func firstOrNil(ips []net.IP) net.IP {
+	if len(ips) == 0 {
+		return nil
+	}
+	return ips[0]
+}
+
+func testDNSResolver(udp, tcp *net.Resolver) *Router {
+	return &Router{gateways: []gatewayDNS{{server: "test", udp: udp, tcp: tcp}}, domainIndex: policy.NewDomainIndex(policy.DomainResources{"example": {{Protocol: "tcp", PortMin: 443, PortMax: 443}}}), dnsCache: cache.New(time.Minute, 0)}
 }

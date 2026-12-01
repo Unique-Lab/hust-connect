@@ -64,11 +64,15 @@ func readIPTunnelResponses(reader io.Reader) (net.IP, error) {
 	if _, err := io.ReadFull(reader, authPayload); err != nil {
 		return nil, err
 	}
+	authErr := parseIPAuthResponse(authPayload)
 	if authHeader[1] != 0 {
+		if authErr != nil {
+			return nil, fmt.Errorf("IP tunnel authentication status %d: %w", authHeader[1], authErr)
+		}
 		return nil, fmt.Errorf("IP tunnel authentication status %d", authHeader[1])
 	}
-	if err := parseIPAuthResponse(authPayload); err != nil {
-		return nil, err
+	if authErr != nil {
+		return nil, authErr
 	}
 
 	vipHeader := make([]byte, 4)
@@ -106,7 +110,7 @@ func (c *Client) getIP(parent context.Context) error {
 	}
 	ctx, cancel := context.WithTimeout(parent, 10*time.Second)
 	defer cancel()
-	conn, err := dialTLSContext(ctx, c.underlayDialer, "tcp", addr, tunnelTLSConfig(c.tlsKeyLogWriter))
+	conn, err := dialTLSContext(ctx, c.underlayDialer, "tcp", addr, c.tunnelTLSConfig())
 	if err != nil {
 		return err
 	}
@@ -121,7 +125,7 @@ func (c *Client) getIP(parent context.Context) error {
 	if err != nil {
 		return err
 	}
-	authPayload, err := json.Marshal(authRequestSID{Sid: sid})
+	authPayload, err := json.Marshal(authRequestSID{Sid: sid.sid})
 	if err != nil {
 		return fmt.Errorf("failed to marshal IP tunnel auth request: %w", err)
 	}

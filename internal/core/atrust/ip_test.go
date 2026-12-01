@@ -9,8 +9,11 @@ import (
 	"bytes"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
+
+	"github.com/HIkaede/hust-connect/internal/core/atrust/auth"
 )
 
 func TestReadIPTunnelResponses(t *testing.T) {
@@ -94,5 +97,14 @@ func TestParseIPAuthResponseUsesResponseCode(t *testing.T) {
 				t.Fatalf("parseIPAuthResponse() error = %v, want message %q", err, test.wantErrMsg)
 			}
 		})
+	}
+}
+
+func TestRejectedIPFramePreservesSessionInvalid(t *testing.T) {
+	payload := []byte(`{"code":10000004}`)
+	frame := append([]byte{0x05, 0xd0, 0x53, 0x81, 0, byte(len(payload))}, payload...)
+	_, err := readIPTunnelResponses(bytes.NewReader(frame))
+	if !errors.Is(err, auth.ErrSessionInvalid) {
+		t.Fatalf("readIPTunnelResponses = %v", err)
 	}
 }

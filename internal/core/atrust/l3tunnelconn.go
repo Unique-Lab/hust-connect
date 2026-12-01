@@ -26,7 +26,7 @@ import (
 
 	"github.com/HIkaede/hust-connect/internal/core/atrust/auth"
 	"github.com/HIkaede/hust-connect/internal/core/log"
-	"github.com/HIkaede/hust-connect/internal/core/zctcpip"
+	"gvisor.dev/gvisor/pkg/tcpip/header"
 )
 
 const (
@@ -41,6 +41,7 @@ const (
 
 	defaultHeartbeatInterval  = 5 * time.Second
 	defaultHeartbeatMissLimit = 3
+	l3FrameWriteTimeout       = 5 * time.Second
 	defaultAuthTimeout        = 5 * time.Second
 	defaultAuthScanInterval   = 250 * time.Millisecond
 	defaultAuthRetryWait      = 10 * time.Second
@@ -65,18 +66,18 @@ var dataFramePool = sync.Pool{
 
 type clientInfo struct {
 	sid              string
-	sidProvider      func() (string, error)
-	onSessionInvalid func(error)
+	sidProvider      func() (sessionTicket, error)
+	onSessionInvalid func(uint64, error)
 	deviceID         string
 	connectionID     string
 	username         string
 }
 
-func (info clientInfo) currentSID() (string, error) {
+func (info clientInfo) currentSID() (sessionTicket, error) {
 	if info.sidProvider != nil {
 		return info.sidProvider()
 	}
-	return info.sid, nil
+	return sessionTicket{sid: info.sid}, nil
 }
 
 type l3TunnelConn struct {
@@ -90,11 +91,11 @@ type l3TunnelConn struct {
 	conntrackMgr       *conntrackMgr
 	signKey            []byte
 	info               clientInfo
+	sessionGeneration  uint64
 	onVIP              func([]net.IP)
 	heartbeatInterval  time.Duration
 	heartbeatMissLimit int32
 	heartbeatMisses    int32
-	heartbeatHasWrite  uint32
 	authWake           chan struct{}
 	writeFrameHook     func([]byte) error
 	dataStream         []byte
@@ -187,8 +188,8 @@ type frame struct {
 	payload []byte
 }
 
-func newL3TunnelConn(ctx context.Context, dialTLS func(context.Context, string, string, *tls.Config) (*tls.Conn, error), addr string, info clientInfo, signKeyHex string, conntrackMgr *conntrackMgr, onVIP func([]net.IP)) (*l3TunnelConn, error) {
-	tlsConn, err := dialTLS(ctx, "tcp", addr, tunnelTLSConfig(nil))
+func newL3TunnelConn(ctx context.Context, dialTLS func(context.Context, string) (*tls.Conn, error), addr string, info clientInfo, signKeyHex string, conntrackMgr *conntrackMgr, onVIP func([]net.IP)) (*l3TunnelConn, error) {
+	tlsConn, err := dialTLS(ctx, addr)
 	if err != nil {
 		return nil, err
 	}
@@ -213,7 +214,7 @@ func newL3TunnelConn(ctx context.Context, dialTLS func(context.Context, string, 
 		heartbeatMissLimit: defaultHeartbeatMissLimit,
 		authWake:           make(chan struct{}, 1),
 	}
-	if err := c.withContextDeadline(ctx, c.authTunnel); err != nil {
+	if err := withHandshakeDeadline(ctx, c.tlsConn, c.authTunnel); err != nil {
 		_ = c.Close()
 		return nil, err
 	}
@@ -224,27 +225,13 @@ func newL3TunnelConn(ctx context.Context, dialTLS func(context.Context, string, 
 	return c, nil
 }
 
-func (c *l3TunnelConn) withContextDeadline(ctx context.Context, operation func() error) error {
-	deadline, ok := ctx.Deadline()
-	if !ok {
-		return operation()
-	}
-	if err := c.tlsConn.SetDeadline(deadline); err != nil {
-		return err
-	}
-	operationErr := operation()
-	clearErr := c.tlsConn.SetDeadline(time.Time{})
-	if operationErr != nil {
-		return operationErr
-	}
-	return clearErr
-}
-
 func (c *l3TunnelConn) Close() error {
 	var err error
 	c.closeOnce.Do(func() {
 		close(c.closeCh)
-		err = c.tlsConn.Close()
+		// The peer may have stopped reading. Close the socket without waiting
+		// to write a TLS close alert before reconnecting.
+		err = c.tlsConn.NetConn().Close()
 	})
 	return err
 }
@@ -263,9 +250,7 @@ func (c *l3TunnelConn) readLoop() {
 			c.dataStream = append(c.dataStream, fr.payload...)
 			packets, remaining, err := splitIncomingIPPackets(c.dataStream)
 			if err != nil {
-				log.DebugPrintf("l3-tunnel parse data stream failed: %v", err)
-				_ = c.Close()
-				return
+				log.DebugPrintf("l3-tunnel discard malformed data frame remainder: %v", err)
 			}
 			c.dataStream = remaining
 			if log.DebugEnabled() {
@@ -285,7 +270,6 @@ func (c *l3TunnelConn) readLoop() {
 			c.handleSecondVipResp(fr.status, fr.payload)
 		case cmdHeartbeatResp:
 			log.DebugPrintf("l3-tunnel recv heartbeat")
-			atomic.StoreUint32(&c.heartbeatHasWrite, 0)
 			atomic.StoreInt32(&c.heartbeatMisses, 0)
 		default:
 			log.DebugPrintf("l3-tunnel ignore cmd 0x%02x", fr.cmd)
@@ -294,11 +278,7 @@ func (c *l3TunnelConn) readLoop() {
 }
 
 func (c *l3TunnelConn) refreshIncomingConntrack(packet []byte) {
-	ipPacket := zctcpip.IPv4Packet(packet)
-	if !ipPacket.Valid() {
-		return
-	}
-	meta, err := buildPacketMeta(ipPacket)
+	meta, err := buildPacketMeta(packet)
 	if err != nil {
 		return
 	}
@@ -339,17 +319,12 @@ func (c *l3TunnelConn) heartbeatLoop() {
 		select {
 		case <-ticker.C:
 			c.conntrackMgr.removeExpired()
-			if atomic.SwapUint32(&c.heartbeatHasWrite, 0) != 0 {
-				atomic.StoreInt32(&c.heartbeatMisses, 0)
-				continue
-			}
-			misses := atomic.LoadInt32(&c.heartbeatMisses)
+			misses := atomic.AddInt32(&c.heartbeatMisses, 1) - 1
 			if misses >= missLimit {
 				log.DebugPrintf("l3-tunnel heartbeat timed out after %d missed responses", misses)
 				_ = c.Close()
 				return
 			}
-			atomic.AddInt32(&c.heartbeatMisses, 1)
 			if !c.sendHeartbeat() {
 				return
 			}
@@ -495,9 +470,11 @@ func (c *l3TunnelConn) authLoop() {
 func (c *l3TunnelConn) dispatchPendingAuth() bool {
 	for {
 		jobs, more := c.conntrackMgr.nextAuthBatch(defaultAuthBatchSize)
-		for _, job := range jobs {
+		for i, job := range jobs {
 			if err := c.sendAuthRequest(job.conntrack, job.meta); err != nil {
-				c.conntrackMgr.markAuth(job.conntrack.authID, "", err)
+				for _, unsent := range jobs[i:] {
+					c.conntrackMgr.retryAuth(unsent.conntrack.authID, 0)
+				}
 				_ = c.Close()
 				return false
 			}
@@ -529,21 +506,27 @@ func (c *l3TunnelConn) sendAuthRequest(ct *conntrack, meta packetMeta) error {
 func (c *l3TunnelConn) handleAuthResp(status byte, payload []byte) {
 	var resp authResponseIP
 	if err := json.Unmarshal(payload, &resp); err != nil {
-		c.markAuthErrorFromPayload(payload, err)
+		log.DebugPrintf("l3-tunnel discard malformed auth response: %v", err)
 		return
 	}
 	if resp.Code == 10000004 || resp.Code == 75500002 {
 		if c.info.onSessionInvalid != nil {
-			c.info.onSessionInvalid(fmt.Errorf("L3 resource authentication (code %d): %w", resp.Code, auth.ErrSessionInvalid))
+			// The gateway may omit the request ID. Every SID used on this
+			// connection is at least as recent as its initial handshake.
+			c.info.onSessionInvalid(c.sessionGeneration, fmt.Errorf("L3 resource authentication (code %d): %w", resp.Code, auth.ErrSessionInvalid))
 		}
+		// Reconnect to check the current SID when this connection spans a refresh.
+		_ = c.Close()
 		return
 	}
-	ct := c.conntrackMgr.getByID(resp.Data.ConntrackHash)
-	if ct == nil {
+	var ct *conntrack
+	if resp.Data.ConntrackHash != 0 {
+		ct = c.conntrackMgr.getByID(resp.Data.ConntrackHash)
+	} else {
 		ct = c.conntrackMgr.getByAuthResponseIP(resp.Data.IP)
 	}
 	if ct == nil {
-		c.markAuthErrorFromPayload(payload, fmt.Errorf("missing conntrack hash"))
+		log.DebugPrintf("l3-tunnel discard unmatched auth response for hash %d", resp.Data.ConntrackHash)
 		return
 	}
 	authID := ct.authID
@@ -590,13 +573,6 @@ func (c *l3TunnelConn) handleSecondVipResp(status byte, payload []byte) {
 	}
 }
 
-func (c *l3TunnelConn) markAuthErrorFromPayload(payload []byte, err error) {
-	var resp authResponseIP
-	if json.Unmarshal(payload, &resp) == nil && resp.Data.ConntrackHash != 0 {
-		c.completeAuthentication(resp.Data.ConntrackHash, "", err)
-	}
-}
-
 func (c *l3TunnelConn) completeAuthentication(authID uint64, token string, authErr error) {
 	ct := c.conntrackMgr.getByID(authID)
 	if ct == nil {
@@ -619,23 +595,23 @@ func (c *l3TunnelConn) completeAuthentication(authID uint64, token string, authE
 
 func (c *l3TunnelConn) writeFrame(data []byte) error {
 	if c.writeFrameHook != nil {
-		err := c.writeFrameHook(data)
-		if err == nil {
-			atomic.StoreUint32(&c.heartbeatHasWrite, 1)
-		}
-		return err
+		return c.writeFrameHook(data)
 	}
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
+	if err := c.tlsConn.SetWriteDeadline(time.Now().Add(l3FrameWriteTimeout)); err != nil {
+		return fmt.Errorf("set L3 frame deadline: %w: %w", err, net.ErrClosed)
+	}
 	logFrame("send", data)
 	n, err := c.tlsConn.Write(data)
 	if err == nil && n != len(data) {
-		return io.ErrShortWrite
+		err = io.ErrShortWrite
 	}
-	if err == nil {
-		atomic.StoreUint32(&c.heartbeatHasWrite, 1)
+	if err != nil {
+		// A failed TLS write leaves the stream unusable. Let the caller evict it.
+		return fmt.Errorf("write L3 frame: %w: %w", err, net.ErrClosed)
 	}
-	return err
+	return nil
 }
 
 func (c *l3TunnelConn) writeRaw(label string, data []byte) error {
@@ -655,7 +631,7 @@ func buildAuthRequest(info clientInfo, signKey []byte, meta packetMeta, ct *conn
 	env := defaultEnv()
 
 	req := authRequestIP{
-		Sid:           sid,
+		Sid:           sid.sid,
 		AppID:         ct.appID,
 		URL:           url,
 		DeviceID:      info.deviceID,
@@ -798,23 +774,24 @@ func splitIncomingIPPackets(stream []byte) ([][]byte, []byte, error) {
 	var packets [][]byte
 	for len(stream) > 0 {
 		var packetLen int
-		switch stream[0] >> 4 {
-		case zctcpip.IPv4Version:
+		switch version := header.IPVersion(stream); version {
+		case header.IPv4Version:
 			if len(stream) < 4 {
 				return packets, stream, nil
 			}
-			headerLen := int(stream[0]&0x0f) * 4
-			packetLen = int(binary.BigEndian.Uint16(stream[2:4]))
-			if headerLen < 20 || packetLen < headerLen {
-				return nil, nil, fmt.Errorf("invalid IPv4 packet length %d with header length %d", packetLen, headerLen)
+			ip := header.IPv4(stream)
+			headerLen := int(ip.HeaderLength())
+			packetLen = int(ip.TotalLength())
+			if headerLen < header.IPv4MinimumSize || packetLen < headerLen {
+				return packets, nil, fmt.Errorf("invalid IPv4 packet length %d with header length %d", packetLen, headerLen)
 			}
-		case 6:
+		case header.IPv6Version:
 			if len(stream) < 6 {
 				return packets, stream, nil
 			}
-			packetLen = 40 + int(binary.BigEndian.Uint16(stream[4:6]))
+			packetLen = header.IPv6MinimumSize + int(header.IPv6(stream).PayloadLength())
 		default:
-			return nil, nil, fmt.Errorf("unexpected IP version %d", stream[0]>>4)
+			return packets, nil, fmt.Errorf("unexpected IP version %d", version)
 		}
 		if len(stream) < packetLen {
 			return packets, stream, nil
@@ -894,7 +871,8 @@ func (c *l3TunnelConn) authTunnel() error {
 	if err != nil {
 		return err
 	}
-	req, err := json.Marshal(authRequestSID{Sid: sid})
+	c.sessionGeneration = sid.generation
+	req, err := json.Marshal(authRequestSID{Sid: sid.sid})
 	if err != nil {
 		return err
 	}
@@ -936,7 +914,11 @@ func (c *l3TunnelConn) authTunnel() error {
 			return err
 		}
 		if resp.Code == 10000004 || resp.Code == 75500002 {
-			return fmt.Errorf("L3 tunnel authentication (code %d): %w", resp.Code, auth.ErrSessionInvalid)
+			err := fmt.Errorf("L3 tunnel authentication (code %d): %w", resp.Code, auth.ErrSessionInvalid)
+			if c.info.onSessionInvalid != nil {
+				c.info.onSessionInvalid(sid.generation, err)
+			}
+			return err
 		}
 		if resp.Code != 0 {
 			return fmt.Errorf("l3-tunnel tunnel auth failed: %d %s", resp.Code, resp.Message)

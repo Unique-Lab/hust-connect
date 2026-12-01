@@ -9,6 +9,7 @@ import (
 	"context"
 	"crypto/md5"
 	"crypto/rand"
+	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -22,9 +23,8 @@ import (
 
 	"github.com/HIkaede/hust-connect/internal/core/atrust/auth"
 	"github.com/HIkaede/hust-connect/internal/core/authchallenge"
-	"github.com/HIkaede/hust-connect/internal/core/client"
-	"github.com/HIkaede/hust-connect/internal/core/ipresource"
 	"github.com/HIkaede/hust-connect/internal/core/log"
+	"github.com/HIkaede/hust-connect/internal/core/policy"
 )
 
 type SessionOptions struct {
@@ -36,10 +36,12 @@ type SessionOptions struct {
 }
 
 type ClientOptions struct {
-	Context         context.Context
-	Session         SessionOptions
-	UnderlayDialer  client.UnderlayDialer
-	TLSKeyLogWriter io.Writer
+	Context          context.Context
+	Session          SessionOptions
+	UnderlayDialer   UnderlayDialer
+	TLSKeyLogWriter  io.Writer
+	RootCAs          *x509.CertPool
+	TunnelServerName string
 }
 
 type SetupOptions struct {
@@ -56,7 +58,6 @@ type SetupOptions struct {
 
 type Client struct {
 	Username     string
-	SID          string
 	DeviceID     string
 	MACAddresses []string
 	ConnectionID string
@@ -64,14 +65,13 @@ type Client struct {
 
 	sessionMu   sync.RWMutex
 	sessionErr  error
+	ticket      sessionTicket
 	refreshDone chan struct{}
 
 	serverAddress   string
-	ipResources     []client.IPResource
-	resourceIndex   *ipresource.Index
-	domainResources client.DomainResources
-	dnsResource     map[string][]net.IP
-	dnsServer       string
+	ipResources     []policy.IPResource
+	resourceIndex   *policy.IPIndex
+	domainResources policy.DomainResources
 	dnsServers      []string
 
 	MajorNodeGroup   string
@@ -92,8 +92,10 @@ type Client struct {
 	lifecycleCancel  context.CancelCauseFunc
 	setupMu          sync.Mutex
 	closeOnce        sync.Once
-	underlayDialer   client.UnderlayDialer
+	underlayDialer   UnderlayDialer
 	tlsKeyLogWriter  io.Writer
+	rootCAs          *x509.CertPool
+	tunnelServerName string
 	tcpTunnelZeroRTT bool
 }
 
@@ -104,15 +106,17 @@ func NewClient(options ClientOptions) *Client {
 	}
 	lifecycleCtx, lifecycleCancel := context.WithCancelCause(parent)
 	return &Client{
-		Username:        options.Session.Username,
-		SID:             options.Session.SID,
-		DeviceID:        options.Session.DeviceID,
-		MACAddresses:    options.Session.MACAddresses,
-		SignKey:         options.Session.SignKey,
-		underlayDialer:  options.UnderlayDialer,
-		tlsKeyLogWriter: options.TLSKeyLogWriter,
-		lifecycleCtx:    lifecycleCtx,
-		lifecycleCancel: lifecycleCancel,
+		Username:         options.Session.Username,
+		ticket:           sessionTicket{sid: options.Session.SID},
+		DeviceID:         options.Session.DeviceID,
+		MACAddresses:     options.Session.MACAddresses,
+		SignKey:          options.Session.SignKey,
+		underlayDialer:   options.UnderlayDialer,
+		tlsKeyLogWriter:  options.TLSKeyLogWriter,
+		rootCAs:          options.RootCAs,
+		tunnelServerName: options.TunnelServerName,
+		lifecycleCtx:     lifecycleCtx,
+		lifecycleCancel:  lifecycleCancel,
 	}
 }
 
@@ -169,36 +173,14 @@ func (c *Client) applyIPUpdate(ip net.IP) error {
 	return handler(append(net.IP(nil), ip...))
 }
 
-func (c *Client) IPResources() ([]client.IPResource, error) {
-	if c.ipResources == nil {
-		return nil, errors.New("IP resources not available")
-	}
+func (c *Client) ResourceIndex() *policy.IPIndex { return c.resourceIndex }
 
-	return c.ipResources, nil
-}
-
-func (c *Client) DomainResources() (client.DomainResources, error) {
+func (c *Client) DomainResources() (policy.DomainResources, error) {
 	if c.domainResources == nil {
 		return nil, errors.New("domain resources not available")
 	}
 
 	return c.domainResources, nil
-}
-
-func (c *Client) DNSResource() (map[string][]net.IP, error) {
-	if c.dnsResource == nil {
-		return nil, errors.New("DNS resource not available")
-	}
-
-	return c.dnsResource, nil
-}
-
-func (c *Client) DNSServer() (string, error) {
-	if c.dnsServer == "" {
-		return "", errors.New("DNS server not available")
-	}
-
-	return c.dnsServer, nil
 }
 
 func (c *Client) DNSServers() ([]string, error) {
@@ -272,7 +254,7 @@ func (c *Client) SetupContext(ctx context.Context, options SetupOptions) ([]byte
 	} else {
 		authServerHost = net.JoinHostPort(options.ServerAddress, strconv.Itoa(options.ServerPort))
 	}
-	sess := auth.NewSessionContext(setupCtx, authServerHost, c.tlsKeyLogWriter, c.underlayDialer.DialContext)
+	sess := auth.NewSessionContext(setupCtx, authServerHost, c.rootCAs, c.tlsKeyLogWriter, c.underlayDialer.DialContext)
 	serverVersionInfo, manifestErr := sess.ServerVersionInfo()
 	serverVersionInfo, err := resolveServerVersionInfo(clientAuthData.ServerVersionInfo, serverVersionInfo, manifestErr)
 	if err != nil {
@@ -301,7 +283,7 @@ func (c *Client) SetupContext(ctx context.Context, options SetupOptions) ([]byte
 	login, err := c.loginAndPrepare(setupCtx, sess, options, clientAuthData.Cookies)
 	if login.Resumed && len(clientAuthData.Cookies) > 0 && options.LoginMethod != nil && errors.Is(err, auth.ErrSessionInvalid) {
 		log.Println("Saved aTrust session rejected during startup; starting a new login")
-		sess = auth.NewSessionContext(setupCtx, authServerHost, c.tlsKeyLogWriter, c.underlayDialer.DialContext)
+		sess = auth.NewSessionContext(setupCtx, authServerHost, c.rootCAs, c.tlsKeyLogWriter, c.underlayDialer.DialContext)
 		login, err = c.loginAndPrepare(setupCtx, sess, options, nil)
 	}
 	if err != nil {
@@ -369,7 +351,7 @@ func (c *Client) loginAndPrepare(ctx context.Context, sess *auth.Session, option
 	if err := c.parseResource(resources); err != nil {
 		return login, err
 	}
-	c.BestNodes = getBestNodes(ctx, c.NodeGroups, c.underlayDialer.DialContext, c.tlsKeyLogWriter)
+	c.BestNodes = getBestNodes(ctx, c.NodeGroups, c.underlayDialer.DialContext, c.tunnelTLSConfig())
 	if err := ctx.Err(); err != nil {
 		return login, err
 	}

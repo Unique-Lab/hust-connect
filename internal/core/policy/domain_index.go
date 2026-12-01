@@ -3,17 +3,16 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-only
 
-package resolve
+package policy
 
 import (
+	"sort"
 	"strings"
-
-	"github.com/HIkaede/hust-connect/internal/core/client"
 )
 
 type domainResourceEntry struct {
 	domain    string
-	resources []client.DomainResource
+	resources []DomainResource
 }
 
 type domainResourceNode struct {
@@ -21,14 +20,14 @@ type domainResourceNode struct {
 	entry    *domainResourceEntry
 }
 
-type domainResourceIndex struct {
+type DomainIndex struct {
 	root *domainResourceNode
 }
 
-func newDomainResourceIndex(resources client.DomainResources) *domainResourceIndex {
-	index := &domainResourceIndex{root: &domainResourceNode{}}
+func NewDomainIndex(resources DomainResources) *DomainIndex {
+	index := &DomainIndex{root: &domainResourceNode{}}
 	for domain, domainResources := range resources {
-		normalized := normalizeHostname(domain)
+		normalized := NormalizeHostname(domain)
 		if strings.HasPrefix(normalized, "*.") {
 			normalized = normalized[1:]
 		}
@@ -51,11 +50,16 @@ func newDomainResourceIndex(resources client.DomainResources) *domainResourceInd
 			node.entry = &domainResourceEntry{domain: domain}
 		}
 		node.entry.resources = append(node.entry.resources, domainResources...)
+		// Preserve gateway order if callers provide aliases of a canonical key.
+		if len(node.entry.resources) > len(domainResources) {
+			sort.SliceStable(node.entry.resources, func(i, j int) bool { return node.entry.resources[i].Order < node.entry.resources[j].Order })
+		}
 	}
 	return index
 }
 
-func (i *domainResourceIndex) Match(host string) (string, []client.DomainResource, bool) {
+// Match looks up rules for a normalized hostname.
+func (i *DomainIndex) Match(host string) (string, []DomainResource, bool) {
 	if i == nil || i.root == nil {
 		return "", nil, false
 	}
@@ -75,9 +79,13 @@ func (i *domainResourceIndex) Match(host string) (string, []client.DomainResourc
 		return "", nil, false
 	}
 	mostSpecific := matches[len(matches)-1]
-	resources := make([]client.DomainResource, 0)
+	resources := make([]DomainResource, 0)
 	for pos := len(matches) - 1; pos >= 0; pos-- {
 		resources = append(resources, matches[pos].resources...)
 	}
 	return mostSpecific.domain, resources, true
+}
+
+func NormalizeHostname(host string) string {
+	return strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
 }

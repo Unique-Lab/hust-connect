@@ -7,12 +7,9 @@
 package ping
 
 import (
-	"bytes"
 	"fmt"
-	"html/template"
-	"regexp"
+	"net"
 	"strconv"
-	"strings"
 	"time"
 )
 
@@ -40,19 +37,6 @@ const (
 	HTTPS
 )
 
-// NewProtocol convert protocol stirng to Protocol
-func NewProtocol(protocol string) (Protocol, error) {
-	switch strings.ToLower(protocol) {
-	case TCP.String():
-		return TCP, nil
-	case HTTP.String():
-		return HTTP, nil
-	case HTTPS.String():
-		return HTTPS, nil
-	}
-	return 0, fmt.Errorf("protocol %s not support", protocol)
-}
-
 // Target is a ping
 type Target struct {
 	Protocol Protocol
@@ -65,7 +49,7 @@ type Target struct {
 }
 
 func (target Target) String() string {
-	return fmt.Sprintf("%s://%s:%d", target.Protocol, target.Host, target.Port)
+	return fmt.Sprintf("%s://%s", target.Protocol, net.JoinHostPort(target.Host, strconv.Itoa(target.Port)))
 }
 
 // Pinger is a ping interface
@@ -112,44 +96,4 @@ func (result Result) Avg() time.Duration {
 // Failed return failed counter
 func (result Result) Failed() int {
 	return result.Counter - result.SuccessCounter
-}
-
-func (result Result) String() string {
-	const resultTpl = `
-Ping statistics {{.Target}}
-	{{.Counter}} probes sent.
-	{{.SuccessCounter}} successful, {{.Failed}} failed.
-Approximate trip times:
-	Minimum = {{.MinDuration}}, Maximum = {{.MaxDuration}}, Average = {{.Avg}}`
-	t := template.Must(template.New("result").Parse(resultTpl))
-	res := bytes.NewBufferString("")
-	t.Execute(res, result)
-	return res.String()
-}
-
-// CheckURI check uri
-func CheckURI(uri string) (schema, host string, port int, matched bool) {
-	const reExp = `^((?P<schema>((ht|f)tp(s?))|tcp)\://)?((([a-zA-Z0-9_\-]+\.)+[a-zA-Z]{2,})|((?:(?:25[0-5]|2[0-4]\d|[01]\d\d|\d?\d)((\.?\d)\.)){4})|(25[0-5]|2[0-4][0-9]|[0-1]{1}[0-9]{2}|[1-9]{1}[0-9]{1}|[1-9])\.(25[0-5]|2[0-4][0-9]|[0-1]{1}[0-9]{2}|[1-9]{1}[0-9]{1}|[1-9]|0)\.(25[0-5]|2[0-4][0-9]|[0-1]{1}[0-9]{2}|[1-9]{1}[0-9]{1}|[1-9]|0)\.(25[0-5]|2[0-4][0-9]|[0-1]{1}[0-9]{2}|[1-9]{1}[0-9]{1}|[0-9]))(:([0-9]+))?(/[a-zA-Z0-9\-\._\?\,\'/\\\+&amp;%\$#\=~]*)?$`
-	pattern := regexp.MustCompile(reExp)
-	res := pattern.FindStringSubmatch(uri)
-	if len(res) == 0 {
-		return
-	}
-	matched = true
-	schema = res[2]
-	if schema == "" {
-		schema = "tcp"
-	}
-	host = res[6]
-	if res[17] == "" {
-		if schema == HTTPS.String() {
-			port = 443
-		} else {
-			port = 80
-		}
-	} else {
-		port, _ = strconv.Atoi(res[17])
-	}
-
-	return
 }

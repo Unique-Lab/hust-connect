@@ -26,8 +26,11 @@ func TestParseResourceSeparatesWANAndLANNodes(t *testing.T) {
 							"nodeGroupList": [{
 								"id": "group",
 								"addressInfo": [
+									{"address": "bad.example.com:bogus", "type": "wan"},
 									{"address": "wan.example.com:441", "type": "wan"},
-									{"address": "lan.example.com:441", "type": "lan"}
+									{"address": "2001:db8::1", "type": "wan"},
+									{"address": "[2001:db8::2]:443", "type": "lan"},
+									{"address": "{{sdpcHost}}", "type": "lan"}
 								]
 							}]
 						}
@@ -40,10 +43,10 @@ func TestParseResourceSeparatesWANAndLANNodes(t *testing.T) {
 	if err := client.parseResource(resource); err != nil {
 		t.Fatalf("parseResource() error = %v", err)
 	}
-	if got, want := client.NodeGroups["group"].WAN, []string{"wan.example.com:441"}; !reflect.DeepEqual(got, want) {
+	if got, want := client.NodeGroups["group"].WAN, []string{"wan.example.com:441", "[2001:db8::1]:441"}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("WAN nodes = %v, want %v", got, want)
 	}
-	if got, want := client.NodeGroups["group"].LAN, []string{"lan.example.com:441"}; !reflect.DeepEqual(got, want) {
+	if got, want := client.NodeGroups["group"].LAN, []string{"[2001:db8::2]:443", "vpn.example.com:441"}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("LAN nodes = %v, want %v", got, want)
 	}
 }
