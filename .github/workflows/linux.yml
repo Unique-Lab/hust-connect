@@ -1,0 +1,65 @@
+# SPDX-FileCopyrightText: 2026 hc authors
+#
+# SPDX-License-Identifier: AGPL-3.0-only
+
+name: Linux CLI
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  GOWORK: 'off'
+  GOTOOLCHAIN: local
+  GOFLAGS: '-mod=readonly'
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+      - run: go mod tidy -diff
+      - run: go build ./cmd/hust-connect
+      - run: go test ./...
+      - run: go test -race ./...
+      - run: |
+          go list -deps -f '{{with .Module}}{{.Path}}{{end}}' ./cmd/hust-connect > "$RUNNER_TEMP/hust-connect-deps"
+          if grep -Fxi 'github.com/mythologyli/zju-connect' "$RUNNER_TEMP/hust-connect-deps"; then
+            exit 1
+          fi
+
+  release:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: check
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+      - run: ./scripts/release.sh "$GITHUB_REF_NAME"
+      - name: Publish binary and corresponding source
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes \
+            dist/hust-connect-"$GITHUB_REF_NAME"-linux-amd64.tar.gz \
+            dist/hust-connect-"$GITHUB_REF_NAME"-source.tar.gz dist/SHA256SUMS
