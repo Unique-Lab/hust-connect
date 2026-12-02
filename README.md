@@ -33,7 +33,7 @@ GOWORK=off CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' ./cmd/hust-connect
 
 SOCKS5 默认监听 `127.0.0.1:1080`，HTTP 和 CONNECT 默认监听 `127.0.0.1:1081`。
 
-命中 VPN 规则的域名通过规则自带的静态地址或网关 DNS 解析。解析失败时，代理会返回连接错误。其余域名由本机 DNS 解析，解析出的地址仍按 VPN 的 IP 规则分流。
+aTrust 域名规则提供的静态地址优先。其余 `hust.edu.cn` 域名通过获授权的 VPN 隧道查询校内 DNS（`202.114.0.131`、`202.114.0.242`）。校内 DNS 解析失败时，代理返回连接错误。其他命中 aTrust 域名规则的域名使用网关 DNS，剩余域名使用系统 DNS。目标连接仍按 aTrust 的域名或 IP 资源分流。
 
 ```sh
 curl --proxy socks5h://127.0.0.1:1080 http://www.hust.edu.cn/

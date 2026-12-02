@@ -11,10 +11,12 @@ import (
 	"fmt"
 	"net"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/HIkaede/hust-connect/internal/core/log"
 	"github.com/HIkaede/hust-connect/internal/core/policy"
 )
 
@@ -24,6 +26,7 @@ type Router struct {
 	direct        func(context.Context, string, string) (net.Conn, error)
 
 	gateways     []gatewayDNS
+	campusDNS    dnsRule
 	system       *net.Resolver
 	domainIndex  *policy.DomainIndex
 	staticCursor sync.Map
@@ -56,44 +59,56 @@ func (r *Router) coordinationEntryCount() int {
 	return int(r.activeResolutions.Load())
 }
 
-// resolve selects the domain rule before looking up addresses. Only requests
-// without a matching domain rule use the system resolver. The Go resolver may
-// satisfy names from the hosts file, but every gateway DNS exchange uses the VPN.
 func (r *Router) resolve(ctx context.Context, host, network string, port int) ([]net.IP, *policy.Route, error) {
 	host = policy.NormalizeHostname(host)
 	_, rules, _ := r.domainIndex.Match(host)
-	rule, ok := policy.MatchDomainTunnel(rules, network, port)
-	if !ok {
-		ips, err := r.system.LookupIP(ctx, "ip", host)
-		return ips, nil, err
+	rule, matched := policy.MatchDomainTunnel(rules, network, port)
+	var route *policy.Route
+	if matched {
+		selected := rule.Route(host)
+		route = &selected
 	}
-
-	route := rule.Route(host)
-	if len(rule.Addresses) != 0 {
+	if matched && len(rule.Addresses) != 0 {
 		// The cursor belongs to a policy rule, including for wildcard names.
 		counter, _ := r.staticCursor.LoadOrStore(rule.Order, &atomic.Uint64{})
 		offset := int((counter.(*atomic.Uint64).Add(1) - 1) % uint64(len(rule.Addresses)))
 		ips := make([]net.IP, 0, len(rule.Addresses))
 		ips = append(ips, rule.Addresses[offset:]...)
 		ips = append(ips, rule.Addresses[:offset]...)
-		return ips, &route, nil
+		log.Printf("resolve %s via static resource: %v", host, ips)
+		return ips, route, nil
 	}
 
+	var source string
+	var servers []gatewayDNS
+	switch suffix := r.campusDNS.suffix; {
+	case suffix != "" && (host == suffix || strings.HasSuffix(host, "."+suffix)):
+		source, servers = "campus DNS", r.campusDNS.servers
+	case matched:
+		source, servers = "gateway DNS", r.gateways
+	default:
+		ips, err := r.system.LookupIP(ctx, "ip", host)
+		log.Printf("resolve %s via system DNS: addresses=%v error=%v", host, ips, err)
+		return ips, nil, err
+	}
+
+	// The DNS source for a hostname is fixed whenever it enters this cache.
 	ips, err := r.resolveCoordinated(ctx, host, func(ctx context.Context) ([]net.IP, error) {
-		if len(r.gateways) == 0 {
-			return nil, errors.New("no gateway DNS server configured")
+		if len(servers) == 0 {
+			return nil, fmt.Errorf("no %s server configured", source)
 		}
 		var failures []error
-		for i := range r.gateways {
-			gateway := &r.gateways[i]
+		for i := range servers {
+			gateway := &servers[i]
 			attempt := ctx
 			cancel := func() {}
-			if i+1 < len(r.gateways) {
+			if i+1 < len(servers) {
 				attempt, cancel = context.WithTimeout(ctx, gatewayDNSFailoverDelay)
 			}
 			ips, err := gateway.lookup(attempt, host+".")
 			cancel()
 			if len(ips) != 0 && err == nil {
+				log.Printf("resolve %s via %s server %s: %v", host, source, gateway.server, ips)
 				return ips, nil
 			}
 			if ctx.Err() != nil {
@@ -102,14 +117,17 @@ func (r *Router) resolve(ctx context.Context, host, network string, port int) ([
 			if err == nil {
 				err = errors.New("no IPv4 addresses")
 			}
+			log.Printf("resolve %s via %s server %s failed: %v", host, source, gateway.server, err)
 			failures = append(failures, fmt.Errorf("%s: %w", gateway.server, err))
 		}
 		return nil, errors.Join(failures...)
 	})
 	if err != nil {
-		return nil, &route, fmt.Errorf("resolve VPN domain %s: %w", host, err)
+		err = fmt.Errorf("resolve %s via %s: %w", host, source, err)
+		log.Print(err)
+		return nil, route, err
 	}
-	return slices.Clone(ips), &route, nil
+	return slices.Clone(ips), route, nil
 }
 
 func (r *Router) resolveCoordinated(ctx context.Context, host string, lookup func(context.Context) ([]net.IP, error)) ([]net.IP, error) {

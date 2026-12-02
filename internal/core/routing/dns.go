@@ -90,6 +90,9 @@ type gatewayDNS struct {
 }
 
 func (g *gatewayDNS) lookup(ctx context.Context, host string) ([]net.IP, error) {
+	if g.udp == nil && g.tcp == nil {
+		return nil, fmt.Errorf("no VPN authorization for %s:53/udp or %s:53/tcp: %w", g.server, g.server, policy.ErrResourceNotFound)
+	}
 	if g.preferTCPUntil.Load() > time.Now().Unix() {
 		if ips, err := g.tcp.LookupIP(ctx, "ip4", host); err == nil {
 			return ips, nil
@@ -111,17 +114,38 @@ func (g *gatewayDNS) lookup(ctx context.Context, host string) ([]net.IP, error) 
 // to one minute so address changes become visible to new connections.
 const gatewayDNSCacheTTL = time.Minute
 
+type dnsRule struct {
+	suffix  string
+	servers []gatewayDNS
+}
+
 func New(stack Stack, servers []string, resources policy.DomainResources, index *policy.IPIndex) *Router {
-	r := &Router{
+	return &Router{
 		stack:         stack,
 		resourceIndex: index,
 		direct:        (&net.Dialer{}).DialContext,
 		domainIndex:   policy.NewDomainIndex(resources),
 		system:        net.DefaultResolver,
+		gateways:      newGatewayDNS(stack, index, servers...),
+		campusDNS: dnsRule{
+			suffix:  "hust.edu.cn",
+			servers: newGatewayDNS(stack, index, "202.114.0.131", "202.114.0.242"),
+		},
 	}
+}
+
+func newGatewayDNS(stack Stack, index *policy.IPIndex, servers ...string) []gatewayDNS {
+	var gateways []gatewayDNS
 	for _, server := range servers {
 		ip := net.ParseIP(server).To4()
 		if ip == nil {
+			continue
+		}
+		dns := gatewayDNS{server: server}
+		_, udpAllowed := index.MatchTunnel(ip, "udp", 53)
+		_, tcpAllowed := index.MatchTunnel(ip, "tcp", 53)
+		if !udpAllowed && !tcpAllowed {
+			gateways = append(gateways, dns)
 			continue
 		}
 		newResolver := func(forceTCP bool) *net.Resolver {
@@ -139,7 +163,9 @@ func New(stack Stack, servers []string, resources policy.DomainResources, index 
 				return stack.DialUDP(ctx, &net.UDPAddr{IP: ip, Port: 53}, rule.Route())
 			}}
 		}
-		r.gateways = append(r.gateways, gatewayDNS{server: server, udp: newResolver(false), tcp: newResolver(true)})
+		dns.udp = newResolver(false)
+		dns.tcp = newResolver(true)
+		gateways = append(gateways, dns)
 	}
-	return r
+	return gateways
 }

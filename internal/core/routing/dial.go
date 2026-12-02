@@ -88,14 +88,15 @@ func (d *Router) DialContext(ctx context.Context, network, address string) (net.
 		var conn net.Conn
 		switch {
 		case route == nil:
-			conn, err = d.dialDirect(attempt, network, destination)
+			log.Printf("%s %s/%s -> DIRECT (no matching VPN resource)", host, destination, protocol)
+			conn, err = d.direct(attempt, network, destination)
 		case ip.To4() == nil:
 			err = fmt.Errorf("VPN route for %s requires IPv4", host)
 		case protocol == "tcp":
-			log.Printf("%s -> VPN", destination)
+			log.Printf("%s %s/%s -> VPN", host, destination, protocol)
 			conn, err = d.stack.DialTCP(attempt, &net.TCPAddr{IP: ip.To4(), Port: port}, *route)
 		default:
-			log.Printf("%s -> VPN", destination)
+			log.Printf("%s %s/%s -> VPN", host, destination, protocol)
 			conn, err = d.stack.DialUDP(attempt, &net.UDPAddr{IP: ip.To4(), Port: port}, *route)
 		}
 		cancel()
