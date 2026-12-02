@@ -13,9 +13,9 @@ import (
 	"slices"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/HIkaede/hust-connect/internal/core/policy"
-	"github.com/patrickmn/go-cache"
 )
 
 type Router struct {
@@ -27,14 +27,20 @@ type Router struct {
 	system       *net.Resolver
 	domainIndex  *policy.DomainIndex
 	staticCursor sync.Map
-	dnsCache     *cache.Cache
 
 	resolutionMu      sync.Mutex
 	resolutions       map[string]*sharedResolution
 	resolutionClosed  bool
 	activeResolutions atomic.Int64
+	dnsCache          map[string]cachedResolution
+	dnsCacheSweep     time.Time
 
 	closeOnce sync.Once
+}
+
+type cachedResolution struct {
+	ips       []net.IP
+	expiresAt time.Time
 }
 
 type sharedResolution struct {
@@ -74,9 +80,6 @@ func (r *Router) resolve(ctx context.Context, host, network string, port int) ([
 	}
 
 	ips, err := r.resolveCoordinated(ctx, host, func(ctx context.Context) ([]net.IP, error) {
-		if cached, ok := r.dnsCache.Get(host); ok {
-			return cached.([]net.IP), nil
-		}
 		if len(r.gateways) == 0 {
 			return nil, errors.New("no gateway DNS server configured")
 		}
@@ -91,7 +94,6 @@ func (r *Router) resolve(ctx context.Context, host, network string, port int) ([
 			ips, err := gateway.lookup(attempt, host+".")
 			cancel()
 			if len(ips) != 0 && err == nil {
-				r.dnsCache.SetDefault(host, ips)
 				return ips, nil
 			}
 			if ctx.Err() != nil {
@@ -115,6 +117,10 @@ func (r *Router) resolveCoordinated(ctx context.Context, host string, lookup fun
 	if r.resolutionClosed {
 		r.resolutionMu.Unlock()
 		return nil, net.ErrClosed
+	}
+	if cached, ok := r.dnsCache[host]; ok && time.Now().Before(cached.expiresAt) {
+		r.resolutionMu.Unlock()
+		return cached.ips, ctx.Err()
 	}
 	call := r.resolutions[host]
 	if call == nil {
@@ -144,11 +150,31 @@ func (r *Router) runResolution(host string, call *sharedResolution, lookup func(
 	r.resolutionMu.Lock()
 	if r.resolutions[host] == call {
 		delete(r.resolutions, host)
+		if call.err == nil && len(call.ips) != 0 {
+			r.cacheResolution(host, call.ips, time.Now())
+		}
 	}
 	r.resolutionMu.Unlock()
 	call.cancel()
 	r.activeResolutions.Add(-1)
 	close(call.done)
+}
+
+// cacheResolution runs under resolutionMu. Active use reclaims expired answers
+// periodically, and Close clears the cache when the router is no longer needed.
+func (r *Router) cacheResolution(host string, ips []net.IP, now time.Time) {
+	if r.dnsCache == nil {
+		r.dnsCache = make(map[string]cachedResolution)
+	}
+	if !now.Before(r.dnsCacheSweep) {
+		for host, cached := range r.dnsCache {
+			if !now.Before(cached.expiresAt) {
+				delete(r.dnsCache, host)
+			}
+		}
+		r.dnsCacheSweep = now.Add(2 * gatewayDNSCacheTTL)
+	}
+	r.dnsCache[host] = cachedResolution{ips: ips, expiresAt: now.Add(gatewayDNSCacheTTL)}
 }
 
 func (r *Router) releaseResolutionWaiter(host string, call *sharedResolution) {
@@ -167,6 +193,7 @@ func (r *Router) Close() {
 	r.closeOnce.Do(func() {
 		r.resolutionMu.Lock()
 		r.resolutionClosed = true
+		r.dnsCache = nil
 		for host, call := range r.resolutions {
 			delete(r.resolutions, host)
 			call.cancel()

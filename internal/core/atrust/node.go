@@ -8,6 +8,9 @@ package atrust
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
+	"errors"
+	"fmt"
 	"net"
 	"net/netip"
 	"strconv"
@@ -19,7 +22,10 @@ import (
 	"github.com/HIkaede/hust-connect/internal/core/ping"
 )
 
-const pingNum = 3
+const (
+	pingNum          = 3
+	nodeProbeTimeout = time.Second
+)
 
 type NodeGroup struct {
 	WAN []string
@@ -28,10 +34,56 @@ type NodeGroup struct {
 
 type nodeGroupsProbeFunc func(map[string][]string) map[string]string
 
-func getBestNodes(ctx context.Context, nodeGroups map[string]NodeGroup, dialContext DialContextFunc, tlsConfig *tls.Config) map[string]string {
-	return selectBestNodes(nodeGroups, func(nodeGroups map[string][]string) map[string]string {
-		return getBestReachableNodes(ctx, nodeGroups, dialContext, tlsConfig)
+// NodeProbeError summarizes unusable endpoints without exposing addresses or raw errors.
+type NodeProbeError struct {
+	dns, tcp, tls                                int
+	certName, certTrust, certValidity, certOther int
+}
+
+func (e *NodeProbeError) Error() string {
+	cert := e.certName + e.certTrust + e.certValidity + e.certOther
+	if e.dns+e.tcp+e.tls+cert == 0 {
+		return "The gateway did not provide a usable tunnel node address."
+	}
+	summary := fmt.Sprintf("No VPN tunnel node passed the probe (DNS: %d, TCP: %d, TLS: %d, certificate: %d).", e.dns, e.tcp, e.tls, cert)
+	if cert > 0 {
+		summary += fmt.Sprintf(" Certificate failures (name mismatch: %d, untrusted issuer: %d, expired or not yet valid: %d, other: %d).", e.certName, e.certTrust, e.certValidity, e.certOther)
+	}
+	return summary
+}
+
+func (e *NodeProbeError) record(err error) {
+	var dns *net.DNSError
+	var cert *tls.CertificateVerificationError
+	var name x509.HostnameError
+	var trust x509.UnknownAuthorityError
+	var invalid x509.CertificateInvalidError
+	var handshake *ping.TLSError
+	switch {
+	case err == nil:
+	case errors.As(err, &name):
+		e.certName++
+	case errors.As(err, &trust):
+		e.certTrust++
+	case errors.As(err, &invalid) && invalid.Reason == x509.Expired:
+		e.certValidity++
+	case errors.As(err, &cert):
+		e.certOther++
+	case errors.As(err, &handshake):
+		e.tls++
+	case errors.As(err, &dns):
+		e.dns++
+	default:
+		e.tcp++
+	}
+}
+
+func getBestNodes(ctx context.Context, nodeGroups map[string]NodeGroup, dialContext DialContextFunc, tlsConfig *tls.Config) (map[string]string, *NodeProbeError) {
+	var failures NodeProbeError
+	nodes := selectBestNodes(nodeGroups, func(nodeGroups map[string][]string) map[string]string {
+		return getBestReachableNodes(ctx, nodeGroups, dialContext, tlsConfig, &failures)
 	})
+	return nodes, &failures
 }
 
 func selectBestNodes(nodeGroups map[string]NodeGroup, probe nodeGroupsProbeFunc) map[string]string {
@@ -57,7 +109,7 @@ func selectBestNodes(nodeGroups map[string]NodeGroup, probe nodeGroupsProbeFunc)
 	return bestNodes
 }
 
-func getBestReachableNodes(ctx context.Context, nodeGroups map[string][]string, dialContext DialContextFunc, tlsConfig *tls.Config) map[string]string {
+func getBestReachableNodes(ctx context.Context, nodeGroups map[string][]string, dialContext DialContextFunc, tlsConfig *tls.Config, failures *NodeProbeError) map[string]string {
 	type groupProbe struct {
 		group string
 		nodes []string
@@ -79,10 +131,20 @@ func getBestReachableNodes(ctx context.Context, nodeGroups map[string][]string, 
 				if ctx.Err() != nil {
 					return
 				}
-				if node, score := probeNodeGroup(ctx, group.nodes, dialContext, tlsConfig); node != "" {
-					resultMu.Lock()
+				node, score, failed := probeNodeGroup(ctx, group.nodes, dialContext, tlsConfig)
+				resultMu.Lock()
+				failures.dns += failed.dns
+				failures.tcp += failed.tcp
+				failures.tls += failed.tls
+				failures.certName += failed.certName
+				failures.certTrust += failed.certTrust
+				failures.certValidity += failed.certValidity
+				failures.certOther += failed.certOther
+				if node != "" {
 					bestNodes[group.group] = node
-					resultMu.Unlock()
+				}
+				resultMu.Unlock()
+				if node != "" {
 					log.Printf("Best node in group %s: %s with quality score %d ms", group.group, node, score.Milliseconds())
 				}
 			}
@@ -92,42 +154,39 @@ func getBestReachableNodes(ctx context.Context, nodeGroups map[string][]string, 
 	return bestNodes
 }
 
-func probeNodeGroup(ctx context.Context, nodes []string, dial DialContextFunc, tlsConfig *tls.Config) (string, time.Duration) {
-	type nodeProbe struct {
-		address string
-		ping    *ping.TCPing
-		done    <-chan struct{}
-	}
-	probes := make([]nodeProbe, 0, len(nodes))
-	for _, address := range nodes {
+func probeNodeGroup(ctx context.Context, nodes []string, dial DialContextFunc, tlsConfig *tls.Config) (string, time.Duration, NodeProbeError) {
+	results := make([]ping.Result, len(nodes))
+	var workers sync.WaitGroup
+	for i, address := range nodes {
 		host, portText, err := net.SplitHostPort(address)
 		port, portErr := strconv.ParseUint(portText, 10, 16)
 		if err != nil || host == "" || portErr != nil || port == 0 {
 			continue
 		}
-		probe := ping.NewTCPing()
-		probe.SetDialContext(dial)
-		probe.SetTLSConfig(tlsConfig)
-		probe.SetTarget(&ping.Target{
-			Protocol: ping.TCP,
-			Host:     host,
-			Port:     int(port),
-			Counter:  pingNum,
-			Interval: 500 * time.Millisecond,
-			Timeout:  time.Second,
+		workers.Go(func() {
+			results[i] = ping.Probe(ctx, ping.Target{
+				Host:     host,
+				Port:     int(port),
+				Count:    pingNum,
+				Interval: 500 * time.Millisecond,
+				Timeout:  nodeProbeTimeout,
+			}, dial, tlsConfig)
 		})
-		probes = append(probes, nodeProbe{address, probe, probe.StartWithContext(ctx)})
 	}
+	workers.Wait()
 	var bestNode string
 	var bestScore time.Duration
-	for _, probe := range probes {
-		<-probe.done
-		score, reachable := nodeProbeScore(probe.ping.Result())
+	var failures NodeProbeError
+	for i, result := range results {
+		score, reachable := nodeProbeScore(result)
+		if !reachable {
+			failures.record(result.LastError)
+		}
 		if reachable && (bestNode == "" || score < bestScore) {
-			bestNode, bestScore = probe.address, score
+			bestNode, bestScore = nodes[i], score
 		}
 	}
-	return bestNode, bestScore
+	return bestNode, bestScore, failures
 }
 
 func normalizeNodeAddress(address string) (string, bool) {
@@ -151,15 +210,12 @@ func normalizeNodeAddress(address string) (string, bool) {
 	return net.JoinHostPort(host, strconv.FormatUint(portNumber, 10)), true
 }
 
-func nodeProbeScore(result *ping.Result) (time.Duration, bool) {
-	if result == nil || result.SuccessCounter == 0 {
+func nodeProbeScore(result ping.Result) (time.Duration, bool) {
+	if result.SuccessCounter == 0 {
 		return 0, false
 	}
-	penalty := time.Second
-	if result.Target != nil && result.Target.Timeout > 0 {
-		penalty = result.Target.Timeout
-	}
-	return result.Avg() + time.Duration(result.Failed())*penalty, true
+	mean := result.TotalDuration / time.Duration(result.SuccessCounter)
+	return mean + time.Duration(result.Counter-result.SuccessCounter)*nodeProbeTimeout, true
 }
 
 func (c *Client) updateBestNodes(ctx context.Context, interval time.Duration) {
@@ -173,7 +229,7 @@ func (c *Client) updateBestNodes(ctx context.Context, interval time.Duration) {
 		case <-ticker.C:
 		}
 
-		bestNodes := getBestNodes(ctx, c.NodeGroups, c.underlayDialer.DialContext, c.tunnelTLSConfig())
+		bestNodes, _ := getBestNodes(ctx, c.NodeGroups, c.underlayDialer.DialContext, c.tunnelTLSConfig())
 		c.BestNodesRWMutex.Lock()
 		c.BestNodes = bestNodes
 		c.BestNodesRWMutex.Unlock()

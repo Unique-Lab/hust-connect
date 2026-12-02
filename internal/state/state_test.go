@@ -8,19 +8,39 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
 func TestDefaultPath(t *testing.T) {
 	home := t.TempDir()
+	switch runtime.GOOS {
+	case "darwin":
+		t.Setenv("HOME", home)
+		assertStatePath(t, filepath.Join(home, "Library", "Application Support"))
+		return
+	case "windows":
+		t.Setenv("USERPROFILE", home)
+		t.Setenv("LOCALAPPDATA", "relative")
+		assertStatePath(t, filepath.Join(home, "AppData", "Local"))
+		local := filepath.Join(home, "local data")
+		t.Setenv("LOCALAPPDATA", local)
+		assertStatePath(t, local)
+		return
+	}
 	t.Setenv("HOME", home)
 	t.Setenv("XDG_STATE_HOME", "relative")
-	if got, err := DefaultPath(); err != nil || got != filepath.Join(home, ".local", "state", "hust-connect", "client-data.json") {
-		t.Fatalf("DefaultPath = %q, %v", got, err)
-	}
-	t.Setenv("XDG_STATE_HOME", filepath.Join(home, "state"))
-	if got, err := DefaultPath(); err != nil || got != filepath.Join(home, "state", "hust-connect", "client-data.json") {
-		t.Fatalf("DefaultPath = %q, %v", got, err)
+	assertStatePath(t, filepath.Join(home, ".local", "state"))
+	stateHome := filepath.Join(home, "state")
+	t.Setenv("XDG_STATE_HOME", stateHome)
+	assertStatePath(t, stateHome)
+}
+
+func assertStatePath(t *testing.T, dir string) {
+	t.Helper()
+	want := filepath.Join(dir, "hust-connect", "client-data.json")
+	if got, err := DefaultPath(); err != nil || got != want {
+		t.Fatalf("DefaultPath = %q, %v, want %q", got, err, want)
 	}
 }
 
@@ -41,7 +61,7 @@ func TestSaveReplacesStateWithPrivateFile(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if info.Mode().Perm() != 0600 {
+		if runtime.GOOS != "windows" && info.Mode().Perm() != 0600 {
 			t.Fatalf("state permissions = %o", info.Mode().Perm())
 		}
 	}

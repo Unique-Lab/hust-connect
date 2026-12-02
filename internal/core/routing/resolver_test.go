@@ -13,7 +13,6 @@ import (
 	"time"
 
 	"github.com/HIkaede/hust-connect/internal/core/policy"
-	"github.com/patrickmn/go-cache"
 )
 
 func TestResolverReleasesCoordinationEntry(t *testing.T) {
@@ -23,6 +22,35 @@ func TestResolverReleasesCoordinationEntry(t *testing.T) {
 	_, _, _ = resolver.resolve(context.Background(), "missing.example", "tcp", 443)
 	if entries := resolver.coordinationEntryCount(); entries != 0 {
 		t.Fatalf("coordination entries after Resolve = %d, want 0", entries)
+	}
+}
+
+func TestResolverExpiresCachedAnswers(t *testing.T) {
+	const host = "example"
+	const staleHost = "stale.example"
+	expired := time.Now().Add(-time.Second)
+	r := &Router{dnsCache: map[string]cachedResolution{
+		host:      {ips: []net.IP{{192, 0, 2, 1}}, expiresAt: expired},
+		staleHost: {ips: []net.IP{{192, 0, 2, 2}}, expiresAt: expired},
+	}}
+
+	want := net.IP{192, 0, 2, 3}
+	lookupCalls := 0
+	lookup := func(context.Context) ([]net.IP, error) {
+		lookupCalls++
+		return []net.IP{want}, nil
+	}
+	for range 2 {
+		got, err := r.resolveCoordinated(t.Context(), host, lookup)
+		if err != nil || len(got) != 1 || !got[0].Equal(want) {
+			t.Fatalf("resolve = %v, %v; want %v", got, err, want)
+		}
+	}
+	if lookupCalls != 1 {
+		t.Fatalf("lookups = %d, want 1", lookupCalls)
+	}
+	if _, exists := r.dnsCache[staleHost]; exists {
+		t.Fatal("sweep kept expired answer")
 	}
 }
 
@@ -259,5 +287,5 @@ func firstOrNil(ips []net.IP) net.IP {
 }
 
 func testDNSResolver(udp, tcp *net.Resolver) *Router {
-	return &Router{gateways: []gatewayDNS{{server: "test", udp: udp, tcp: tcp}}, domainIndex: policy.NewDomainIndex(policy.DomainResources{"example": {{Protocol: "tcp", PortMin: 443, PortMax: 443}}}), dnsCache: cache.New(time.Minute, 0)}
+	return &Router{gateways: []gatewayDNS{{server: "test", udp: udp, tcp: tcp}}, domainIndex: policy.NewDomainIndex(policy.DomainResources{"example": {{Protocol: "tcp", PortMin: 443, PortMax: 443}}})}
 }

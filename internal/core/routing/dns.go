@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"github.com/HIkaede/hust-connect/internal/core/policy"
-	"github.com/patrickmn/go-cache"
 )
 
 const remoteDNSTCPFallbackDelay = 300 * time.Millisecond
@@ -119,7 +118,6 @@ func New(stack Stack, servers []string, resources policy.DomainResources, index 
 		direct:        (&net.Dialer{}).DialContext,
 		domainIndex:   policy.NewDomainIndex(resources),
 		system:        net.DefaultResolver,
-		dnsCache:      cache.New(gatewayDNSCacheTTL, 2*gatewayDNSCacheTTL),
 	}
 	for _, server := range servers {
 		ip := net.ParseIP(server).To4()

@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
-	"os/exec"
 	"strings"
 
 	"github.com/HIkaede/hust-connect/internal/core/authchallenge"
@@ -23,21 +22,28 @@ import (
 	"github.com/chromedp/chromedp"
 )
 
-func findOAuth2Browser() string {
-	for _, name := range []string{"google-chrome", "google-chrome-stable", "chromium", "chromium-browser"} {
-		if path, err := exec.LookPath(name); err == nil {
-			return path
-		}
-	}
-	return ""
-}
+var ErrBrowserStart = errors.New("start authorization browser")
 
 func (h *handler) browserOAuth2(ctx context.Context, challenge authchallenge.ExternalLoginChallenge) (authchallenge.ExternalLoginResponse, error) {
-	path := findOAuth2Browser()
-	if path == "" {
-		return authchallenge.ExternalLoginResponse{}, errors.New("Chrome or Chromium was not found; install one or use --login=qr")
+	path := h.browserExecutable
+	if path != "" {
+		var err error
+		path, err = resolveBrowserExecutable(path)
+		if err != nil {
+			return authchallenge.ExternalLoginResponse{}, err
+		}
+	} else {
+		path = findOAuth2Browser()
 	}
-	_, _ = fmt.Fprintln(h.output, "Complete school authorization in the temporary browser window. Close the window or press Ctrl+C to cancel.")
+	if path == "" {
+		if h.output != nil {
+			return authchallenge.ExternalLoginResponse{}, errors.New("Chrome or Chromium was not found; install one or use --login=qr")
+		}
+		return authchallenge.ExternalLoginResponse{}, fmt.Errorf("%w; set a browser path or choose QR login", ErrBrowserUnavailable)
+	}
+	if h.output != nil {
+		_, _ = fmt.Fprintln(h.output, "Complete school authorization in the temporary browser window. Close the window or press Ctrl+C to cancel.")
+	}
 	callback, err := captureOAuth2Callback(ctx, path, challenge)
 	return authchallenge.ExternalLoginResponse{CallbackURL: callback}, err
 }
@@ -68,7 +74,7 @@ func captureOAuth2Callback(ctx context.Context, executable string, challenge aut
 	browserCtx, closeBrowser := chromedp.NewContext(allocator)
 	defer closeBrowser()
 	if _, err := chromedp.CallBrowser(browserCtx, browser.GetVersion, cdp.Empty{}); err != nil {
-		return "", fmt.Errorf("start authorization browser: %w", err)
+		return "", fmt.Errorf("%w: %w", ErrBrowserStart, err)
 	}
 	tab, closeTab := chromedp.NewContext(browserCtx, chromedp.WithNewBrowserContext())
 	defer closeTab()

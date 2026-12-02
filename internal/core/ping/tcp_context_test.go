@@ -13,26 +13,19 @@ import (
 	"time"
 )
 
-func TestTCPingStartWithContextStopsBlockedDial(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
+func TestProbeCancellationInterruptsDial(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	started := make(chan struct{})
-	tcping := NewTCPing()
-	tcping.SetTarget(&Target{
-		Protocol: TCP,
-		Host:     "node.example.test",
-		Port:     443,
-		Counter:  1,
-		Interval: time.Minute,
-		Timeout:  time.Minute,
-	})
-	tcping.SetDialContext(func(ctx context.Context, _, _ string) (net.Conn, error) {
+	dial := func(ctx context.Context, _, _ string) (net.Conn, error) {
 		close(started)
 		<-ctx.Done()
 		return nil, ctx.Err()
-	})
+	}
+	target := Target{Host: "node.example.test", Port: 443, Count: 1, Interval: time.Minute, Timeout: time.Minute}
+	done := make(chan Result, 1)
+	go func() { done <- Probe(ctx, target, dial, nil) }()
 
-	done := tcping.StartWithContext(ctx)
 	select {
 	case <-started:
 	case <-time.After(time.Second):
@@ -40,55 +33,36 @@ func TestTCPingStartWithContextStopsBlockedDial(t *testing.T) {
 	}
 	cancel()
 	select {
-	case <-done:
+	case result := <-done:
+		if result != (Result{}) {
+			t.Fatalf("cancelled probe result = %+v, want no completed attempt", result)
+		}
 	case <-time.After(time.Second):
-		t.Fatal("probe did not stop after context cancellation")
-	}
-	if result := tcping.Result(); result.Counter != 0 || result.SuccessCounter != 0 {
-		t.Fatalf("cancelled probe result = %+v, want no completed attempt", result)
+		t.Fatal("probe did not stop after cancellation")
 	}
 }
 
-func TestTCPingStopInterruptsBlockedDial(t *testing.T) {
-	started := make(chan struct{})
-	dialCancelled := make(chan error, 1)
-	tcping := NewTCPing()
-	tcping.SetTarget(&Target{
-		Protocol: TCP,
-		Host:     "node.example.test",
-		Port:     443,
-		Counter:  1,
-		Interval: time.Millisecond,
-		Timeout:  time.Minute,
-	})
-	tcping.SetDialContext(func(ctx context.Context, _, _ string) (net.Conn, error) {
-		close(started)
-		<-ctx.Done()
-		dialCancelled <- ctx.Err()
-		return nil, ctx.Err()
-	})
+func TestProbeCountsDialFailures(t *testing.T) {
+	target := Target{Host: "node.example.test", Port: 443, Count: 3, Interval: time.Millisecond, Timeout: time.Second}
+	wantErr := errors.New("dial failed")
+	dial := func(context.Context, string, string) (net.Conn, error) { return nil, wantErr }
 
-	done := tcping.Start()
-	select {
-	case <-started:
-	case <-time.After(time.Second):
-		t.Fatal("probe never started its dial")
+	result := Probe(t.Context(), target, dial, nil)
+	if result.Counter != target.Count || result.SuccessCounter != 0 || !errors.Is(result.LastError, wantErr) {
+		t.Fatalf("probe result = %+v, want %d dial failures", result, target.Count)
 	}
-	tcping.Stop()
-	select {
-	case <-done:
-	case <-time.After(time.Second):
-		t.Fatal("probe did not stop")
-	}
-	if result := tcping.Result(); result.Counter != 0 || result.SuccessCounter != 0 {
-		t.Fatalf("stopped probe result = %+v, want no completed attempt", result)
-	}
-	select {
-	case err := <-dialCancelled:
-		if !errors.Is(err, context.Canceled) {
-			t.Fatalf("dial context error = %v, want context.Canceled", err)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("blocked dial did not observe Stop cancellation")
+}
+
+func TestProbeCountsTLSHandshakeTimeout(t *testing.T) {
+	conn, peer := net.Pipe()
+	defer peer.Close()
+	target := Target{Host: "node.example.test", Port: 443, Count: 1, Interval: time.Second, Timeout: 20 * time.Millisecond}
+	dial := func(context.Context, string, string) (net.Conn, error) { return conn, nil }
+
+	result := Probe(t.Context(), target, dial, nil)
+	var tlsErr *TLSError
+	if result.Counter != 1 || result.SuccessCounter != 0 ||
+		!errors.As(result.LastError, &tlsErr) || !errors.Is(tlsErr, context.DeadlineExceeded) {
+		t.Fatalf("probe result = %+v, want one TLS handshake timeout", result)
 	}
 }

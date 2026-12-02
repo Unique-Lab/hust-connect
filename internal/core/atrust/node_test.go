@@ -6,12 +6,33 @@
 package atrust
 
 import (
+	"crypto/tls"
+	"crypto/x509"
+	"errors"
+	"net"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/HIkaede/hust-connect/internal/core/ping"
 )
+
+func TestNodeProbeErrorOmitsRawErrors(t *testing.T) {
+	var failures NodeProbeError
+	sensitive := errors.New("private fixture endpoint")
+	failures.record(&net.DNSError{Name: sensitive.Error()})
+	failures.record(sensitive)
+	failures.record(&ping.TLSError{Err: sensitive})
+	failures.record(&ping.TLSError{Err: &tls.CertificateVerificationError{Err: sensitive}})
+	failures.record(&ping.TLSError{Err: &tls.CertificateVerificationError{Err: x509.HostnameError{Host: sensitive.Error()}}})
+	failures.record(&ping.TLSError{Err: &tls.CertificateVerificationError{Err: x509.UnknownAuthorityError{}}})
+	failures.record(&ping.TLSError{Err: &tls.CertificateVerificationError{Err: x509.CertificateInvalidError{Reason: x509.Expired}}})
+	if got := failures.Error(); !strings.Contains(got, "DNS: 1, TCP: 1, TLS: 1, certificate: 4") ||
+		!strings.Contains(got, "name mismatch: 1, untrusted issuer: 1, expired or not yet valid: 1, other: 1") || strings.Contains(got, sensitive.Error()) {
+		t.Fatalf("unexpected failure summary: %s", got)
+	}
+}
 
 func TestParseResourceSeparatesWANAndLANNodes(t *testing.T) {
 	client := NewClient(ClientOptions{})
@@ -52,9 +73,8 @@ func TestParseResourceSeparatesWANAndLANNodes(t *testing.T) {
 }
 
 func TestNodeProbeScoreAcceptsPartialReachabilityWithLossPenalty(t *testing.T) {
-	target := &ping.Target{Counter: 3, Timeout: time.Second}
-	partial := &ping.Result{Counter: 3, SuccessCounter: 2, TotalDuration: 40 * time.Millisecond, Target: target}
-	stable := &ping.Result{Counter: 3, SuccessCounter: 3, TotalDuration: 150 * time.Millisecond, Target: target}
+	partial := ping.Result{Counter: 3, SuccessCounter: 2, TotalDuration: 40 * time.Millisecond}
+	stable := ping.Result{Counter: 3, SuccessCounter: 3, TotalDuration: 150 * time.Millisecond}
 	partialScore, reachable := nodeProbeScore(partial)
 	if !reachable {
 		t.Fatal("partially reachable node was rejected")
@@ -66,7 +86,7 @@ func TestNodeProbeScoreAcceptsPartialReachabilityWithLossPenalty(t *testing.T) {
 	if partialScore <= stableScore {
 		t.Fatalf("partial score %s should be worse than stable score %s", partialScore, stableScore)
 	}
-	if _, reachable := nodeProbeScore(&ping.Result{Counter: 3, Target: target}); reachable {
+	if _, reachable := nodeProbeScore(ping.Result{Counter: 3}); reachable {
 		t.Fatal("unreachable node was accepted")
 	}
 }

@@ -44,11 +44,11 @@ func TestHandshakeCancellationInterruptsInitialWrite(t *testing.T) {
 	}
 }
 
-func TestTunnelTLSConfigVerifiesPeerIdentity(t *testing.T) {
+func TestTunnelTLSConfigUsesUpstreamDefaults(t *testing.T) {
 	config := (&Client{}).tunnelTLSConfig()
 
-	if config.InsecureSkipVerify {
-		t.Fatal("tunnel certificate verification must be enabled")
+	if !config.InsecureSkipVerify {
+		t.Fatal("default tunnel TLS should match upstream compatibility behavior")
 	}
 	if !config.SessionTicketsDisabled {
 		t.Fatal("tunnel TLS session tickets must be disabled")
@@ -96,7 +96,7 @@ func TestDialTLSContextUsesCallerKeyLogWriter(t *testing.T) {
 	}
 }
 
-func TestTunnelVerifiesNodeIdentityWithExplicitRoots(t *testing.T) {
+func TestTunnelTLSWithDefaultAndExplicitTrust(t *testing.T) {
 	server := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
 	defer server.Close()
 
@@ -107,7 +107,9 @@ func TestTunnelVerifiesNodeIdentityWithExplicitRoots(t *testing.T) {
 		roots          *x509.CertPool
 		wantOK         bool
 	}{
-		{"system distrusts test CA", "", nil, false},
+		{"default compatibility", "", nil, true},
+		{"system distrusts test CA when a name is configured", server.Certificate().DNSNames[0], nil, false},
+		{"unrelated explicit roots", "", x509.NewCertPool(), false},
 		{"advertised IP", "", roots, true},
 		{"configured DNS name", server.Certificate().DNSNames[0], roots, true},
 		{"wrong DNS name", "wrong.invalid", roots, false},

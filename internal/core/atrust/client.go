@@ -56,6 +56,24 @@ type SetupOptions struct {
 	SaveClientData           func([]byte) error
 }
 
+type SetupStage string
+
+const (
+	SetupGateway   SetupStage = "gateway"
+	SetupSignIn    SetupStage = "sign-in"
+	SetupResources SetupStage = "resources"
+	SetupTunnel    SetupStage = "tunnel"
+)
+
+// SetupError identifies the failing stage without requiring callers to display Err.
+type SetupError struct {
+	Stage SetupStage
+	Err   error
+}
+
+func (e *SetupError) Error() string { return e.Err.Error() }
+func (e *SetupError) Unwrap() error { return e.Err }
+
 type Client struct {
 	Username     string
 	DeviceID     string
@@ -258,7 +276,7 @@ func (c *Client) SetupContext(ctx context.Context, options SetupOptions) ([]byte
 	serverVersionInfo, manifestErr := sess.ServerVersionInfo()
 	serverVersionInfo, err := resolveServerVersionInfo(clientAuthData.ServerVersionInfo, serverVersionInfo, manifestErr)
 	if err != nil {
-		return nil, err
+		return nil, &SetupError{Stage: SetupGateway, Err: err}
 	}
 	if manifestErr != nil {
 		log.Printf("Failed to refresh aTrust server manifest, using cached version: %v", manifestErr)
@@ -266,7 +284,7 @@ func (c *Client) SetupContext(ctx context.Context, options SetupOptions) ([]byte
 	clientAuthData.ServerVersionInfo = serverVersionInfo
 	parsedServerVersion, err := auth.ParseServerVersionInfo(serverVersionInfo)
 	if err != nil {
-		return nil, err
+		return nil, &SetupError{Stage: SetupGateway, Err: err}
 	}
 	c.tcpTunnelZeroRTT = parsedServerVersion.TCPTunnelZeroRTT()
 	log.Printf("aTrust TCP tunnel zero-RTT: %t", c.tcpTunnelZeroRTT)
@@ -301,7 +319,7 @@ func (c *Client) SetupContext(ctx context.Context, options SetupOptions) ([]byte
 
 	l3Tunnel, err := NewL3Tunnel(c)
 	if err != nil {
-		return nil, fmt.Errorf("failed to create L3 tunnel: %v", err)
+		return nil, &SetupError{Stage: SetupTunnel, Err: fmt.Errorf("failed to create L3 tunnel: %w", err)}
 	}
 	c.l3TunnelMu.Lock()
 	c.l3Tunnel = l3Tunnel
@@ -333,13 +351,13 @@ func (c *Client) loginAndPrepare(ctx context.Context, sess *auth.Session, option
 		ChallengeHandler: options.ChallengeHandler,
 	})
 	if err != nil {
-		return login, fmt.Errorf("aTrust login: %w", err)
+		return login, &SetupError{Stage: SetupSignIn, Err: fmt.Errorf("aTrust login: %w", err)}
 	}
 	c.Username = login.Username
 
 	resources, err := sess.ClientResource()
 	if err != nil {
-		return login, fmt.Errorf("fetch aTrust resources: %w", err)
+		return login, &SetupError{Stage: SetupResources, Err: fmt.Errorf("fetch aTrust resources: %w", err)}
 	}
 	snapshot, err := sess.Snapshot()
 	if err != nil {
@@ -349,13 +367,20 @@ func (c *Client) loginAndPrepare(ctx context.Context, sess *auth.Session, option
 	login.Cookies = snapshot.Cookies
 
 	if err := c.parseResource(resources); err != nil {
-		return login, err
+		return login, &SetupError{Stage: SetupResources, Err: err}
 	}
-	c.BestNodes = getBestNodes(ctx, c.NodeGroups, c.underlayDialer.DialContext, c.tunnelTLSConfig())
+	bestNodes, failures := getBestNodes(ctx, c.NodeGroups, c.underlayDialer.DialContext, c.tunnelTLSConfig())
 	if err := ctx.Err(); err != nil {
 		return login, err
 	}
-	return login, c.getIP(ctx)
+	if len(bestNodes) == 0 {
+		return login, &SetupError{Stage: SetupTunnel, Err: failures}
+	}
+	c.BestNodes = bestNodes
+	if err := c.getIP(ctx); err != nil {
+		return login, &SetupError{Stage: SetupTunnel, Err: err}
+	}
+	return login, nil
 }
 
 func resolveServerVersionInfo(cached, fetched []byte, fetchErr error) ([]byte, error) {

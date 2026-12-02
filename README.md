@@ -7,9 +7,11 @@
 需要 Go 1.27.4 或更高版本。CI 使用 Go 1.27.4。首版构建和发布目标为 Linux amd64。
 
 ```sh
-GOWORK=off go build ./cmd/hust-connect
+GOWORK=off CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' ./cmd/hust-connect
 ./hust-connect --help
 ```
+
+上述命令与 Linux CLI 发布构建均省略调试符号。使用调试器时可去掉 `-ldflags`。
 
 ## 连接
 
@@ -37,6 +39,44 @@ SOCKS5 默认监听 `127.0.0.1:1080`，HTTP 和 CONNECT 默认监听 `127.0.0.1:
 curl --proxy socks5h://127.0.0.1:1080 http://www.hust.edu.cn/
 curl --proxy http://127.0.0.1:1081 https://www.hust.edu.cn/
 ```
+
+## 桌面开发版
+
+Linux 上可用 Fyne 窗口连接和断开。GUI 默认尝试恢复当前用户的已保存会话，首次登录可在设置里选择企业微信扫码或浏览器认证。默认模式为 `Manual proxy`，需要在使用代理的应用里填写 HTTP `127.0.0.1:1081` 或 SOCKS5 `127.0.0.1:1080`。使用默认端口时，请先退出运行中的 CLI。
+
+Debian / Ubuntu 的原生 Wayland 构建需要 Go、GCC、`pkg-config`、`libgl1-mesa-dev`、`libwayland-dev` 和 `libxkbcommon-dev`。
+
+```sh
+GOWORK=off CGO_ENABLED=1 go build -trimpath -ldflags='-s -w' -tags wayland,no_emoji -o hust-connect-gui ./cmd/hust-connect-gui
+./hust-connect-gui
+```
+
+同时支持 X11 和 Wayland 时，需要额外安装 `xorg-dev`，并使用 `-tags no_emoji`。测试可用 `go test -tags ci,no_emoji ./...`，GUI 测试使用内存驱动。
+
+默认构建省略 Fyne 内置的 Emoji 字体，Emoji 显示依赖系统字体。需要内置字体时，移除 `no_emoji` 标签。
+
+Linux Wayland 会话默认使用应用自绘标题栏，可用 `./hust-connect-gui --native-frame` 使用系统窗口框。自绘标题栏支持最小化和关闭，移动窗口使用桌面环境的窗口移动操作。
+
+aTrust 数据隧道默认沿用上游兼容行为，使用 TLS 加密，但跳过节点证书校验。登录网关仍校验证书。GUI 和 CLI 可通过 `--tunnel-server-name` 启用隧道证书校验，并指定 VPN 管理员提供的证书名称。CLI 还可通过 `--ca-file` 加载管理员提供的 CA 并启用校验。
+
+关闭窗口默认断开连接并退出。若桌面显示了托盘菜单，可从中选择 `Keep in tray`，使本次运行期间关窗后连接继续保持。通过 `Quit` 断开并退出。
+
+### 自动系统代理
+
+断开时，可在 Settings 把 Network mode 切换为 `System proxy`。连接后，遵循桌面代理设置的浏览器和其他应用会自动使用本地 HTTP 代理。SSH 等直接建立连接的应用仍需单独配置。
+
+- KDE Plasma 6 使用 `kreadconfig6`、`kwriteconfig6` 和 `gdbus`。Chromium 的 KDE 后端读取常规的 `~/.config/kioslaverc` 或 `XDG_CONFIG_DIRS` 中的同名文件。
+- GNOME 需要 `gsettings`，以及 `gjs` 或带 PyGObject 的 Python 3，用于区分未设置与显式保存的默认值。
+- Windows 和 macOS 后端处于原生验证前阶段。macOS 修改网络服务代理时须通过系统授权，后端需要使用 macOS SDK 和 CGO 构建。配置受策略管理或包含后端无法安全保存的字段时，连接会报告错误。
+
+CLI 可同样选择自动系统代理，或者单独触发崩溃恢复。
+
+```sh
+./hust-connect --mode system-proxy
+./hust-connect --recover-system-proxy
+```
+
+断开会恢复先前设置。异常退出后，GUI 下次启动会尝试恢复。若已检测到其他程序修改了相关设置，恢复会提示冲突并保留当前设置和恢复记录。系统级透明接入由 TUN 阶段提供。
 
 ## 来源与许可
 

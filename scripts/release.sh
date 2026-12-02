@@ -27,7 +27,7 @@ bundle="$build_dir/$target"
 mkdir -p "$bundle" dist
 
 go build -mod=readonly -trimpath -buildvcs=true \
-  -ldflags "-X main.version=$tag" -o "$bundle/hust-connect" ./cmd/hust-connect
+  -ldflags "-s -w -X main.version=$tag" -o "$bundle/hust-connect" ./cmd/hust-connect
 go version -m "$bundle/hust-connect" | grep -F "vcs.revision=$commit"
 go version -m "$bundle/hust-connect" | grep -F 'vcs.modified=false'
 tar -C "$build_dir" -czf "dist/$target.tar.gz" "$target"

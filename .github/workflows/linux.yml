@@ -30,9 +30,9 @@ jobs:
           go-version-file: go.mod
           cache-dependency-path: go.sum
       - run: go mod tidy -diff
-      - run: go build ./cmd/hust-connect
-      - run: go test ./...
-      - run: go test -race ./...
+      - run: CGO_ENABLED=0 go build ./cmd/hust-connect
+      - run: go test -tags ci,no_emoji ./...
+      - run: go test -race -tags ci,no_emoji ./...
       - name: Check Chrome OAuth callback
         env:
           HUST_CONNECT_TEST_BROWSER: '1'
@@ -40,6 +40,9 @@ jobs:
       - run: |
           go list -deps -f '{{with .Module}}{{.Path}}{{end}}' ./cmd/hust-connect > "$RUNNER_TEMP/hust-connect-deps"
           if grep -Fxi 'github.com/mythologyli/zju-connect' "$RUNNER_TEMP/hust-connect-deps"; then
+            exit 1
+          fi
+          if grep -Fxi 'fyne.io/fyne/v2' "$RUNNER_TEMP/hust-connect-deps"; then
             exit 1
           fi
 

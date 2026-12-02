@@ -1,0 +1,111 @@
+// SPDX-FileCopyrightText: 2026 hc authors
+//
+// SPDX-License-Identifier: AGPL-3.0-only
+
+package controller
+
+import (
+	"context"
+	"errors"
+	"testing"
+	"time"
+)
+
+func waitForState(t *testing.T, c *Controller, want Status) Snapshot {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	for {
+		changed := c.Changed()
+		snapshot := c.State()
+		if snapshot.Status == want {
+			return snapshot
+		}
+		select {
+		case <-changed:
+		case <-ctx.Done():
+			t.Fatalf("state is %+v, want %v", c.State(), want)
+		}
+	}
+}
+
+func TestStopDuringConnectionWaitsForCleanup(t *testing.T) {
+	var c Controller
+	allowCleanup := make(chan struct{})
+	if err := c.startMode(t.Context(), ModeManual, func(ctx context.Context, ready func()) error {
+		<-ctx.Done()
+		ready() // A canceled attempt cannot publish Connected.
+		select {
+		case <-allowCleanup:
+		case <-t.Context().Done():
+		}
+		return ctx.Err()
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := c.State().Status; got != Connecting {
+		t.Fatalf("state = %v, want Connecting", got)
+	}
+	stopped := make(chan error, 2)
+	stopCtx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	go func() { stopped <- c.Stop(stopCtx) }()
+	go func() { stopped <- c.Stop(stopCtx) }()
+	waitForState(t, &c, Disconnecting)
+	if err := c.Start(t.Context(), Options{}); err == nil {
+		t.Fatal("Start succeeded during cleanup")
+	}
+	select {
+	case err := <-stopped:
+		t.Fatalf("Stop returned before cleanup: %v", err)
+	default:
+	}
+	close(allowCleanup)
+	for range 2 {
+		if err := <-stopped; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := c.State(); got != (Snapshot{Status: Disconnected, Mode: ModeManual}) {
+		t.Fatalf("final state = %+v, want clean Disconnected", got)
+	}
+}
+
+func TestSessionFailureAllowsRestart(t *testing.T) {
+	var c Controller
+	ended := make(chan struct{})
+	sessionErr := errors.New("session expired")
+	if err := c.startMode(t.Context(), ModeSystemProxy, func(ctx context.Context, ready func()) error {
+		ready()
+		select {
+		case <-ended:
+			return sessionErr
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := waitForState(t, &c, Connected).Mode; got != ModeSystemProxy {
+		t.Fatalf("connected mode = %s, want %s", got, ModeSystemProxy)
+	}
+	close(ended)
+	if got := waitForState(t, &c, Disconnected).Err; !errors.Is(got, sessionErr) {
+		t.Fatalf("disconnect error = %v, want %v", got, sessionErr)
+	}
+	if err := c.startMode(t.Context(), ModeManual, func(ctx context.Context, ready func()) error {
+		ready()
+		<-ctx.Done()
+		return ctx.Err()
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := waitForState(t, &c, Connected).Err; got != nil {
+		t.Fatalf("restart retained the previous error: %v", got)
+	}
+	stopCtx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if err := c.Stop(stopCtx); err != nil {
+		t.Fatal(err)
+	}
+}

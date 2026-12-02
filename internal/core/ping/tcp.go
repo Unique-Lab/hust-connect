@@ -11,189 +11,100 @@ import (
 	"crypto/tls"
 	"net"
 	"strconv"
-	"sync"
 	"time"
 
 	"github.com/HIkaede/hust-connect/internal/core/log"
 )
 
-// TCPing ...
-type TCPing struct {
-	target *Target
-	done   chan struct{}
-	stop   chan struct{}
-	result *Result
-	dial   func(context.Context, string, string) (net.Conn, error)
-	tls    *tls.Config
-
-	startOnce sync.Once
-	stopOnce  sync.Once
-	runMu     sync.Mutex
-	cancelRun context.CancelFunc
+type Target struct {
+	Host     string
+	Port     int
+	Count    int
+	Interval time.Duration
+	Timeout  time.Duration
 }
 
-// SetDialContext overrides the system dialer used by TCPing.
-func (tcping *TCPing) SetDialContext(dial func(context.Context, string, string) (net.Conn, error)) {
-	tcping.dial = dial
+type Result struct {
+	Counter        int
+	SuccessCounter int
+	TotalDuration  time.Duration
+	LastError      error
 }
 
-// SetTLSConfig sets the node identity and trust roots used for probes.
-func (tcping *TCPing) SetTLSConfig(config *tls.Config) {
-	tcping.tls = config
-}
-
-var _ Pinger = (*TCPing)(nil)
-
-// NewTCPing return a new TCPing
-func NewTCPing() *TCPing {
-	return &TCPing{
-		done: make(chan struct{}),
-		stop: make(chan struct{}),
+// Probe runs the TCP and TLS checks until all attempts finish or ctx is canceled.
+func Probe(ctx context.Context, target Target, dial func(context.Context, string, string) (net.Conn, error), config *tls.Config) Result {
+	if dial == nil {
+		dial = (&net.Dialer{}).DialContext
 	}
-}
-
-// SetTarget set target for TCPing
-func (tcping *TCPing) SetTarget(target *Target) {
-	tcping.target = target
-	if tcping.result == nil {
-		tcping.result = &Result{Target: target}
+	address := net.JoinHostPort(target.Host, strconv.Itoa(target.Port))
+	if config == nil {
+		config = &tls.Config{}
+	} else {
+		config = config.Clone()
 	}
-}
-
-// Result return the result
-func (tcping *TCPing) Result() *Result {
-	return tcping.result
-}
-
-// Start preserves the historical background-context API.
-func (tcping *TCPing) Start() <-chan struct{} {
-	return tcping.StartWithContext(context.Background())
-}
-
-// StartWithContext starts the probe loop with caller-owned cancellation.
-func (tcping *TCPing) StartWithContext(ctx context.Context) <-chan struct{} {
-	if ctx == nil {
-		ctx = context.Background()
+	if config.ServerName == "" {
+		config.ServerName = target.Host
 	}
-	tcping.startOnce.Do(func() {
-		runCtx, cancelRun := context.WithCancel(ctx)
-		tcping.runMu.Lock()
-		tcping.cancelRun = cancelRun
-		tcping.runMu.Unlock()
-		go func() {
-			defer close(tcping.done)
-			defer func() {
-				cancelRun()
-				tcping.runMu.Lock()
-				tcping.cancelRun = nil
-				tcping.runMu.Unlock()
-			}()
-			tcping.run(runCtx)
-		}()
-	})
-	return tcping.done
-}
 
-func (tcping *TCPing) run(ctx context.Context) {
-	if tcping.target == nil || tcping.result == nil {
-		return
-	}
-	ticker := time.NewTicker(tcping.target.Interval)
+	var result Result
+	ticker := time.NewTicker(target.Interval)
 	defer ticker.Stop()
-	for {
-		if tcping.target.Counter != 0 && tcping.result.Counter >= tcping.target.Counter {
-			return
-		}
-		select {
-		case <-ctx.Done():
-			return
-		case <-tcping.stop:
-			return
-		default:
-		}
-		if tcping.result.Counter > 0 {
+	for result.Counter < target.Count {
+		if result.Counter > 0 {
 			select {
 			case <-ctx.Done():
-				return
-			case <-tcping.stop:
-				return
+				return result
 			case <-ticker.C:
 			}
 		}
-
-		duration, remoteAddr, err := tcping.ping(ctx)
 		if ctx.Err() != nil {
-			return
+			break
 		}
-		tcping.result.Counter++
+		duration, remoteAddr, err := probeOnce(ctx, address, target.Timeout, dial, config)
+		if ctx.Err() != nil {
+			break
+		}
+		result.Counter++
 		if err != nil {
-			log.DebugPrintf("Ping %s - failed: %s\n", tcping.target, err)
+			result.LastError = err
+			log.DebugPrintf("Ping tcp://%s - failed: %s\n", address, err)
 			continue
 		}
-		log.DebugPrintf("Ping %s(%s) - Connected - time=%s\n", tcping.target, remoteAddr, duration)
-		if tcping.result.MinDuration == 0 {
-			tcping.result.MinDuration = duration
-		}
-		if tcping.result.MaxDuration == 0 {
-			tcping.result.MaxDuration = duration
-		}
-		tcping.result.SuccessCounter++
-		if duration > tcping.result.MaxDuration {
-			tcping.result.MaxDuration = duration
-		} else if duration < tcping.result.MinDuration {
-			tcping.result.MinDuration = duration
-		}
-		tcping.result.TotalDuration += duration
+		log.DebugPrintf("Ping tcp://%s(%s) - Connected - time=%s\n", address, remoteAddr, duration)
+		result.SuccessCounter++
+		result.TotalDuration += duration
 	}
+	return result
 }
 
-// Stop interrupts the current probe, including an in-flight dial or TLS handshake.
-func (tcping *TCPing) Stop() {
-	tcping.stopOnce.Do(func() {
-		close(tcping.stop)
-	})
-	tcping.runMu.Lock()
-	cancelRun := tcping.cancelRun
-	tcping.runMu.Unlock()
-	if cancelRun != nil {
-		cancelRun()
-	}
-}
-
-func (tcping *TCPing) ping(parent context.Context) (time.Duration, net.Addr, error) {
-	ctx, cancel := context.WithTimeout(parent, tcping.target.Timeout)
+func probeOnce(parent context.Context, address string, timeout time.Duration, dial func(context.Context, string, string) (net.Conn, error), config *tls.Config) (time.Duration, net.Addr, error) {
+	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
 
 	startedAt := time.Now()
-	dial := (&net.Dialer{}).DialContext
-	if tcping.dial != nil {
-		dial = tcping.dial
-	}
-	conn, err := dial(ctx, "tcp", net.JoinHostPort(tcping.target.Host, strconv.Itoa(tcping.target.Port)))
+	conn, err := dial(ctx, "tcp", address)
 	if err != nil {
 		return 0, nil, contextError(ctx, err)
 	}
 	defer conn.Close()
 	remoteAddr := conn.RemoteAddr()
-
-	config := &tls.Config{}
-	if tcping.tls != nil {
-		config = tcping.tls.Clone()
-	}
-	if config.ServerName == "" {
-		config.ServerName = tcping.target.Host
-	}
 	tlsConn := tls.Client(conn, config)
 	stopClose := context.AfterFunc(ctx, func() {
 		_ = tlsConn.Close()
 	})
 	defer stopClose()
 	defer tlsConn.Close()
+
 	if err := tlsConn.HandshakeContext(ctx); err != nil {
-		return 0, remoteAddr, contextError(ctx, err)
+		return 0, remoteAddr, &TLSError{Err: contextError(ctx, err)}
 	}
 	return time.Since(startedAt), remoteAddr, nil
 }
+
+type TLSError struct{ Err error }
+
+func (e *TLSError) Error() string { return e.Err.Error() }
+func (e *TLSError) Unwrap() error { return e.Err }
 
 func contextError(ctx context.Context, err error) error {
 	if ctxErr := ctx.Err(); ctxErr != nil {

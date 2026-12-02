@@ -7,6 +7,7 @@ package hustauth
 import (
 	"context"
 	"errors"
+	"image"
 	"image/png"
 	"io"
 	"net/http"
@@ -102,7 +103,11 @@ func TestHUSTQRCallbackHandoff(t *testing.T) {
 }
 
 func TestSaveHUSTQR(t *testing.T) {
-	path, err := saveHUSTQR("https://pass.hust.edu.cn/cas/qyQrLogin?uuid=mock")
+	img, err := renderHUSTQR("https://pass.hust.edu.cn/cas/qyQrLogin?uuid=mock")
+	if err != nil {
+		t.Fatal(err)
+	}
+	path, err := saveHUSTQR(img)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -121,6 +126,26 @@ func TestSaveHUSTQR(t *testing.T) {
 	}
 	if _, err := png.Decode(file); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestDesktopQRDismissedOnCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	dismissed := 0
+	h, err := NewDesktopHandler("qr", time.Second, "", func(presentationCtx context.Context, img image.Image) (func(), error) {
+		if presentationCtx != ctx || img.Bounds().Empty() {
+			t.Fatal("presenter did not receive the QR image and its context")
+		}
+		cancel()
+		return func() { dismissed++ }, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	callback, err := h.(*handler).presentAndWaitForQR(ctx, &hustQRSession{}, "https://pass.hust.edu.cn/cas/qyQrLogin?uuid=mock", "mock")
+	if callback != "" || !errors.Is(err, context.Canceled) || dismissed != 1 {
+		t.Fatalf("callback = %q, error = %v, dismissals = %d", callback, err, dismissed)
 	}
 }
 

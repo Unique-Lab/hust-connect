@@ -45,6 +45,9 @@ func withHandshakeDeadline(ctx context.Context, conn net.Conn, exchange func() e
 
 func (c *Client) tunnelTLSConfig() *tls.Config {
 	return &tls.Config{
+		// Match upstream for nodes advertised by IP with certificates that lack IP SANs.
+		// Explicit trust settings opt in to normal certificate verification.
+		InsecureSkipVerify:     c.rootCAs == nil && c.tunnelServerName == "",
 		RootCAs:                c.rootCAs,
 		ServerName:             c.tunnelServerName,
 		KeyLogWriter:           c.tlsKeyLogWriter,

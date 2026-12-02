@@ -8,10 +8,29 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 )
 
-// DefaultPath returns the state file location according to the XDG base directory convention.
+// DefaultPath returns the desktop platform's per-user session file location.
 func DefaultPath() (string, error) {
+	switch runtime.GOOS {
+	case "darwin":
+		dir, err := os.UserConfigDir()
+		if err != nil {
+			return "", err
+		}
+		return sessionPath(dir), nil
+	case "windows":
+		dir := os.Getenv("LOCALAPPDATA")
+		if !filepath.IsAbs(dir) {
+			home, err := os.UserHomeDir()
+			if err != nil {
+				return "", err
+			}
+			dir = filepath.Join(home, "AppData", "Local")
+		}
+		return sessionPath(dir), nil
+	}
 	dir := os.Getenv("XDG_STATE_HOME")
 	if !filepath.IsAbs(dir) {
 		home, err := os.UserHomeDir()
@@ -20,7 +39,11 @@ func DefaultPath() (string, error) {
 		}
 		dir = filepath.Join(home, ".local", "state")
 	}
-	return filepath.Join(dir, "hust-connect", "client-data.json"), nil
+	return sessionPath(dir), nil
+}
+
+func sessionPath(dir string) string {
+	return filepath.Join(dir, "hust-connect", "client-data.json")
 }
 
 func Load(path string) ([]byte, error) {

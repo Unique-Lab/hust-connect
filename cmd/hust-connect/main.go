@@ -19,9 +19,8 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/HIkaede/hust-connect/internal/core"
+	"github.com/HIkaede/hust-connect/internal/controller"
 	"github.com/HIkaede/hust-connect/internal/hustauth"
-	"github.com/HIkaede/hust-connect/internal/localproxy"
 	"github.com/HIkaede/hust-connect/internal/state"
 )
 
@@ -38,30 +37,37 @@ type options struct {
 	socksAddr        string
 	httpAddr         string
 	showVersion      bool
+	mode             string
+	recoverProxy     bool
 }
 
 func parseOptions(args []string, output io.Writer) (options, error) {
 	var cfg options
 	flags := flag.NewFlagSet("hust-connect", flag.ContinueOnError)
 	flags.SetOutput(output)
-	flags.StringVar(&cfg.gateway, "gateway", "vpn1.hust.edu.cn:443", "aTrust gateway host:port")
+	flags.StringVar(&cfg.gateway, "gateway", controller.DefaultGateway, "aTrust gateway host:port")
 	flags.StringVar(&cfg.caFile, "ca-file", "", "PEM file containing additional trusted gateway and tunnel CAs")
-	flags.StringVar(&cfg.tunnelServerName, "tunnel-server-name", "", "certificate identity for tunnel nodes (default advertised node hostname or IP)")
+	flags.StringVar(&cfg.tunnelServerName, "tunnel-server-name", "", "enable tunnel TLS verification against this certificate name")
 	flags.StringVar(&cfg.domain, "auth-domain", "", "authentication domain (default customOAuth39725 with gateway discovery)")
-	flags.StringVar(&cfg.stateFile, "state-file", "", "session JSON path (default under XDG_STATE_HOME)")
+	flags.StringVar(&cfg.stateFile, "state-file", "", "session JSON path (default in the per-user state directory)")
 	flags.StringVar(&cfg.loginMode, "login", "auto", "login mode: auto, browser, or qr")
 	flags.DurationVar(&cfg.loginWait, "login-timeout", 5*time.Minute, "time allowed to complete authentication")
-	flags.StringVar(&cfg.socksAddr, "socks-bind", "127.0.0.1:1080", "SOCKS5 TCP listen address")
-	flags.StringVar(&cfg.httpAddr, "http-bind", "127.0.0.1:1081", "HTTP proxy listen address")
+	flags.StringVar(&cfg.socksAddr, "socks-bind", controller.DefaultSOCKSAddr, "SOCKS5 TCP listen address")
+	flags.StringVar(&cfg.httpAddr, "http-bind", controller.DefaultHTTPAddr, "HTTP proxy listen address")
 	flags.BoolVar(&cfg.showVersion, "version", false, "print version")
+	flags.StringVar(&cfg.mode, "mode", string(controller.ModeManual), "connection mode: manual or system-proxy")
+	flags.BoolVar(&cfg.recoverProxy, "recover-system-proxy", false, "restore settings left by an interrupted system proxy session and exit")
 	if err := flags.Parse(args); err != nil {
 		return options{}, err
 	}
 	if flags.NArg() != 0 {
 		return options{}, errors.New("unexpected positional arguments")
 	}
-	if cfg.showVersion {
+	if cfg.showVersion || cfg.recoverProxy {
 		return cfg, nil
+	}
+	if cfg.mode != string(controller.ModeManual) && cfg.mode != string(controller.ModeSystemProxy) {
+		return options{}, errors.New("--mode must be manual or system-proxy")
 	}
 	host, port, err := net.SplitHostPort(cfg.gateway)
 	portNumber, portErr := strconv.ParseUint(port, 10, 16)
@@ -107,45 +113,17 @@ func run(ctx context.Context, cfg options) error {
 	if err != nil {
 		return err
 	}
-	clientData, err := state.Load(cfg.stateFile)
-	if err != nil {
-		return fmt.Errorf("load session state: %w", err)
-	}
-	listeners, err := localproxy.Listen(cfg.socksAddr, cfg.httpAddr)
-	if err != nil {
-		return err
-	}
-	defer listeners.Close()
-
-	conn, err := core.Connect(ctx, core.Options{
+	return controller.Run(ctx, controller.Options{
+		Mode:             controller.Mode(cfg.mode),
 		Gateway:          cfg.gateway,
 		RootCAs:          roots,
 		TunnelServerName: cfg.tunnelServerName,
+		StateFile:        cfg.stateFile,
+		SOCKSAddr:        cfg.socksAddr,
+		HTTPAddr:         cfg.httpAddr,
 		LoginMethod:      hustauth.LoginMethod(cfg.domain),
 		ChallengeHandler: handler,
-		ClientData:       clientData,
-		SaveClientData: func(data []byte) error {
-			return state.Save(cfg.stateFile, data)
-		},
 	})
-	if err != nil {
-		return fmt.Errorf("connect to aTrust gateway: %w", err)
-	}
-	defer conn.Close()
-
-	proxyCtx, cancelProxy := context.WithCancel(ctx)
-	defer cancelProxy()
-	go func() {
-		select {
-		case <-conn.Done():
-			cancelProxy()
-		case <-proxyCtx.Done():
-		}
-	}()
-	if err := listeners.Serve(proxyCtx, conn.DialContext); err != nil {
-		return err
-	}
-	return conn.Err()
 }
 
 func main() {
@@ -163,7 +141,11 @@ func main() {
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	err = run(ctx, cfg)
+	if cfg.recoverProxy {
+		err = controller.RecoverSystemProxy(ctx)
+	} else {
+		err = run(ctx, cfg)
+	}
 	stop()
 	if err != nil && !errors.Is(err, context.Canceled) {
 		log.Print(err)

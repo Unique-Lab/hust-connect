@@ -7,6 +7,7 @@ package hustauth
 import (
 	"context"
 	"errors"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -53,6 +54,19 @@ func TestSelectDomain(t *testing.T) {
 				t.Fatalf("selectDomain = %q, %v, want %q", got, err, tt.want)
 			}
 		})
+	}
+}
+
+func TestDesktopBrowserRejectsInvalidExecutable(t *testing.T) {
+	for _, path := range []string{"chrome", filepath.Join(t.TempDir(), "missing-chrome")} {
+		h, err := NewDesktopHandler("browser", time.Second, path, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = h.HandleExternalLogin(authchallenge.ExternalLoginChallenge{Kind: authchallenge.ExternalLoginOAuth2})
+		if !errors.Is(err, ErrBrowserUnavailable) {
+			t.Fatalf("invalid browser override %q returned %v", path, err)
+		}
 	}
 }
 
