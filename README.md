@@ -61,6 +61,8 @@ aTrust 数据隧道默认沿用上游兼容行为，使用 TLS 加密，但跳�
 
 关闭窗口默认断开连接并退出。若桌面显示了托盘菜单，可从中选择 `Keep in tray`，使本次运行期间关窗后连接继续保持。通过 `Quit` 断开并退出。
 
+桌面图标源文件为 `internal/gui/icons/app.svg`。修改后，在仓库根目录运行 `sh scripts/update-icon.sh`，并提交生成的窗口与托盘 PNG 和 Windows 图标资源。生成需要 ImageMagick 7 及 LLVM 的 `llvm-rc`、`llvm-cvtres`。如果 LLVM 工具名带版本后缀，可用 `LLVM_RC` 和 `LLVM_CVTRES` 指定命令。日常构建可直接使用仓库中的资源。
+
 ### 自动系统代理
 
 断开时，可在 Settings 把 Network mode 切换为 `System proxy`。连接后，遵循桌面代理设置的浏览器和其他应用会自动使用本地 HTTP 代理。SSH 等直接建立连接的应用仍需单独配置。

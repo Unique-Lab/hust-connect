@@ -146,8 +146,8 @@ var (
 	powerActive  = tintedSVG{"power", powerArtwork, theme.ColorNameSuccess}
 )
 
-//go:embed icons/shield.svg
-var shieldArtwork string
+//go:embed icons/app.png
+var appArtwork []byte
 
 //go:embed icons/gateway.svg
 var gatewayArtwork string
@@ -168,7 +168,7 @@ var logsArtwork string
 var settingsArtwork string
 
 var (
-	appIcon      = tintedSVG{"shield", shieldArtwork, theme.ColorNameForeground}
+	appIcon      = fyne.NewStaticResource("app.png", appArtwork)
 	gatewayIcon  = tintedSVG{"gateway", gatewayArtwork, theme.ColorNamePlaceHolder}
 	routingIcon  = tintedSVG{"routing", routingArtwork, theme.ColorNamePlaceHolder}
 	networkIcon  = tintedSVG{"network", networkArtwork, theme.ColorNamePlaceHolder}
