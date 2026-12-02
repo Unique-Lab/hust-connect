@@ -67,23 +67,45 @@ func windowsSupported() error {
 	if count != 0 || size != 0 {
 		return errors.New("Windows system proxy: active RAS connections are unsupported")
 	}
-	for _, root := range []registry.Key{registry.CURRENT_USER, registry.LOCAL_MACHINE} {
-		for _, path := range []string{`Software\Policies\Microsoft\Windows\CurrentVersion\Internet Settings`, `Software\Policies\Microsoft\Internet Explorer\Control Panel`} {
-			k, err := registry.OpenKey(root, path, registry.QUERY_VALUE)
-			if errors.Is(err, syscall.ERROR_FILE_NOT_FOUND) {
-				continue
-			}
-			if err != nil {
-				return fmt.Errorf("read proxy policy: %w", err)
-			}
-			names, err := k.ReadValueNames(-1)
-			k.Close()
-			if err != nil {
-				return fmt.Errorf("read proxy policy: %w", err)
-			}
-			if len(names) != 0 {
-				return errors.New("Windows system proxy: managed Internet settings are unsupported")
-			}
+	return checkWindowsProxyPolicies(readWindowsPolicy)
+}
+
+const (
+	internetSettingsPolicy = `Software\Policies\Microsoft\Windows\CurrentVersion\Internet Settings`
+	internetControlPolicy  = `Software\Policies\Microsoft\Internet Explorer\Control Panel`
+)
+
+func readWindowsPolicy(root registry.Key, path, name string) (uint64, error) {
+	key, err := registry.OpenKey(root, path, registry.QUERY_VALUE)
+	if err != nil {
+		return 0, err
+	}
+	defer key.Close()
+	number, _, err := key.GetIntegerValue(name)
+	return number, err
+}
+
+func checkWindowsProxyPolicies(read func(registry.Key, string, string) (uint64, error)) error {
+	for _, policy := range []struct {
+		root       registry.Key
+		path, name string
+		blocked    uint64
+	}{
+		{registry.LOCAL_MACHINE, internetSettingsPolicy, "ProxySettingsPerUser", 0},
+		{registry.LOCAL_MACHINE, internetControlPolicy, "Proxy", 1},
+		{registry.CURRENT_USER, internetControlPolicy, "Proxy", 1},
+		{registry.LOCAL_MACHINE, internetControlPolicy, "Autoconfig", 1},
+		{registry.CURRENT_USER, internetControlPolicy, "Autoconfig", 1},
+	} {
+		number, err := read(policy.root, policy.path, policy.name)
+		if errors.Is(err, registry.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("read Windows proxy policy %s: %w", policy.name, err)
+		}
+		if number == policy.blocked {
+			return fmt.Errorf("Windows system proxy: managed setting %s is unsupported", policy.name)
 		}
 	}
 	return nil
