@@ -31,6 +31,7 @@ const (
 	appTitle        = "HUST Connect"
 	manualMode      = "Manual proxy"
 	systemProxyMode = "System proxy"
+	tunMode         = "TUN"
 	networkModeKey  = "network-mode"
 	loginKey        = "login-mode"
 	browserKey      = "browser-executable"
@@ -289,7 +290,9 @@ func (ui *sessionWindow) stop() {
 				ui.quitting = false
 				ui.render()
 				message := systemProxyIssue(err)
-				if message == "" {
+				if errors.Is(err, controller.ErrDesktopTUN) {
+					message = connectionIssue(err)
+				} else if message == "" {
 					message = "Could not stop the connection. Try again."
 				}
 				if ui.issue.Text != message {
@@ -343,8 +346,14 @@ func (ui *sessionWindow) render() {
 	switch state.Status {
 	case controller.Connecting:
 		status, action, detail = "Connecting", "Cancel", "Restoring or signing in"
+		if mode == controller.ModeTUN {
+			detail = "Signing in or preparing TUN"
+		}
 	case controller.Connected:
 		status, action, detail = "Connected", "Disconnect", "Authenticated"
+		if mode == controller.ModeTUN {
+			detail = "Campus traffic routed through TUN"
+		}
 		icon, emphasis, buttonStyle = powerActive, widget.SuccessImportance, widget.MediumImportance
 	case controller.Disconnecting:
 		status, action, detail = "Disconnecting", "Disconnecting…", "Stopping session"
@@ -401,6 +410,8 @@ func connectionIssue(err error) string {
 	var hostname x509.HostnameError
 	var cert x509.CertificateInvalidError
 	switch {
+	case errors.Is(err, controller.ErrDesktopTUN):
+		return err.Error()
 	case errors.Is(err, hustauth.ErrBrowserUnavailable):
 		return "Browser unavailable. Set its executable path or choose QR code in Settings."
 	case errors.Is(err, hustauth.ErrBrowserStart):

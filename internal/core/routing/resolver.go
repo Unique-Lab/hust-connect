@@ -68,6 +68,30 @@ func (r *Router) resolve(ctx context.Context, host, network string, port int) ([
 		selected := rule.Route(host)
 		route = &selected
 	}
+	ips, err := r.resolveHost(ctx, host, host, rule, matched)
+	return ips, route, err
+}
+
+// LookupTUNHost resolves before the client selects a transport or port. The
+// first domain rule supplies the DNS view. Each resulting flow matches again.
+func (r *Router) LookupTUNHost(ctx context.Context, host string) ([]net.IP, bool, error) {
+	host = policy.NormalizeHostname(host)
+	_, rules, _ := r.domainIndex.Match(host)
+	var rule policy.DomainResource
+	if len(rules) != 0 {
+		rule = rules[0]
+	}
+	ips, err := r.resolveHost(ctx, host, host+".", rule, len(rules) != 0)
+	return ips, len(rules) != 0, err
+}
+
+func (r *Router) AllowsDomain(host, network string, port int) bool {
+	_, rules, _ := r.domainIndex.Match(policy.NormalizeHostname(host))
+	_, ok := policy.MatchDomainTunnel(rules, network, port)
+	return ok
+}
+
+func (r *Router) resolveHost(ctx context.Context, host, systemHost string, rule policy.DomainResource, matched bool) ([]net.IP, error) {
 	if matched && len(rule.Addresses) != 0 {
 		// The cursor belongs to a policy rule, including for wildcard names.
 		counter, _ := r.staticCursor.LoadOrStore(rule.Order, &atomic.Uint64{})
@@ -76,7 +100,7 @@ func (r *Router) resolve(ctx context.Context, host, network string, port int) ([
 		ips = append(ips, rule.Addresses[offset:]...)
 		ips = append(ips, rule.Addresses[:offset]...)
 		log.Printf("resolve %s via static resource: %v", host, ips)
-		return ips, route, nil
+		return ips, nil
 	}
 
 	var source string
@@ -87,9 +111,9 @@ func (r *Router) resolve(ctx context.Context, host, network string, port int) ([
 	case matched:
 		source, servers = "gateway DNS", r.gateways
 	default:
-		ips, err := r.system.LookupIP(ctx, "ip", host)
+		ips, err := r.system.LookupIP(ctx, "ip", systemHost)
 		log.Printf("resolve %s via system DNS: addresses=%v error=%v", host, ips, err)
-		return ips, nil, err
+		return ips, err
 	}
 
 	// The DNS source for a hostname is fixed whenever it enters this cache.
@@ -125,9 +149,9 @@ func (r *Router) resolve(ctx context.Context, host, network string, port int) ([
 	if err != nil {
 		err = fmt.Errorf("resolve %s via %s: %w", host, source, err)
 		log.Print(err)
-		return nil, route, err
+		return nil, err
 	}
-	return slices.Clone(ips), route, nil
+	return slices.Clone(ips), nil
 }
 
 func (r *Router) resolveCoordinated(ctx context.Context, host string, lookup func(context.Context) ([]net.IP, error)) ([]net.IP, error) {

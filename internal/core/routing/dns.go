@@ -18,6 +18,7 @@ import (
 
 const remoteDNSTCPFallbackDelay = 300 * time.Millisecond
 const gatewayDNSFailoverDelay = 2 * time.Second
+const CampusDNSSuffix = "hust.edu.cn"
 
 type lookupIPFunc func(context.Context, string, string) ([]net.IP, error)
 
@@ -120,15 +121,22 @@ type dnsRule struct {
 }
 
 func New(stack Stack, servers []string, resources policy.DomainResources, index *policy.IPIndex) *Router {
+	return NewWithUnderlay(stack, servers, resources, index, (&net.Dialer{}).DialContext, nil)
+}
+
+func NewWithUnderlay(stack Stack, servers []string, resources policy.DomainResources, index *policy.IPIndex, dial func(context.Context, string, string) (net.Conn, error), resolver *net.Resolver) *Router {
+	if resolver == nil {
+		resolver = net.DefaultResolver
+	}
 	return &Router{
 		stack:         stack,
 		resourceIndex: index,
-		direct:        (&net.Dialer{}).DialContext,
+		direct:        dial,
 		domainIndex:   policy.NewDomainIndex(resources),
-		system:        net.DefaultResolver,
+		system:        resolver,
 		gateways:      newGatewayDNS(stack, index, servers...),
 		campusDNS: dnsRule{
-			suffix:  "hust.edu.cn",
+			suffix:  CampusDNSSuffix,
 			servers: newGatewayDNS(stack, index, "202.114.0.131", "202.114.0.242"),
 		},
 	}

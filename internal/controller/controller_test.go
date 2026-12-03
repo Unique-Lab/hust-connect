@@ -11,6 +11,42 @@ import (
 	"time"
 )
 
+type testPacketDevice struct {
+	closes   int
+	closeErr error
+}
+
+func (*testPacketDevice) ReadPacket([]byte) (int, error)  { panic("unexpected TUN read") }
+func (*testPacketDevice) WritePacket([]byte) (int, error) { panic("unexpected TUN write") }
+func (*testPacketDevice) MTU() uint32                     { return 1400 }
+func (device *testPacketDevice) Close() error {
+	device.closes++
+	return device.closeErr
+}
+
+func TestTUNStartDeviceOwnership(t *testing.T) {
+	var c Controller
+	closeErr := errors.New("device close failed")
+	device := &testPacketDevice{closeErr: closeErr}
+	options := Options{Mode: ModeTUN, TUN: &TUNConfig{Device: device}}
+
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := c.Start(canceled, options); !errors.Is(err, context.Canceled) || device.closes != 0 {
+		t.Fatalf("rejected Start returned %v and closed the device %d times", err, device.closes)
+	}
+	if err := c.Start(t.Context(), options); err != nil {
+		t.Fatal(err)
+	}
+	status := waitForState(t, &c, Disconnected)
+	if !errors.Is(status.Err, closeErr) || status.Mode != ModeTUN || device.closes != 1 {
+		t.Fatalf("status = %+v, device closed %d times", status, device.closes)
+	}
+	if err := c.Stop(t.Context()); err != nil || device.closes != 1 {
+		t.Fatalf("Stop after failed Start returned %v and device closed %d times", err, device.closes)
+	}
+}
+
 func waitForState(t *testing.T, c *Controller, want Status) Snapshot {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)

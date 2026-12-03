@@ -168,7 +168,7 @@ func TestNetworkMode(t *testing.T) {
 	settings := ui.window.Canvas().Overlays()
 	modeSelect := func() *widget.Select {
 		return findObject(t, settings.Top(), "network mode", func(selectBox *widget.Select) bool {
-			return len(selectBox.Options) == 2 && selectBox.Options[0] == manualMode
+			return len(selectBox.Options) >= 2 && selectBox.Options[0] == manualMode
 		})
 	}
 	test.Tap(ui.settings)
@@ -203,6 +203,26 @@ func TestNetworkMode(t *testing.T) {
 	if ui.mode.Text != systemProxyMode || !strings.Contains(ui.issue.Text, "Manual proxy in Settings") {
 		t.Fatal("system proxy failure did not preserve the selected mode and explain how to change it")
 	}
+}
+
+func TestDesktopTUNMode(t *testing.T) {
+	if !controller.DesktopTUNAvailable {
+		t.Skip("desktop TUN is available on Linux")
+	}
+	ui, session, events := fakeWindow(t)
+	settings := ui.window.Canvas().Overlays()
+	test.Tap(ui.settings)
+	network := findObject(t, settings.Top(), "network mode", func(selectBox *widget.Select) bool {
+		return len(selectBox.Options) == 3 && selectBox.Options[2] == tunMode
+	})
+	network.SetSelected(tunMode)
+	test.Tap(findButton(t, settings.Top(), "Save"))
+	test.Tap(ui.action)
+	if session.State().Mode != controller.ModeTUN {
+		t.Fatal("Connect did not receive the saved TUN mode")
+	}
+	session.publish(controller.Snapshot{Status: controller.Connected, Mode: controller.ModeTUN})
+	waitFor(t, events, func() bool { return ui.session.Text == "Campus traffic routed through TUN" })
 }
 
 func TestStartupProxyRecovery(t *testing.T) {

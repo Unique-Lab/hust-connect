@@ -33,10 +33,17 @@ func (ui *sessionWindow) showSettings() {
 	path.SetText(prefs.String(browserKey))
 	modeHelp := widget.NewLabel("")
 	modeHelp.Wrapping = fyne.TextWrapWord
-	network := widget.NewSelect([]string{manualMode, systemProxyMode}, func(selection string) {
-		if selection == systemProxyMode {
+	modes := []string{manualMode, systemProxyMode}
+	if controller.DesktopTUNAvailable {
+		modes = append(modes, tunMode)
+	}
+	network := widget.NewSelect(modes, func(selection string) {
+		switch selection {
+		case systemProxyMode:
 			modeHelp.SetText("System proxy works only in apps that use the desktop's proxy settings.")
-		} else {
+		case tunMode:
+			modeHelp.SetText("Route campus traffic at the system level. Connecting may ask for administrator authorization.")
+		default:
 			modeHelp.SetText("Configure the proxy in each app you want to use.")
 		}
 	})
@@ -70,8 +77,11 @@ func (ui *sessionWindow) showSettings() {
 		prefs.SetString(loginKey, mode)
 		prefs.SetString(browserKey, strings.TrimSpace(path.Text))
 		networkMode := controller.ModeManual
-		if network.Selected == systemProxyMode {
+		switch network.Selected {
+		case systemProxyMode:
 			networkMode = controller.ModeSystemProxy
+		case tunMode:
+			networkMode = controller.ModeTUN
 		}
 		prefs.SetString(networkModeKey, string(networkMode))
 		ui.render()
@@ -83,8 +93,13 @@ func (ui *sessionWindow) showSettings() {
 }
 
 func (ui *sessionWindow) preferredNetworkMode() controller.Mode {
-	if ui.app.Preferences().String(networkModeKey) == string(controller.ModeSystemProxy) {
+	switch controller.Mode(ui.app.Preferences().String(networkModeKey)) {
+	case controller.ModeSystemProxy:
 		return controller.ModeSystemProxy
+	case controller.ModeTUN:
+		if controller.DesktopTUNAvailable {
+			return controller.ModeTUN
+		}
 	}
 	return controller.ModeManual
 }
@@ -97,10 +112,14 @@ func (ui *sessionWindow) networkMode(session controller.Snapshot) controller.Mod
 }
 
 func networkModeLabel(mode controller.Mode) string {
-	if mode == controller.ModeSystemProxy {
+	switch mode {
+	case controller.ModeSystemProxy:
 		return systemProxyMode
+	case controller.ModeTUN:
+		return tunMode
+	default:
+		return manualMode
 	}
-	return manualMode
 }
 
 func (ui *sessionWindow) showLogs() {

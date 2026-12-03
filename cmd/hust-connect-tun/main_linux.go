@@ -1,0 +1,23 @@
+// SPDX-FileCopyrightText: 2026 hc authors
+//
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//go:build !android
+
+package main
+
+import (
+	"log"
+	"os"
+
+	"github.com/HIkaede/hust-connect/internal/linuxtun"
+)
+
+func main() {
+	if len(os.Args) != 2 {
+		log.Fatal("expected one TUN control socket")
+	}
+	if err := linuxtun.RunHelper(os.Args[1]); err != nil {
+		log.Fatal(err)
+	}
+}

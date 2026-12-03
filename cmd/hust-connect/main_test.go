@@ -25,8 +25,20 @@ import (
 	"testing"
 	"time"
 
+	"github.com/HIkaede/hust-connect/internal/controller"
 	"github.com/HIkaede/hust-connect/internal/core/atrust/auth"
 )
+
+func TestParseTUNMode(t *testing.T) {
+	opts, err := parseOptions([]string{"--mode", "tun", "--state-file", "test-session.json", "--socks-bind=", "--http-bind="}, io.Discard)
+	if controller.DesktopTUNAvailable {
+		if err != nil || opts.mode != "tun" {
+			t.Fatalf("options = %+v, error = %v", opts, err)
+		}
+	} else if err == nil {
+		t.Fatal("accepted Linux TUN on an unsupported platform")
+	}
+}
 
 func TestRunWithSavedSession(t *testing.T) {
 	if len(os.Args) > 2 && os.Args[2] == "--" {

@@ -7,7 +7,9 @@ package policy
 
 import (
 	"encoding/binary"
+	"math/bits"
 	"net"
+	"net/netip"
 	"sort"
 )
 
@@ -29,6 +31,46 @@ type IPIndex struct {
 	root *node
 }
 
+// TUNPrefixes covers the destinations of TCP and UDP resources. Port and
+// protocol matches still happen per flow in the Router.
+func (i *IPIndex) TUNPrefixes() []netip.Prefix {
+	if i == nil {
+		return nil
+	}
+	var ranges []indexedResource
+	var collect func(*node)
+	collect = func(n *node) {
+		if n == nil {
+			return
+		}
+		collect(n.left)
+		switch n.resource.resource.Protocol {
+		case "tcp", "udp", "all":
+			ranges = append(ranges, n.resource)
+		}
+		collect(n.right)
+	}
+	collect(i.root)
+
+	var prefixes []netip.Prefix
+	for p := 0; p < len(ranges); {
+		start, end := uint64(ranges[p].start), uint64(ranges[p].end)
+		p++
+		for p < len(ranges) && uint64(ranges[p].start) <= end+1 {
+			end = max(end, uint64(ranges[p].end))
+			p++
+		}
+		for start <= end {
+			width := min(bits.TrailingZeros32(uint32(start)), bits.Len64(end-start+1)-1)
+			var packed [4]byte
+			binary.BigEndian.PutUint32(packed[:], uint32(start))
+			addr := netip.AddrFrom4(packed)
+			prefixes = append(prefixes, netip.PrefixFrom(addr, 32-width))
+			start += uint64(1) << width
+		}
+	}
+	return prefixes
+}
 func NewIPIndex(resources []IPResource) *IPIndex {
 	indexed := make([]indexedResource, 0, len(resources))
 	for order, resource := range resources {

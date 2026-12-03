@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"strconv"
 	"strings"
 	"sync"
@@ -31,6 +32,12 @@ type Options struct {
 	ChallengeHandler authchallenge.Handler
 	ClientData       []byte
 	SaveClientData   func([]byte) error
+	// UnderlayDialer must bypass the TUN for both socket connections and any
+	// hostname resolution it performs. Required when serving TUN traffic.
+	UnderlayDialer atrust.UnderlayDialer
+	// PublicDNS is a reachable DNS server outside the TUN. Its queries use
+	// UnderlayDialer. Required when serving TUN traffic.
+	PublicDNS netip.AddrPort
 }
 
 type Connection struct {
@@ -40,6 +47,7 @@ type Connection struct {
 	vpn       *atrust.Client
 	stack     *gvisor.Stack
 	router    *routing.Router
+	tunReady  bool
 }
 
 // Connect starts the aTrust session and user-space network stack.
@@ -53,9 +61,22 @@ func Connect(ctx context.Context, options Options) (*Connection, error) {
 		return nil, errors.New("aTrust gateway port must be between 1 and 65535")
 	}
 
+	underlay := options.UnderlayDialer
+	if underlay == nil {
+		underlay = &net.Dialer{}
+	}
+	var resolver *net.Resolver
+	if options.PublicDNS.IsValid() {
+		if options.UnderlayDialer == nil || options.PublicDNS.Port() == 0 || options.PublicDNS.Addr().IsUnspecified() {
+			return nil, errors.New("public DNS requires a server IP and port and an underlay dialer")
+		}
+		resolver = &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			return underlay.DialContext(ctx, network, options.PublicDNS.String())
+		}}
+	}
 	vpn := atrust.NewClient(atrust.ClientOptions{
 		Context:          ctx,
-		UnderlayDialer:   &net.Dialer{},
+		UnderlayDialer:   underlay,
 		RootCAs:          options.RootCAs,
 		TunnelServerName: options.TunnelServerName,
 	})
@@ -89,7 +110,8 @@ func Connect(ctx context.Context, options Options) (*Connection, error) {
 		cancel:    cancel,
 		vpn:       vpn,
 		stack:     vpnStack,
-		router:    routing.New(vpnStack, servers, domainResources, index),
+		router:    routing.NewWithUnderlay(vpnStack, servers, domainResources, index, underlay.DialContext, resolver),
+		tunReady:  resolver != nil,
 	}
 	go func() {
 		select {

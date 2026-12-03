@@ -55,7 +55,11 @@ func parseOptions(args []string, output io.Writer) (options, error) {
 	flags.StringVar(&cfg.socksAddr, "socks-bind", controller.DefaultSOCKSAddr, "SOCKS5 TCP listen address")
 	flags.StringVar(&cfg.httpAddr, "http-bind", controller.DefaultHTTPAddr, "HTTP proxy listen address")
 	flags.BoolVar(&cfg.showVersion, "version", false, "print version")
-	flags.StringVar(&cfg.mode, "mode", string(controller.ModeManual), "connection mode: manual or system-proxy")
+	modes := "manual or system-proxy"
+	if controller.DesktopTUNAvailable {
+		modes = "manual, system-proxy, or tun"
+	}
+	flags.StringVar(&cfg.mode, "mode", string(controller.ModeManual), "connection mode: "+modes)
 	flags.BoolVar(&cfg.recoverProxy, "recover-system-proxy", false, "restore settings left by an interrupted system proxy session and exit")
 	if err := flags.Parse(args); err != nil {
 		return options{}, err
@@ -66,15 +70,21 @@ func parseOptions(args []string, output io.Writer) (options, error) {
 	if cfg.showVersion || cfg.recoverProxy {
 		return cfg, nil
 	}
-	if cfg.mode != string(controller.ModeManual) && cfg.mode != string(controller.ModeSystemProxy) {
-		return options{}, errors.New("--mode must be manual or system-proxy")
+	switch controller.Mode(cfg.mode) {
+	case controller.ModeManual, controller.ModeSystemProxy:
+	case controller.ModeTUN:
+		if !controller.DesktopTUNAvailable {
+			return options{}, errors.New("--mode tun requires Linux")
+		}
+	default:
+		return options{}, fmt.Errorf("--mode must be %s", modes)
 	}
 	host, port, err := net.SplitHostPort(cfg.gateway)
 	portNumber, portErr := strconv.ParseUint(port, 10, 16)
 	if err != nil || host == "" || portErr != nil || portNumber == 0 {
 		return options{}, errors.New("--gateway must be a host and numeric port, for example vpn1.hust.edu.cn:443")
 	}
-	if cfg.socksAddr == "" || cfg.httpAddr == "" {
+	if cfg.mode != string(controller.ModeTUN) && (cfg.socksAddr == "" || cfg.httpAddr == "") {
 		return options{}, errors.New("proxy listen addresses must be nonempty")
 	}
 	if cfg.stateFile == "" {

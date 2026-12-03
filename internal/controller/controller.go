@@ -36,7 +36,7 @@ type Controller struct {
 type attempt struct {
 	cancel     context.CancelFunc
 	done       chan struct{}
-	cleanupErr *proxyRestoreError
+	cleanupErr error
 }
 
 func (c *Controller) State() Snapshot {
@@ -64,9 +64,14 @@ func (c *Controller) setStateLocked(state Snapshot) {
 }
 
 // Start returns when the connection attempt is accepted, before it is ready.
+// In TUN mode, acceptance transfers ownership of the packet device.
 func (c *Controller) Start(ctx context.Context, opts Options) error {
 	if opts.Mode == "" {
 		opts.Mode = ModeManual
+	}
+	if opts.Mode == ModeTUN && opts.TUN != nil {
+		config := *opts.TUN
+		opts.TUN = &config
 	}
 	return c.startMode(ctx, opts.Mode, func(ctx context.Context, ready func()) error {
 		return run(ctx, opts, ready)
@@ -98,8 +103,18 @@ func (c *Controller) startMode(ctx context.Context, mode Mode, run func(context.
 
 		c.mu.Lock()
 		defer c.mu.Unlock()
-		errors.As(err, &active.cleanupErr)
-		if ctx.Err() != nil && errors.Is(err, context.Canceled) {
+		var proxyCleanup *proxyRestoreError
+		if errors.As(err, &proxyCleanup) {
+			active.cleanupErr = proxyCleanup
+		}
+		if mode == ModeTUN {
+			if err == context.Canceled {
+				err = nil
+			}
+			if ctx.Err() != nil {
+				active.cleanupErr = err
+			}
+		} else if ctx.Err() != nil && errors.Is(err, context.Canceled) {
 			err = nil
 		}
 		cancel()
