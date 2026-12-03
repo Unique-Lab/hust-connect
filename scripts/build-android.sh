@@ -10,9 +10,10 @@ build_dir="$(mktemp -d)"
 trap 'rm -rf -- "$build_dir"' EXIT
 
 case "${1:-debug}" in
-    debug) task=:app:assembleDebug ;;
-    release) task=:app:assembleRelease ;;
-    *) echo "Usage: $0 [debug|release]" >&2
+    debug) tasks=(:app:assembleDebug) ;;
+    release) tasks=(:app:assembleRelease) ;;
+    all) tasks=(:app:assembleDebug :app:assembleRelease) ;;
+    *) echo "Usage: $0 [debug|release|all]" >&2
        exit 2 ;;
 esac
 
@@ -32,4 +33,4 @@ mkdir -p "$repo/android/app/libs"
 mv -- "$build_dir/hustcore.aar" "$repo/android/app/libs/hustcore.aar"
 
 cd "$repo/android"
-./gradlew "$task"
+./gradlew "${tasks[@]}"

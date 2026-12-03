@@ -1,0 +1,219 @@
+# SPDX-FileCopyrightText: 2026 hc authors
+#
+# SPDX-License-Identifier: AGPL-3.0-only
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+
+env:
+  GOTOOLCHAIN: local
+  GOWORK: 'off'
+  BUILD_ID: ${{ github.ref_type == 'tag' && github.ref_name || format('sha-{0}', github.sha) }}
+
+jobs:
+  desktop:
+    name: Desktop / ${{ matrix.target }}-${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: linux
+            arch: amd64
+            runner: ubuntu-24.04
+          - target: linux
+            arch: arm64
+            runner: ubuntu-24.04-arm
+          - target: windows
+            arch: amd64
+            runner: ubuntu-24.04
+            cc: x86_64-w64-mingw32-clang
+          - target: windows
+            arch: arm64
+            runner: ubuntu-24.04
+            cc: aarch64-w64-mingw32-clang
+          - target: darwin
+            arch: arm64
+            runner: macos-15
+    env:
+      GOFLAGS: -mod=readonly
+      LLVM_MINGW_VERSION: '20261202'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        id: go
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Set Go cache locations
+        run: |
+          echo "GOMODCACHE=$RUNNER_TEMP/go-mod" >> "$GITHUB_ENV"
+          echo "GOCACHE=$RUNNER_TEMP/go-build" >> "$GITHUB_ENV"
+      - uses: actions/cache@v5
+        with:
+          path: |
+            ${{ env.GOMODCACHE }}
+            ${{ env.GOCACHE }}
+          key: go-desktop-${{ matrix.runner }}-${{ matrix.target }}-${{ matrix.arch }}-${{ steps.go.outputs.go-version }}-${{ hashFiles('go.mod', 'go.sum', '.github/workflows/ci.yml') }}
+          restore-keys: |
+            go-desktop-${{ matrix.runner }}-${{ matrix.target }}-${{ matrix.arch }}-${{ steps.go.outputs.go-version }}-
+      - name: Install Linux GUI dependencies
+        if: matrix.target == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libgl1-mesa-dev libwayland-dev libxkbcommon-dev pkg-config xorg-dev
+      - name: Cache LLVM-MinGW
+        if: matrix.target == 'windows'
+        id: llvm
+        uses: actions/cache@v5
+        with:
+          path: ${{ runner.temp }}/llvm-mingw
+          key: llvm-mingw-${{ matrix.runner }}-${{ env.LLVM_MINGW_VERSION }}-ucrt
+      - name: Install LLVM-MinGW
+        if: matrix.target == 'windows' && steps.llvm.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          archive="$RUNNER_TEMP/llvm-mingw.tar.xz"
+          url="https://github.com/mstorsjo/llvm-mingw/releases/download/$LLVM_MINGW_VERSION"
+          curl --fail --silent --show-error --location --retry 3 --output "$archive" \
+            "$url/llvm-mingw-$LLVM_MINGW_VERSION-ucrt-ubuntu-22.04-x86_64.tar.xz"
+          printf '%s  %s\n' 'a6e2251b0e80035795726afe6b8f5be7c095826ff28434188ce18c4b82f0802b' "$archive" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/llvm-mingw"
+          tar -xJf "$archive" --strip-components=1 -C "$RUNNER_TEMP/llvm-mingw"
+          rm "$archive"
+      - name: Test desktop packages
+        if: matrix.target != 'windows'
+        run: go test -race -tags ci,no_emoji ./...
+      - name: Check Go modules and CLI dependencies
+        if: matrix.target == 'linux' && matrix.arch == 'amd64'
+        shell: bash
+        run: |
+          go mod tidy -diff
+          CGO_ENABLED=0 go list -deps -f '{{with .Module}}{{.Path}}{{end}}' ./cmd/hust-connect > "$RUNNER_TEMP/cli-deps"
+          if grep -Eix 'github.com/mythologyli/zju-connect|fyne.io/fyne/v2' "$RUNNER_TEMP/cli-deps"; then
+            exit 1
+          fi
+      - name: Check Chrome OAuth callback
+        if: matrix.target == 'linux' && matrix.arch == 'amd64'
+        env:
+          HUST_CONNECT_TEST_BROWSER: '1'
+        run: go test -race ./internal/hustauth -run '^TestBrowserOAuth2Handoff$'
+      - name: Build and package CLI and GUI
+        id: package
+        shell: bash
+        env:
+          TARGET_OS: ${{ matrix.target }}
+          TARGET_ARCH: ${{ matrix.arch }}
+          WINDOWS_CC: ${{ matrix.cc }}
+        run: |
+          if [[ $TARGET_OS == windows ]]; then
+            export CC="$RUNNER_TEMP/llvm-mingw/bin/$WINDOWS_CC"
+          fi
+          archive=$(bash scripts/build-desktop.sh "$TARGET_OS" "$TARGET_ARCH" "$BUILD_ID")
+          echo "archive=$archive" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: hust-connect-${{ matrix.target }}-${{ matrix.arch }}
+          path: ${{ steps.package.outputs.archive }}
+          compression-level: 0
+          if-no-files-found: error
+      - name: Archive corresponding source
+        if: matrix.target == 'linux' && matrix.arch == 'amd64'
+        run: |
+          git archive --format=tar.gz --prefix="hust-connect-$BUILD_ID/" \
+            --output="dist/hust-connect-$BUILD_ID-source.tar.gz" HEAD
+      - uses: actions/upload-artifact@v7
+        if: matrix.target == 'linux' && matrix.arch == 'amd64'
+        with:
+          name: hust-connect-source
+          path: dist/hust-connect-${{ env.BUILD_ID }}-source.tar.gz
+          compression-level: 0
+          if-no-files-found: error
+
+  android:
+    name: Android / arm64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      ANDROID_NDK_VERSION: '28.2.13676358'
+      GRADLE_OPTS: -Dorg.gradle.caching=true
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: |
+            go.mod
+            go.sum
+            mobile/go.mod
+            mobile/go.sum
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v6
+        with:
+          cache-provider: basic
+      - name: Set NDK location
+        run: echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$ANDROID_NDK_VERSION" >> "$GITHUB_ENV"
+      - name: Cache Android NDK
+        uses: actions/cache@v5
+        with:
+          path: ${{ env.ANDROID_NDK_HOME }}
+          key: android-ndk-${{ runner.os }}-${{ runner.arch }}-${{ env.ANDROID_NDK_VERSION }}
+      - name: Install Android SDK and NDK
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install \
+            'platforms;android-36' 'build-tools;36.0.0' "ndk;$ANDROID_NDK_VERSION"
+      - name: Install Go bindings
+        working-directory: mobile
+        run: |
+          version="$(go list -m -f '{{.Version}}' golang.org/x/mobile)"
+          go install "golang.org/x/mobile/cmd/gomobile@$version"
+          go install "golang.org/x/mobile/cmd/gobind@$version"
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+      - name: Test OAuth and session lifecycle
+        working-directory: mobile
+        run: go test -race ./...
+      - name: Build Android APKs
+        run: ./scripts/build-android.sh all
+      - name: Lint Android release
+        run: ./android/gradlew -p android :app:lintRelease
+      - name: Verify and stage APKs
+        shell: bash
+        run: |
+          tools="$ANDROID_HOME/build-tools/36.0.0"
+          debug=android/app/build/outputs/apk/debug/app-debug.apk
+          release=android/app/build/outputs/apk/release/app-release-unsigned.apk
+          "$tools/apksigner" verify "$debug"
+          for apk in "$debug" "$release"; do
+            "$tools/zipalign" -c -P 16 4 "$apk"
+            "$tools/aapt" dump badging "$apk" | grep -Fx "native-code: 'arm64-v8a'"
+          done
+          mkdir -p dist
+          cp "$debug" "dist/hust-connect-$BUILD_ID-android-arm64-debug.apk"
+          cp "$release" "dist/hust-connect-$BUILD_ID-android-arm64-unsigned.apk"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: hust-connect-android-arm64
+          path: dist/hust-connect-${{ env.BUILD_ID }}-android-arm64-*.apk
+          compression-level: 0
+          if-no-files-found: error
