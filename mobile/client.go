@@ -11,14 +11,12 @@ import (
 	"errors"
 	"os"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/HIkaede/hust-connect/internal/controller"
+	"github.com/HIkaede/hust-connect/internal/core"
 	"github.com/HIkaede/hust-connect/internal/core/atrust"
 	"github.com/HIkaede/hust-connect/internal/core/atrust/auth"
-	"github.com/HIkaede/hust-connect/internal/core/authchallenge"
-	"github.com/HIkaede/hust-connect/internal/hustauth/caslogin"
 )
 
 // Client owns one Go connection and its Android-private session file.
@@ -29,28 +27,11 @@ type Client struct {
 	loginMu   sync.Mutex
 	nextID    int64
 	pending   *loginAttempt
-	probeMu   sync.Mutex
-	traceMu   sync.Mutex
-	trace     map[string]routeEvidence
+	counters  core.TUNCounters
 }
 
 func NewClient(statePath string) *Client {
 	return &Client{statePath: statePath}
-}
-
-func (c *Client) Start() bool {
-	c.lifecycle.Lock()
-	defer c.lifecycle.Unlock()
-	return c.session.Start(context.Background(), controller.Options{
-		Mode:             controller.ModeManual,
-		Gateway:          controller.DefaultGateway,
-		StateFile:        c.statePath,
-		SOCKSAddr:        controller.DefaultSOCKSAddr,
-		HTTPAddr:         controller.DefaultHTTPAddr,
-		LoginMethod:      caslogin.LoginMethod(""),
-		ChallengeHandler: authchallenge.HandlerFuncs{ExternalLogin: c.handleLogin},
-		TraceRoute:       c.recordRoute,
-	}) == nil
 }
 
 // Stop waits for cleanup and must run on an Android worker.
@@ -75,20 +56,6 @@ func (c *Client) Status() string {
 	}
 }
 
-func (c *Client) HTTPAddress() string {
-	if c.session.State().Status != controller.Connected {
-		return ""
-	}
-	return controller.DefaultHTTPAddr
-}
-
-func (c *Client) SOCKSAddress() string {
-	if c.session.State().Status != controller.Connected {
-		return ""
-	}
-	return controller.DefaultSOCKSAddr
-}
-
 // LastError returns a stable code without remote error text.
 func (c *Client) LastError() string {
 	err := c.session.State().Err
@@ -107,8 +74,10 @@ func (c *Client) LastError() string {
 		return "login-response"
 	case errors.Is(err, auth.ErrSessionInvalid):
 		return "session-expired"
-	case errors.Is(err, syscall.EADDRINUSE):
-		return "proxy-port-in-use"
+	case errors.Is(err, errTUN):
+		return "vpn-interface"
+	case errors.Is(err, errProtect):
+		return "vpn-underlay"
 	case errors.As(err, &certErr):
 		return "gateway-certificate"
 	case errors.As(err, &setupErr):

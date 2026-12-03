@@ -21,9 +21,6 @@ import (
 )
 
 type Router struct {
-	// Trace receives DNS and successful dial decisions. Set before serving.
-	Trace func(host, stage, choice string)
-
 	stack         Stack
 	resourceIndex *policy.IPIndex
 	direct        func(context.Context, string, string) (net.Conn, error)
@@ -96,7 +93,6 @@ func (r *Router) AllowsDomain(host, network string, port int) bool {
 
 func (r *Router) resolveHost(ctx context.Context, host, systemHost string, rule policy.DomainResource, matched bool) ([]net.IP, error) {
 	if matched && len(rule.Addresses) != 0 {
-		r.trace(host, "dns", "static resource")
 		// The cursor belongs to a policy rule, including for wildcard names.
 		counter, _ := r.staticCursor.LoadOrStore(rule.Order, &atomic.Uint64{})
 		offset := int((counter.(*atomic.Uint64).Add(1) - 1) % uint64(len(rule.Addresses)))
@@ -115,12 +111,10 @@ func (r *Router) resolveHost(ctx context.Context, host, systemHost string, rule 
 	case matched:
 		source, servers = "gateway DNS", r.gateways
 	default:
-		r.trace(host, "dns", "system DNS")
 		ips, err := r.system.LookupIP(ctx, "ip", systemHost)
 		log.Printf("resolve %s via system DNS: addresses=%v error=%v", host, ips, err)
 		return ips, err
 	}
-	r.trace(host, "dns", source)
 
 	// The DNS source for a hostname is fixed whenever it enters this cache.
 	ips, err := r.resolveCoordinated(ctx, host, func(ctx context.Context) ([]net.IP, error) {
@@ -158,12 +152,6 @@ func (r *Router) resolveHost(ctx context.Context, host, systemHost string, rule 
 		return nil, err
 	}
 	return slices.Clone(ips), nil
-}
-
-func (r *Router) trace(host, stage, choice string) {
-	if r.Trace != nil {
-		r.Trace(host, stage, choice)
-	}
 }
 
 func (r *Router) resolveCoordinated(ctx context.Context, host string, lookup func(context.Context) ([]net.IP, error)) ([]net.IP, error) {

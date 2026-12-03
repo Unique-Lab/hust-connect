@@ -87,7 +87,7 @@ final class CampusPage extends LinearLayout {
         addView(tools);
 
         message = new TextView(context);
-        message.setText("Configuring campus proxy…");
+        message.setText("Opening campus browser…");
         addView(message);
         updateButtons();
     }
@@ -105,7 +105,7 @@ final class CampusPage extends LinearLayout {
     boolean canLoad() { return !closed && connected.getAsBoolean(); }
     boolean isClosed() { return closed; }
 
-    void proxyReady() {
+    void open() {
         if (!canLoad()) {
             exit.run();
             return;

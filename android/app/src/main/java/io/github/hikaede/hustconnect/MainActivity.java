@@ -8,12 +8,11 @@ import android.Manifest;
 import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.app.AlertDialog;
-import android.content.ClipData;
-import android.content.ClipboardManager;
 import android.content.ComponentName;
 import android.content.Intent;
 import android.content.ServiceConnection;
 import android.content.pm.PackageManager;
+import android.net.VpnService;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
@@ -21,21 +20,27 @@ import android.os.IBinder;
 import android.os.Looper;
 import android.view.View;
 import android.view.ViewGroup;
-import android.webkit.WebSettings;
 import android.widget.Button;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
-import android.widget.Toast;
 import android.window.OnBackInvokedCallback;
 import android.window.OnBackInvokedDispatcher;
 
+import java.io.IOException;
+import java.net.HttpURLConnection;
+import java.net.Proxy;
+import java.net.URL;
+
 import mobile.Client;
+import mobile.Mobile;
 import mobile.LoginRequest;
 
 public final class MainActivity extends Activity {
+    private static final int REQUEST_VPN = 2;
+
     private final Handler main = new Handler(Looper.getMainLooper());
     private ConnectionService service;
     private boolean bound;
@@ -48,10 +53,11 @@ public final class MainActivity extends Activity {
     private TextView detail;
     private Button connect;
     private Button browse;
-    private Button proxy;
     private Button check;
     private Button forget;
     private boolean checking;
+    private boolean requestingVPN;
+    private String permissionMessage = "";
     private Object backCallback;
 
     private final ServiceConnection serviceConnection = new ServiceConnection() {
@@ -71,6 +77,7 @@ public final class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle state) {
         super.onCreate(state);
+        requestingVPN = state != null && state.getBoolean("requestingVPN");
         root = new FrameLayout(this);
         root.setFitsSystemWindows(true);
 
@@ -99,8 +106,7 @@ public final class MainActivity extends Activity {
         detail.setTextSize(15);
         connect = button("Connect", this::toggleConnection);
         browse = button("Campus browser", this::openCampus);
-        proxy = button("Proxy addresses", this::showProxyAddresses);
-        check = button("Check campus access", this::checkProxies);
+        check = button("Check campus access", this::checkCampus);
         forget = button("Forget session", () -> new AlertDialog.Builder(this)
                 .setMessage("Clear the saved HUST session on this phone?")
                 .setNegativeButton("Cancel", null)
@@ -115,7 +121,6 @@ public final class MainActivity extends Activity {
         controls.addView(detail);
         controls.addView(connect);
         controls.addView(browse);
-        controls.addView(proxy);
         controls.addView(check);
         controls.addView(forget);
         home.addView(controls);
@@ -222,11 +227,43 @@ public final class MainActivity extends Activity {
         if (service.wantsConnection()) {
             service.disconnect();
             render();
-        } else if (!service.busy() && service.status().equals("disconnected")) {
-            connect.setEnabled(false);
-            startForegroundService(new Intent(this, ConnectionService.class).setAction(ConnectionService.CONNECT));
-            requestNotifications();
+        } else if (!requestingVPN && !service.busy() && service.status().equals("disconnected")) {
+            permissionMessage = "";
+            Intent consent = VpnService.prepare(this);
+            if (consent == null) {
+                startVPN();
+            } else {
+                requestingVPN = true;
+                startActivityForResult(consent, REQUEST_VPN);
+                render();
+            }
         }
+    }
+
+    @Override
+    protected void onSaveInstanceState(Bundle state) {
+        super.onSaveInstanceState(state);
+        state.putBoolean("requestingVPN", requestingVPN);
+    }
+
+    @Override
+    protected void onActivityResult(int request, int result, Intent data) {
+        super.onActivityResult(request, result, data);
+        if (request == REQUEST_VPN) {
+            requestingVPN = false;
+            if (result == RESULT_OK) {
+                startVPN();
+            } else {
+                permissionMessage = "VPN permission was declined.";
+                render();
+            }
+        }
+    }
+
+    private void startVPN() {
+        connect.setEnabled(false);
+        startForegroundService(new Intent(this, ConnectionService.class).setAction(ConnectionService.CONNECT));
+        requestNotifications();
     }
 
     private void requestNotifications() {
@@ -243,21 +280,19 @@ public final class MainActivity extends Activity {
     }
 
     private void openCampus() {
-        if (!connected() || login != null || campus != null || !CampusProxy.INSTANCE.isClear()) {
+        if (!connected() || login != null || campus != null) {
             return;
         }
-        CampusPage page = new CampusPage(this, this::connected, this::closeCampus);
-        if (CampusProxy.INSTANCE.open(page, service.client().httpAddress())) {
-            campus = page;
-            home.setVisibility(View.GONE);
-            addPage(page);
-        }
+        campus = new CampusPage(this, this::connected, this::closeCampus);
+        home.setVisibility(View.GONE);
+        addPage(campus);
+        campus.open();
         render();
     }
 
     private void closeCampus() {
         if (campus != null) {
-            CampusProxy.INSTANCE.close(campus);
+            campus.close();
             root.removeView(campus);
             campus = null;
             if (login == null) {
@@ -267,38 +302,16 @@ public final class MainActivity extends Activity {
         }
     }
 
-    private void showProxyAddresses() {
-        if (!connected()) {
-            return;
-        }
-        String http = service.client().httpAddress();
-        String socks = service.client().socksAddress();
-        new AlertDialog.Builder(this)
-                .setTitle("Proxy addresses")
-                .setMessage("HTTP  " + http + "\nSOCKS5  " + socks
-                        + "\n\nUse these addresses in apps with manual proxy settings. "
-                        + "Other apps on this phone can reach the local ports while connected.")
-                .setNeutralButton("Close", null)
-                .setPositiveButton("Copy HTTP", (dialog, which) -> copy("HTTP proxy", http))
-                .setNegativeButton("Copy SOCKS5", (dialog, which) -> copy("SOCKS5 proxy", socks))
-                .show();
-    }
-
-    private void copy(String name, String address) {
-        getSystemService(ClipboardManager.class).setPrimaryClip(ClipData.newPlainText(name, address));
-        Toast.makeText(this, "Address copied", Toast.LENGTH_SHORT).show();
-    }
-
-    private void checkProxies() {
+    private void checkCampus() {
         if (!connected() || checking) {
             return;
         }
         checking = true;
-        Client client = service.client();
-        String userAgent = WebSettings.getDefaultUserAgent(this);
         render();
         new Thread(() -> {
-            String result = client.checkProxies(userAgent);
+            String result = "GCXL HTTP: " + probe("http://gcxl.hust.edu.cn/")
+                    + "\nCRS HTTPS: " + probe(Mobile.campusURL())
+                    + "\nBaidu HTTPS: " + probe("https://www.baidu.com/");
             runOnUiThread(() -> {
                 checking = false;
                 if (!isDestroyed()) {
@@ -315,6 +328,23 @@ public final class MainActivity extends Activity {
         }, "Campus access check").start();
     }
 
+    private static String probe(String target) {
+        HttpURLConnection connection = null;
+        try {
+            connection = (HttpURLConnection) new URL(target).openConnection(Proxy.NO_PROXY);
+            connection.setConnectTimeout(4000);
+            connection.setReadTimeout(4000);
+            connection.setInstanceFollowRedirects(false);
+            return "HTTP " + connection.getResponseCode();
+        } catch (IOException failure) {
+            return "request failed";
+        } finally {
+            if (connection != null) {
+                connection.disconnect();
+            }
+        }
+    }
+
     private void render() {
         Client client = service == null ? null : service.client();
         String state = service == null ? "" : service.status();
@@ -328,7 +358,7 @@ public final class MainActivity extends Activity {
         if (login != null && (request == null || request.attemptID() != login.attemptID())) {
             closeLogin();
         }
-        if (request != null && login == null && CampusProxy.INSTANCE.isClear()) {
+        if (request != null && login == null) {
             login = new LoginPage(this, client, request, this::render);
             home.setVisibility(View.GONE);
             addPage(login);
@@ -348,23 +378,14 @@ public final class MainActivity extends Activity {
             status.setText(heading);
         }
         String actionMessage = service == null ? "" : service.message();
-        String problem = CampusProxy.INSTANCE.error();
-        boolean supported = !connected || CampusProxy.INSTANCE.supported();
-        if (!problem.isEmpty() && (connected || request != null)) {
-            detail.setText(problem);
-        } else if (!supported) {
-            detail.setText("Update Android System WebView to use the campus browser.");
-        } else if (request != null && !CampusProxy.INSTANCE.isClear()) {
-            detail.setText("Resetting the browser proxy…");
-        } else {
-            detail.setText(!actionMessage.isEmpty() ? actionMessage
-                    : errorText(disconnected && client != null ? client.lastError() : ""));
+        if (actionMessage.isEmpty() && disconnected) {
+            actionMessage = permissionMessage.isEmpty() ? errorText(client.lastError()) : permissionMessage;
         }
+        detail.setText(actionMessage);
         boolean wanted = service != null && service.wantsConnection();
         connect.setText(wanted || state.equals("disconnecting") ? "Disconnect" : "Connect");
-        connect.setEnabled(service != null && (wanted || (disconnected && !service.busy())));
-        browse.setEnabled(connected && supported && campus == null && CampusProxy.INSTANCE.isClear());
-        proxy.setEnabled(connected);
+        connect.setEnabled(service != null && !requestingVPN && (wanted || (disconnected && !service.busy())));
+        browse.setEnabled(connected && campus == null);
         check.setText(checking ? "Checking campus access…" : "Check campus access");
         check.setEnabled(connected && !checking);
         forget.setEnabled(service != null && !service.busy() && disconnected);
@@ -390,7 +411,8 @@ public final class MainActivity extends Activity {
             case "login-origin" -> "The gateway returned an unsupported sign-in address.";
             case "login-response" -> "HUST did not return a valid authorization response.";
             case "session-expired" -> "The HUST session expired. Connect to sign in again.";
-            case "proxy-port-in-use" -> "Local proxy port 1080 or 1081 is already in use.";
+            case "vpn-interface" -> "Could not establish the Android VPN interface.";
+            case "vpn-underlay" -> "Could not use the underlying network.";
             case "gateway-certificate" -> "Could not verify the gateway certificate.";
             case "gateway" -> "Could not contact the HUST gateway.";
             case "sign-in" -> "The HUST gateway could not complete sign-in.";

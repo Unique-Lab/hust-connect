@@ -82,7 +82,7 @@ CLI 可同样选择自动系统代理，或者单独触发崩溃恢复。
 
 ## Android 开发版
 
-Android 版复用 Go 核心的 HUST 登录、会话、校园 DNS 和路由。连接后可在应用内打开校园网站，也可给支持手动代理的应用配置本机代理。
+Android 版通过系统 VPN 接入校园 IPv4 资源。点击 **Connect** 后按系统提示授权 VPN，在学校页面登录即可使用。手机上其他应用可以直接访问有权限的校园资源，无需配置本地代理。
 
 Linux 构建需要 Go 1.27.4、JDK 17、SDK Platform 36、Build Tools 36.0.0 和 NDK 28.2.13676358。设置 `JAVA_HOME`、`ANDROID_HOME`、`ANDROID_NDK_HOME`，将 Go 工具和 SDK 的 `platform-tools` 加入 `PATH`。Gradle 8.13 由 Wrapper 提供，Android Gradle Plugin 固定为 8.13.2，AndroidX WebKit 固定为 1.15.0。
 
@@ -95,13 +95,13 @@ adb -d install -r android/app/build/outputs/apk/debug/app-debug.apk
 
 在已授权 USB 调试的 arm64 手机上打开 **HUST Connect**，选择 **Connect**，在显示 `pass.hust.edu.cn` 的学校页面完成登录。看到 **Connected** 后打开 **Campus browser**。默认校园入口为计算机开放实验室预约系统 `https://crs.hust.edu.cn/`。地址栏默认使用 HTTPS，工程训练系统可输入完整地址 `http://gcxl.hust.edu.cn/`。
 
-**Proxy addresses** 显示并复制 HTTP `127.0.0.1:1081` 和 SOCKS5 `127.0.0.1:1080`。端口仅在连接期间监听。同一手机上拥有网络权限的其他应用也可能访问这些端口。SOCKS5 支持 TCP CONNECT。设备的其他应用可自行配置代理，安卓系统的全局流量和路由由系统继续管理。
+VPN 建立后，网关下发的 IPv4 资源前缀、虚拟域名地址和虚拟 DNS 进入 TUN。Go Core 继续按 aTrust 策略匹配资源，并分别向校园 DNS 或当前网络的 DNS 解析域名。其余 IPv4 流量使用原有网络。此版本连接期间不转发 IPv6，Android 专用 DNS 和浏览器安全 DNS 可能绕过校园 DNS 解析。
 
-前台服务负责保持连接和处理网络切换。允许通知后可从通知栏查看状态和断开。手机强制停止应用或应用进程被终止后，重新打开 App 并选择 **Connect** 可尝试恢复已保存会话。选择 **Disconnect** 会结束连接并保留会话。要清除会话，先断开，然后选择 **Forget session**。
+前台服务负责保持连接和在 Wi-Fi 与移动网络间切换后重连。允许通知后可从通知栏查看状态和断开。手机强制停止应用或应用进程被终止后，重新打开 App 并选择 **Connect** 可尝试恢复已保存会话。选择 **Disconnect** 会结束连接并保留会话。要清除会话，先断开，然后选择 **Forget session**。
 
-**Check campus access** 使用手机的本地代理发起三次测试请求，显示 GCXL HTTP、CRS HTTPS 经 SOCKS5、百度 HTTPS CONNECT 和对应 DNS/路由。结果显示在本机界面。
+**Check campus access** 通过手机当前的系统网络发起 GCXL HTTP、CRS HTTPS 和百度 HTTPS 请求，并显示响应状态。
 
-开发包的包名为 `io.github.hikaede.hustconnect.debug`，使用本机调试签名并关闭应用和 WebView 的调试。构建目标为 arm64，最低 API 为 26。真机验证范围见 [Android 测试报告](android-test-report.md)。
+开发包的包名为 `io.github.hikaede.hustconnect.debug`，使用本机调试签名并关闭应用和 WebView 的调试。构建目标为 arm64，最低 API 为 26。
 
 正式包包名为 `io.github.hikaede.hustconnect`。运行 `./scripts/build-android.sh release` 可生成 `android/app/build/outputs/apk/release/app-release-unsigned.apk`。使用维护者自己的 Android 签名密钥签名，并用 SDK 的 `apksigner verify` 验证。正式包的后续升级应继续使用同一包名与签名。分发 APK 时同时提供对应源码和 SHA-256。
 

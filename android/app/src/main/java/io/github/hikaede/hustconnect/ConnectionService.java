@@ -8,29 +8,39 @@ import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
-import android.app.Service;
 import android.content.Intent;
 import android.net.ConnectivityManager;
+import android.net.LinkAddress;
+import android.net.LinkProperties;
 import android.net.Network;
+import android.net.NetworkCapabilities;
+import android.net.NetworkRequest;
+import android.net.VpnService;
 import android.os.Binder;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
+import android.os.ParcelFileDescriptor;
 import android.os.SystemClock;
 import android.webkit.CookieManager;
 import android.webkit.WebStorage;
 
 import java.io.File;
 import java.io.FileDescriptor;
+import java.io.IOException;
 import java.io.PrintWriter;
+import java.net.Inet4Address;
+import java.net.InetAddress;
 import java.util.Objects;
+import java.util.StringJoiner;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 import mobile.Client;
 import mobile.Mobile;
+import mobile.VPNPlatform;
 
-public final class ConnectionService extends Service {
+public final class ConnectionService extends VpnService {
     static final String CONNECT = "io.github.hikaede.hustconnect.CONNECT";
     private static final String DISCONNECT = "io.github.hikaede.hustconnect.DISCONNECT";
     private static final String CHANNEL = "connection";
@@ -42,7 +52,9 @@ public final class ConnectionService extends Service {
     private final LocalBinder binder = new LocalBinder();
     private Client client;
     private ConnectivityManager connectivity;
-    private Network network;
+    private Network availableNetwork;
+    private Uplink uplink;
+    private boolean watchingNetwork;
     private boolean foreground;
     private boolean wanted;
     private boolean busy;
@@ -61,34 +73,129 @@ public final class ConnectionService extends Service {
         ConnectionService service() { return ConnectionService.this; }
     }
 
+    private record Uplink(Network network, String dns, String localPrefixes) {}
+
     private final ConnectivityManager.NetworkCallback networks = new ConnectivityManager.NetworkCallback() {
         @Override
         public void onAvailable(Network available) {
-            changeNetwork(available);
+            availableNetwork = available;
+            changeNetwork(null);
+        }
+
+        @Override
+        public void onLinkPropertiesChanged(Network changed, LinkProperties properties) {
+            if (!changed.equals(availableNetwork)) {
+                return;
+            }
+            StringJoiner localPrefixes = new StringJoiner("\n");
+            for (LinkAddress address : properties.getLinkAddresses()) {
+                if (address.getAddress() instanceof Inet4Address) {
+                    localPrefixes.add(address.toString());
+                }
+            }
+            InetAddress dns = null;
+            for (InetAddress server : properties.getDnsServers()) {
+                if (server instanceof Inet4Address) {
+                    dns = server;
+                    break;
+                }
+                if (dns == null && !server.isLinkLocalAddress()) {
+                    dns = server;
+                }
+            }
+            changeNetwork(dns == null ? null :
+                    new Uplink(changed, dns.getHostAddress(), localPrefixes.toString()));
         }
 
         @Override
         public void onLost(Network lost) {
-            if (lost.equals(network)) {
+            if (lost.equals(availableNetwork)) {
+                availableNetwork = null;
                 changeNetwork(null);
             }
         }
     };
+
+    private void watchNetwork() {
+        // A default-network callback can report this app's own VPN.
+        NetworkRequest request = new NetworkRequest.Builder()
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                .build();
+        connectivity.requestNetwork(request, networks, main);
+        watchingNetwork = true;
+    }
+
+    private void unwatchNetwork() {
+        if (watchingNetwork) {
+            connectivity.unregisterNetworkCallback(networks);
+            watchingNetwork = false;
+        }
+        availableNetwork = null;
+        uplink = null;
+    }
+
+    private VPNPlatform platform(Network network) {
+        return new VPNPlatform() {
+            @Override
+            public boolean protectSocket(int fd) {
+                if (!protect(fd)) {
+                    return false;
+                }
+                // The duplicate shares the socket; Java closes only the duplicate.
+                try (ParcelFileDescriptor socket = ParcelFileDescriptor.fromFd(fd)) {
+                    network.bindSocket(socket.getFileDescriptor());
+                    return true;
+                } catch (IOException | RuntimeException failure) {
+                    return false;
+                }
+            }
+
+            @Override
+            public int establishTUN(String address, String dns, String routes, int mtu) throws IOException {
+                Builder builder = new Builder()
+                        .setSession("HUST Connect")
+                        .setMtu(mtu)
+                        .setBlocking(false)
+                        .setUnderlyingNetworks(new Network[]{network})
+                        .addDnsServer(dns);
+                addPrefix(builder, address, true);
+                for (String route : routes.split("\n")) {
+                    addPrefix(builder, route, false);
+                }
+                try (ParcelFileDescriptor tun = builder.establish()) {
+                    if (tun == null) {
+                        throw new IOException("VPN permission was revoked");
+                    }
+                    return tun.detachFd();
+                }
+            }
+        };
+    }
+
+    private static void addPrefix(Builder builder, String cidr, boolean address) {
+        int slash = cidr.indexOf('/');
+        String host = cidr.substring(0, slash);
+        int length = Integer.parseInt(cidr.substring(slash + 1));
+        if (address) {
+            builder.addAddress(host, length);
+        } else {
+            builder.addRoute(host, length);
+        }
+    }
 
     @Override
     public void onCreate() {
         super.onCreate();
         client = Mobile.newClient(new File(getNoBackupFilesDir(), "client-data.json").getPath());
         connectivity = getSystemService(ConnectivityManager.class);
-        network = connectivity.getActiveNetwork();
-        connectivity.registerDefaultNetworkCallback(networks, main);
         getSystemService(NotificationManager.class).createNotificationChannel(
                 new NotificationChannel(CHANNEL, "Campus connection", NotificationManager.IMPORTANCE_LOW));
     }
 
     @Override
     public IBinder onBind(Intent intent) {
-        return binder;
+        return SERVICE_INTERFACE.equals(intent.getAction()) ? super.onBind(intent) : binder;
     }
 
     @Override
@@ -96,9 +203,23 @@ public final class ConnectionService extends Service {
         String action = intent == null ? "" : intent.getAction();
         if (CONNECT.equals(action)) {
             if (!foreground) {
-                foreground = true;
+                if (prepare(this) != null) {
+                    message = "VPN permission is required.";
+                    stopSelf(startId);
+                    return START_NOT_STICKY;
+                }
                 notificationStatus = "Connecting";
-                startForeground(NOTIFICATION_ID, notification(notificationStatus));
+                try {
+                    startForeground(NOTIFICATION_ID, notification(notificationStatus));
+                    foreground = true;
+                    watchNetwork();
+                } catch (RuntimeException failure) {
+                    message = "Could not start the VPN service.";
+                    foreground = false;
+                    stopForeground(STOP_FOREGROUND_REMOVE);
+                    stopSelf(startId);
+                    return START_NOT_STICKY;
+                }
             }
             if (!wanted && !busy && client.status().equals("disconnected")) {
                 wanted = true;
@@ -126,7 +247,7 @@ public final class ConnectionService extends Service {
 
     String status() {
         String state = client.status();
-        if (wanted && network == null) {
+        if (wanted && uplink == null) {
             return "waiting-network";
         }
         if (wanted && (resetConnection || (recovering && startPending))) {
@@ -145,7 +266,6 @@ public final class ConnectionService extends Service {
         wanted = false;
         startPending = false;
         message = "";
-        CampusProxy.INSTANCE.close();
         wake();
     }
 
@@ -178,13 +298,12 @@ public final class ConnectionService extends Service {
         });
     }
 
-    private void changeNetwork(Network replacement) {
-        if (destroyed || Objects.equals(network, replacement)) {
+    private void changeNetwork(Uplink replacement) {
+        if (!watchingNetwork || destroyed || Objects.equals(uplink, replacement)) {
             return;
         }
-        network = replacement;
+        uplink = replacement;
         if (wanted) {
-            CampusProxy.INSTANCE.close();
             resetConnection = true;
             recovering = true;
             startPending = true;
@@ -203,7 +322,9 @@ public final class ConnectionService extends Service {
     private void finishAction(String result) {
         main.post(() -> {
             if (!destroyed) {
-                message = result;
+                if (result != null) {
+                    message = result;
+                }
                 busy = false;
                 wake();
             }
@@ -213,15 +334,15 @@ public final class ConnectionService extends Service {
     private void updateConnection() {
         String state = client.status();
         boolean disconnected = state.equals("disconnected");
-        if (!wanted || resetConnection || network == null) {
+        if (!wanted || resetConnection || uplink == null) {
             if (!disconnected) {
                 if (!busy && !state.equals("disconnecting")) {
                     busy = true;
-                    worker.execute(() -> finishAction(client.stop() ? "" : "Connection cleanup is still in progress."));
+                    worker.execute(() -> finishAction(client.stop() ? null : "Connection cleanup is still in progress."));
                 }
                 return;
             }
-            if (!wanted || network == null || busy) {
+            if (!wanted || uplink == null || busy) {
                 return;
             }
             resetConnection = false;
@@ -240,9 +361,10 @@ public final class ConnectionService extends Service {
             startPending = false;
             busy = true;
             attemptStartedAt = SystemClock.elapsedRealtime();
-            worker.execute(() -> finishAction(client.start() ? "" : "Could not start connection."));
+            Uplink selected = uplink;
+            worker.execute(() -> finishAction(client.startVPN(platform(selected.network()),
+                    selected.dns(), selected.localPrefixes()) ? "" : "Could not start the VPN."));
         } else if (disconnected && !startPending) {
-            CampusProxy.INSTANCE.close();
             if (recovering && retries < RETRY_DELAYS_MS.length && isRetryable(client.lastError())) {
                 startAt = SystemClock.elapsedRealtime() + RETRY_DELAYS_MS[retries++];
                 startPending = true;
@@ -254,7 +376,7 @@ public final class ConnectionService extends Service {
 
     private static boolean isRetryable(String code) {
         return switch (code) {
-            case "gateway", "resources", "tunnel", "connection" -> true;
+            case "gateway", "resources", "tunnel", "connection", "vpn-underlay" -> true;
             default -> false;
         };
     }
@@ -269,6 +391,7 @@ public final class ConnectionService extends Service {
             String state = status();
             if (state.equals("disconnected") && !busy) {
                 foreground = false;
+                unwatchNetwork();
                 stopForeground(STOP_FOREGROUND_REMOVE);
                 stopSelf();
                 return;
@@ -309,17 +432,26 @@ public final class ConnectionService extends Service {
     protected void dump(FileDescriptor fd, PrintWriter writer, String[] args) {
         writer.println("connection=" + status());
         writer.println("foreground=" + foreground);
-        writer.println("networkAvailable=" + (network != null));
+        writer.println("networkAvailable=" + (uplink != null));
         writer.println("retryCount=" + retries);
         writer.println("lastConnectMillis=" + connectMillis);
-        writer.println("webViewProxy=" + CampusProxy.INSTANCE.status());
+        writer.println(client.vpnStats());
+    }
+
+    @Override
+    public void onRevoke() {
+        main.post(() -> {
+            if (!destroyed) {
+                disconnect();
+                message = "VPN permission was revoked.";
+            }
+        });
     }
 
     @Override
     public void onDestroy() {
         destroyed = true;
-        connectivity.unregisterNetworkCallback(networks);
-        CampusProxy.INSTANCE.close();
+        unwatchNetwork();
         main.removeCallbacksAndMessages(null);
         worker.execute(client::stop);
         worker.shutdown();

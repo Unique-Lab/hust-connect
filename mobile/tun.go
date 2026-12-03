@@ -1,0 +1,159 @@
+// SPDX-FileCopyrightText: 2026 hc authors
+//
+// SPDX-License-Identifier: AGPL-3.0-only
+
+package mobile
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"net/netip"
+	"os"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/HIkaede/hust-connect/internal/controller"
+	"github.com/HIkaede/hust-connect/internal/core"
+	"github.com/HIkaede/hust-connect/internal/core/authchallenge"
+	"github.com/HIkaede/hust-connect/internal/hustauth/caslogin"
+)
+
+const tunMTU = 1400
+
+var (
+	errTUN     = errors.New("establish Android VPN")
+	errProtect = errors.New("protect Android underlay socket")
+)
+
+// VPNPlatform supplies the Android TUN and binds sockets to one physical network.
+// EstablishTUN transfers ownership of the nonblocking descriptor on success.
+type VPNPlatform interface {
+	EstablishTUN(address, dns, routes string, mtu int32) (int32, error)
+	ProtectSocket(fd int32) bool
+}
+
+func (c *Client) StartVPN(platform VPNPlatform, publicDNS, localPrefixes string) bool {
+	c.lifecycle.Lock()
+	defer c.lifecycle.Unlock()
+
+	server, err := netip.ParseAddr(publicDNS)
+	if platform == nil || err != nil || server.IsUnspecified() || server.IsMulticast() {
+		return false
+	}
+	var local []netip.Prefix
+	for _, value := range strings.Fields(localPrefixes) {
+		prefix, err := netip.ParsePrefix(value)
+		if err != nil || !prefix.Addr().Is4() {
+			return false
+		}
+		local = append(local, prefix.Masked())
+	}
+
+	upstream := netip.AddrPortFrom(server, 53)
+	dialer := protectedDialer(platform, upstream)
+	return c.session.Start(context.Background(), controller.Options{
+		Mode:             controller.ModeTUN,
+		Gateway:          controller.DefaultGateway,
+		StateFile:        c.statePath,
+		LoginMethod:      caslogin.LoginMethod(""),
+		ChallengeHandler: authchallenge.HandlerFuncs{ExternalLogin: c.handleLogin},
+		TUN: &controller.TUNConfig{
+			UnderlayDialer: dialer,
+			PublicDNS:      upstream,
+			Open: func(ctx context.Context, prefixes []netip.Prefix) (core.PacketDevice, core.TUNOptions, error) {
+				return c.openTUN(ctx, platform, prefixes, local)
+			},
+		},
+	}) == nil
+}
+
+func protectedDialer(platform VPNPlatform, upstream netip.AddrPort) *net.Dialer {
+	dialer := &net.Dialer{Control: func(_, _ string, socket syscall.RawConn) error {
+		var protected bool
+		if err := socket.Control(func(fd uintptr) { protected = platform.ProtectSocket(int32(fd)) }); err != nil {
+			return err
+		}
+		if !protected {
+			return errProtect
+		}
+		return nil
+	}}
+	// Hostname lookup must use the same protected path as the connection.
+	dialer.Resolver = &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
+		return dialer.DialContext(ctx, network, upstream.String())
+	}}
+	return dialer
+}
+
+func (c *Client) openTUN(ctx context.Context, platform VPNPlatform, campus, local []netip.Prefix) (core.PacketDevice, core.TUNOptions, error) {
+	reserved := reservedPrefix(campus, local)
+	if !reserved.IsValid() {
+		return nil, core.TUNOptions{}, fmt.Errorf("%w: no free IPv4 space for virtual DNS and domain routes", errTUN)
+	}
+	domain := netip.PrefixFrom(reserved.Addr(), 20)
+	// Keep the interface and DNS at the end of the /19, outside the fake /20.
+	base := reserved.Addr().As4()
+	base[2] += 31
+	base[3] = 253
+	link := netip.PrefixFrom(netip.AddrFrom4(base), 30)
+	dns := link.Addr().Next()
+	routes := make([]string, 0, len(campus)+2)
+	for _, prefix := range campus {
+		routes = append(routes, prefix.String())
+	}
+	routes = append(routes, domain.String(), netip.PrefixFrom(dns, 32).String())
+	if err := ctx.Err(); err != nil {
+		return nil, core.TUNOptions{}, err
+	}
+	fd, err := platform.EstablishTUN(link.String(), dns.String(), strings.Join(routes, "\n"), tunMTU)
+	if err != nil {
+		return nil, core.TUNOptions{}, fmt.Errorf("%w: %w", errTUN, err)
+	}
+	file := os.NewFile(uintptr(fd), "Android TUN")
+	if file == nil {
+		return nil, core.TUNOptions{}, errTUN
+	}
+	// A pollable file lets Close wake both packet loops on cancellation.
+	if err := file.SetReadDeadline(time.Time{}); err != nil {
+		_ = file.Close()
+		return nil, core.TUNOptions{}, fmt.Errorf("%w: %w", errTUN, err)
+	}
+	return tunDevice{file}, core.TUNOptions{DNS: dns, DomainPrefix: domain, Counters: &c.counters}, nil
+}
+
+func reservedPrefix(campus, local []netip.Prefix) netip.Prefix {
+	// RFC 2544 benchmarking space, checked against the uplink and campus ranges.
+	for block := 15; block >= 0; block-- {
+		prefix := netip.PrefixFrom(netip.AddrFrom4([4]byte{198, byte(18 + block/8), byte(block % 8 * 32), 0}), 19)
+		free := true
+		for _, prefixes := range [][]netip.Prefix{campus, local} {
+			for _, used := range prefixes {
+				if prefix.Overlaps(used) {
+					free = false
+					break
+				}
+			}
+		}
+		if free {
+			return prefix
+		}
+	}
+	return netip.Prefix{}
+}
+
+type tunDevice struct{ *os.File }
+
+func (d tunDevice) ReadPacket(p []byte) (int, error)  { return d.Read(p) }
+func (d tunDevice) WritePacket(p []byte) (int, error) { return d.Write(p) }
+func (tunDevice) MTU() uint32                         { return tunMTU }
+
+func (c *Client) VPNStats() string {
+	stats := c.counters.Snapshot()
+	return fmt.Sprintf("tunRxPackets=%d\ntunRxBytes=%d\ntunTxPackets=%d\ntunTxBytes=%d",
+		stats.PacketsRead, stats.BytesRead, stats.PacketsWritten, stats.BytesWritten)
+}
+
+func CampusURL() string { return "https://crs.hust.edu.cn/" }

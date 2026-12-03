@@ -38,14 +38,15 @@ type Options struct {
 	RootCAs          *x509.CertPool
 	LoginMethod      auth.LoginMethod
 	ChallengeHandler authchallenge.Handler
-	TraceRoute       func(host, stage, choice string)
 	TUN              *TUNConfig
 }
 
 // TUNConfig contains the device and underlay supplied by the platform.
+// Open can supply the device after the gateway's resource routes are known.
 type TUNConfig struct {
 	Device         core.PacketDevice
 	Network        core.TUNOptions
+	Open           func(context.Context, []netip.Prefix) (core.PacketDevice, core.TUNOptions, error)
 	UnderlayDialer atrust.UnderlayDialer
 	PublicDNS      netip.AddrPort
 }
@@ -164,7 +165,6 @@ func connectionOptions(opts Options) (core.Options, error) {
 		TunnelServerName: opts.TunnelServerName,
 		LoginMethod:      opts.LoginMethod,
 		ChallengeHandler: opts.ChallengeHandler,
-		TraceRoute:       opts.TraceRoute,
 		ClientData:       clientData,
 		SaveClientData: func(data []byte) error {
 			return state.Save(opts.StateFile, data)
@@ -185,7 +185,7 @@ func runTUN(ctx context.Context, opts Options, ready func()) (runErr error) {
 			return fmt.Errorf("%w: %w", ErrDesktopTUN, err)
 		}
 		config = &TUNConfig{UnderlayDialer: platform.Dialer, PublicDNS: platform.PublicDNS}
-	} else if config.Device == nil {
+	} else if config.Device == nil && config.Open == nil {
 		return errors.New("TUN mode requires a packet device")
 	}
 	device := config.Device
@@ -219,7 +219,14 @@ func runTUN(ctx context.Context, opts Options, ready func()) (runErr error) {
 	network := config.Network
 	if device == nil {
 		prefixes, domains := conn.TUNCapture()
-		device, network, err = platform.Open(ctx, prefixes, domains)
+		if config.Open != nil {
+			device, network, err = config.Open(ctx, prefixes)
+			if err != nil {
+				return err
+			}
+		} else {
+			device, network, err = platform.Open(ctx, prefixes, domains)
+		}
 		if err != nil {
 			if err == context.Canceled || err == context.DeadlineExceeded {
 				return err

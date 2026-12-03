@@ -32,7 +32,6 @@ type Options struct {
 	ChallengeHandler authchallenge.Handler
 	ClientData       []byte
 	SaveClientData   func([]byte) error
-	TraceRoute       func(host, stage, choice string)
 	// UnderlayDialer must bypass the TUN for both socket connections and any
 	// hostname resolution it performs. Required when serving TUN traffic.
 	UnderlayDialer atrust.UnderlayDialer
@@ -106,14 +105,12 @@ func Connect(ctx context.Context, options Options) (*Connection, error) {
 	index := vpn.ResourceIndex()
 
 	lifecycle, cancel := context.WithCancelCause(vpn.Context())
-	router := routing.NewWithUnderlay(vpnStack, servers, domainResources, index, underlay.DialContext, resolver)
-	router.Trace = options.TraceRoute
 	c := &Connection{
 		lifecycle: lifecycle,
 		cancel:    cancel,
 		vpn:       vpn,
 		stack:     vpnStack,
-		router:    router,
+		router:    routing.NewWithUnderlay(vpnStack, servers, domainResources, index, underlay.DialContext, resolver),
 		tunReady:  resolver != nil,
 	}
 	go func() {
