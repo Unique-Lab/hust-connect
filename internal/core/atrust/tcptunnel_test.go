@@ -765,6 +765,9 @@ func TestWaitForTCPConnectStatus(t *testing.T) {
 			if err == nil || !strings.Contains(err.Error(), test.wantErrMsg) {
 				t.Fatalf("waitForTCPConnect() error = %v, want message %q", err, test.wantErrMsg)
 			}
+			if errors.Is(err, ErrTCPTunnelConnectionNotAllowed) != (test.status == 0x02) {
+				t.Fatalf("unexpected denial classification for status %#x: %v", test.status, err)
+			}
 		})
 	}
 }

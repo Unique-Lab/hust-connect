@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/HIkaede/hust-connect/internal/core/atrust"
 	"github.com/HIkaede/hust-connect/internal/core/policy"
 	"github.com/HIkaede/hust-connect/internal/core/routing"
 	"golang.org/x/net/dns/dnsmessage"
@@ -34,6 +35,8 @@ func TestRunTUNPacketFlows(t *testing.T) {
 	defer cancel()
 	hostIP := netip.MustParseAddr("198.51.100.8")
 	campusIP := netip.MustParseAddr("192.0.2.20")
+	publicCampusIP := netip.MustParseAddr("210.42.108.232")
+	privateCampusIP := netip.MustParseAddr("10.42.108.232")
 	campusDNS := net.ParseIP("202.114.0.131")
 	dnsIP := netip.MustParseAddr("192.0.2.53")
 	prefix := netip.MustParsePrefix("198.18.0.0/24")
@@ -43,8 +46,9 @@ func TestRunTUNPacketFlows(t *testing.T) {
 	vpn := tunTestVPN{t: t, campusIP: campusIP, hostIP: hostIP}
 	direct := func(_ context.Context, network, address string) (net.Conn, error) {
 		switch {
-		case network == "udp4" && address == netip.AddrPortFrom(hostIP, port).String():
-		case network == "tcp4" && address == netip.AddrPortFrom(hostIP, httpsPort).String():
+		case network == "udp4" && address == netip.AddrPortFrom(hostIP, port).String(),
+			network == "tcp4" && address == netip.AddrPortFrom(hostIP, httpsPort).String(),
+			network == "tcp4" && address == netip.AddrPortFrom(publicCampusIP, httpsPort).String():
 		default:
 			t.Errorf("unexpected direct %s dial to %s", network, address)
 			return nil, errors.New("unexpected direct dial")
@@ -58,6 +62,8 @@ func TestRunTUNPacketFlows(t *testing.T) {
 		"private.example": {{Protocol: "tcp", PortMin: port, PortMax: port, AppID: "private", Addresses: []net.IP{hostIP.AsSlice()}}},
 	}, policy.NewIPIndex([]policy.IPResource{
 		{IPMin: campusDNS, IPMax: campusDNS, PortMin: 53, PortMax: 53, Protocol: "udp", AppID: "campus-dns"},
+		{IPMin: publicCampusIP.AsSlice(), IPMax: publicCampusIP.AsSlice(), PortMin: httpsPort, PortMax: httpsPort, Protocol: "tcp", AppID: "denied-tcp"},
+		{IPMin: privateCampusIP.AsSlice(), IPMax: privateCampusIP.AsSlice(), PortMin: httpsPort, PortMax: httpsPort, Protocol: "tcp", AppID: "denied-tcp"},
 	}), direct, publicDNS)
 	defer router.Close()
 	session, disconnect := context.WithCancelCause(ctx)
@@ -152,6 +158,7 @@ func TestRunTUNPacketFlows(t *testing.T) {
 	}{
 		{true, fake, port, "tunnel"},
 		{true, fake, httpsPort, "direct"},
+		{true, publicCampusIP, httpsPort, "direct"},
 		{false, hostIP, port, "direct"},
 	} {
 		conn := tunTestDial(t, ctx, app, tc.tcp, tc.ip, tc.port)
@@ -162,6 +169,12 @@ func TestRunTUNPacketFlows(t *testing.T) {
 		if _, err := io.ReadFull(conn, reply); err != nil || string(reply) != tc.want {
 			t.Fatalf("flow %s returned %q, %v, want %q", netip.AddrPortFrom(tc.ip, tc.port), reply, err, tc.want)
 		}
+	}
+
+	denied := tunTestDial(t, ctx, app, true, privateCampusIP, httpsPort)
+	var reply [1]byte
+	if _, err := denied.Read(reply[:]); !errors.Is(err, io.EOF) {
+		t.Fatalf("denied private connection read: %v, want EOF", err)
 	}
 
 	// Leave a TCP handshake half open as well as established TCP and UDP
@@ -335,6 +348,9 @@ type tunTestVPN struct {
 }
 
 func (v tunTestVPN) DialTCP(_ context.Context, dest *net.TCPAddr, route policy.Route) (net.Conn, error) {
+	if route.AppID == "denied-tcp" {
+		return nil, atrust.ErrTCPTunnelConnectionNotAllowed
+	}
 	if route.AppID != "private" || route.Host != "private.example" || dest.String() != netip.AddrPortFrom(v.hostIP, 8443).String() {
 		v.t.Errorf("unexpected tunnel TCP dial to %s via %+v", dest, route)
 		return nil, errors.New("unexpected tunnel TCP dial")

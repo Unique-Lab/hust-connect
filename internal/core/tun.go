@@ -16,6 +16,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/HIkaede/hust-connect/internal/core/atrust"
 	"github.com/HIkaede/hust-connect/internal/core/policy"
 	"github.com/HIkaede/hust-connect/internal/core/routing"
 	"github.com/HIkaede/hust-connect/internal/core/stack/gvisor"
@@ -130,6 +131,11 @@ func (c *Connection) RunTUN(ctx context.Context, device PacketDevice, options TU
 		}
 		dialCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 		upstream, err := c.DialContext(dialCtx, network+"4", addr)
+		// A gateway denial can leave public addresses inside a campus range reachable over the underlay.
+		if network == "tcp" && errors.Is(err, atrust.ErrTCPTunnelConnectionNotAllowed) &&
+			addr == destination.String() && isPublicTUNIPv4(destination.Addr()) {
+			upstream, err = c.router.DialDirect(dialCtx, "tcp4", addr)
+		}
 		cancel()
 		if err != nil {
 			return
@@ -144,6 +150,16 @@ func (c *Connection) RunTUN(ctx context.Context, device PacketDevice, options TU
 			relayTUNUDP(client, upstream)
 		}
 	})
+}
+
+var (
+	sharedIPv4Space    = netip.MustParsePrefix("100.64.0.0/10")
+	benchmarkIPv4Space = netip.MustParsePrefix("198.18.0.0/15")
+)
+
+func isPublicTUNIPv4(ip netip.Addr) bool {
+	return ip.Is4() && ip.IsGlobalUnicast() && !ip.IsPrivate() &&
+		!sharedIPv4Space.Contains(ip) && !benchmarkIPv4Space.Contains(ip)
 }
 
 func (dns *tunDNS) flowAddress(destination netip.AddrPort) (string, error) {

@@ -43,6 +43,9 @@ type tcpTunnelConn struct {
 
 const tcpTunnelHandshakeTimeout = 18 * time.Second
 
+// ErrTCPTunnelConnectionNotAllowed means the gateway rejected the TCP connect request before data transfer.
+var ErrTCPTunnelConnectionNotAllowed = errors.New("tcp tunnel connection not allowed")
+
 func tcpTunnelHandshakeDeadline(ctx context.Context, now time.Time) time.Time {
 	deadline := now.Add(tcpTunnelHandshakeTimeout)
 	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
@@ -247,7 +250,7 @@ func readTCPConnectReply(reader *bufio.Reader) (bool, error) {
 	case 0x01:
 		return false, fmt.Errorf("tcp tunnel server failure")
 	case 0x02:
-		return false, fmt.Errorf("tcp tunnel connection not allowed")
+		return false, ErrTCPTunnelConnectionNotAllowed
 	case 0x03:
 		return false, fmt.Errorf("network is unreachable")
 	case 0x04:

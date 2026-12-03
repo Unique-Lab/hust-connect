@@ -24,7 +24,8 @@ type Stack interface {
 	DialUDP(ctx context.Context, addr *net.UDPAddr, route policy.Route) (net.Conn, error)
 }
 
-func (d *Router) dialDirect(ctx context.Context, network, address string) (net.Conn, error) {
+// DialDirect uses the configured bypass dialer without matching VPN resources.
+func (d *Router) DialDirect(ctx context.Context, network, address string) (net.Conn, error) {
 	log.Printf("%s -> DIRECT", address)
 	return d.direct(ctx, network, address)
 }
@@ -37,7 +38,7 @@ func (d *Router) DialContext(ctx context.Context, network, address string) (net.
 	case "udp", "udp4", "udp6":
 		protocol = "udp"
 	default:
-		return d.dialDirect(ctx, network, address)
+		return d.DialDirect(ctx, network, address)
 	}
 	host, portText, err := net.SplitHostPort(address)
 	if err != nil {
@@ -49,7 +50,7 @@ func (d *Router) DialContext(ctx context.Context, network, address string) (net.
 	}
 
 	if ip, err := netip.ParseAddr(host); err == nil && ip.Zone() != "" {
-		return d.dialDirect(ctx, network, address)
+		return d.DialDirect(ctx, network, address)
 	}
 	ips := []net.IP{net.ParseIP(host)}
 	var selected *policy.Route
