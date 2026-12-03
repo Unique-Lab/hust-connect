@@ -80,6 +80,31 @@ CLI 可同样选择自动系统代理，或者单独触发崩溃恢复。
 
 断开会恢复先前设置。异常退出后，GUI 下次启动会尝试恢复。若已检测到其他程序修改了相关设置，恢复会提示冲突并保留当前设置和恢复记录。系统级透明接入由 TUN 阶段提供。
 
+## Android 开发版
+
+Android 版复用 Go 核心的 HUST 登录、会话、校园 DNS 和路由。连接后可在应用内打开校园网站，也可给支持手动代理的应用配置本机代理。
+
+Linux 构建需要 Go 1.27.4、JDK 17、SDK Platform 36、Build Tools 36.0.0 和 NDK 28.2.13676358。设置 `JAVA_HOME`、`ANDROID_HOME`、`ANDROID_NDK_HOME`，将 Go 工具和 SDK 的 `platform-tools` 加入 `PATH`。Gradle 8.13 由 Wrapper 提供，Android Gradle Plugin 固定为 8.13.2，AndroidX WebKit 固定为 1.15.0。
+
+```sh
+go install golang.org/x/mobile/cmd/gomobile@v0.0.0-20261202152028-1141fba19917
+go install golang.org/x/mobile/cmd/gobind@v0.0.0-20261202152028-1141fba19917
+./scripts/build-android.sh
+adb -d install -r android/app/build/outputs/apk/debug/app-debug.apk
+```
+
+在已授权 USB 调试的 arm64 手机上打开 **HUST Connect**，选择 **Connect**，在显示 `pass.hust.edu.cn` 的学校页面完成登录。看到 **Connected** 后打开 **Campus browser**。默认校园入口为计算机开放实验室预约系统 `https://crs.hust.edu.cn/`。地址栏默认使用 HTTPS，工程训练系统可输入完整地址 `http://gcxl.hust.edu.cn/`。
+
+**Proxy addresses** 显示并复制 HTTP `127.0.0.1:1081` 和 SOCKS5 `127.0.0.1:1080`。端口仅在连接期间监听。同一手机上拥有网络权限的其他应用也可能访问这些端口。SOCKS5 支持 TCP CONNECT。设备的其他应用可自行配置代理，安卓系统的全局流量和路由由系统继续管理。
+
+前台服务负责保持连接和处理网络切换。允许通知后可从通知栏查看状态和断开。手机强制停止应用或应用进程被终止后，重新打开 App 并选择 **Connect** 可尝试恢复已保存会话。选择 **Disconnect** 会结束连接并保留会话。要清除会话，先断开，然后选择 **Forget session**。
+
+**Check campus access** 使用手机的本地代理发起三次测试请求，显示 GCXL HTTP、CRS HTTPS 经 SOCKS5、百度 HTTPS CONNECT 和对应 DNS/路由。结果显示在本机界面。
+
+开发包的包名为 `io.github.hikaede.hustconnect.debug`，使用本机调试签名并关闭应用和 WebView 的调试。构建目标为 arm64，最低 API 为 26。真机验证范围见 [Android 测试报告](android-test-report.md)。
+
+正式包包名为 `io.github.hikaede.hustconnect`。运行 `./scripts/build-android.sh release` 可生成 `android/app/build/outputs/apk/release/app-release-unsigned.apk`。使用维护者自己的 Android 签名密钥签名，并用 SDK 的 `apksigner verify` 验证。正式包的后续升级应继续使用同一包名与签名。分发 APK 时同时提供对应源码和 SHA-256。
+
 ## 来源与许可
 
 本项目衍生自 zju-connect 的 `8576e7a16076c4175d6dbe276573a353cf7260be`。感谢 [zju-connect](https://github.com/Mythologyli/zju-connect) 和 [EasierConnect](https://github.com/lyc8503/EasierConnect) 的贡献者。

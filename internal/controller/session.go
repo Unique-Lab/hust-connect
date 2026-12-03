@@ -38,6 +38,7 @@ type Options struct {
 	RootCAs          *x509.CertPool
 	LoginMethod      auth.LoginMethod
 	ChallengeHandler authchallenge.Handler
+	TraceRoute       func(host, stage, choice string)
 	TUN              *TUNConfig
 }
 
@@ -163,6 +164,7 @@ func connectionOptions(opts Options) (core.Options, error) {
 		TunnelServerName: opts.TunnelServerName,
 		LoginMethod:      opts.LoginMethod,
 		ChallengeHandler: opts.ChallengeHandler,
+		TraceRoute:       opts.TraceRoute,
 		ClientData:       clientData,
 		SaveClientData: func(data []byte) error {
 			return state.Save(opts.StateFile, data)

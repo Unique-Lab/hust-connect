@@ -21,10 +21,10 @@ import (
 	"net/url"
 	"os"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/HIkaede/hust-connect/internal/core/authchallenge"
+	"github.com/HIkaede/hust-connect/internal/hustauth/caslogin"
 	"github.com/boombuler/barcode"
 	"github.com/boombuler/barcode/qr"
 )
@@ -110,11 +110,7 @@ func (s *hustQRSession) waitForQR(ctx context.Context, ticks <-chan time.Time, i
 	}
 }
 
-func isHUSTCAS(u *url.URL) bool {
-	return u.Scheme == "https" && strings.EqualFold(u.Hostname(), "pass.hust.edu.cn") &&
-		(u.Port() == "" || u.Port() == "443") && u.User == nil &&
-		strings.HasPrefix(u.EscapedPath(), "/cas/")
-}
+func isHUSTCAS(u *url.URL) bool { return caslogin.IsCAS(u) }
 
 type hustQRSession struct {
 	client   *http.Client

@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-only
 
-// Package hustauth handles HUST's external OAuth2 authorization.
+// Package hustauth provides the desktop HUST authorization handlers.
 package hustauth
 
 import (
@@ -11,71 +11,17 @@ import (
 	"fmt"
 	"image"
 	"io"
-	"net/url"
 	"os"
-	"slices"
-	"strings"
 	"time"
 
 	"github.com/HIkaede/hust-connect/internal/core/atrust/auth"
 	"github.com/HIkaede/hust-connect/internal/core/authchallenge"
+	"github.com/HIkaede/hust-connect/internal/hustauth/caslogin"
 )
 
-const DefaultDomain = "customOAuth39725"
+const DefaultDomain = caslogin.DefaultDomain
 
-func LoginMethod(domain string) auth.LoginMethod {
-	return auth.HTTPSOauth2Login{
-		SelectDomain: func(available []auth.AuthInfo) (string, error) {
-			return selectDomain(available, domain)
-		},
-	}
-}
-
-func selectDomain(available []auth.AuthInfo, explicit string) (string, error) {
-	wanted := explicit
-	if wanted == "" {
-		wanted = DefaultDomain
-	}
-	var candidates, fallback []string
-	exact := 0
-	for _, candidate := range available {
-		if candidate.AuthType != "auth/httpsOauth2" || candidate.LoginDomain == "" {
-			continue
-		}
-		candidates = append(candidates, candidate.LoginDomain)
-		if candidate.LoginDomain == wanted {
-			exact++
-		}
-		login, err := url.Parse(candidate.LoginURL)
-		if err == nil && isHUSTCAS(login) && login.EscapedPath() == "/cas/login" {
-			fallback = append(fallback, candidate.LoginDomain)
-		}
-	}
-	if exact == 1 {
-		return wanted, nil
-	}
-	if explicit == "" && exact == 0 && len(fallback) == 1 {
-		// A duplicate domain would make an explicit override ambiguous too.
-		matches := 0
-		for _, domain := range candidates {
-			if domain == fallback[0] {
-				matches++
-			}
-		}
-		if matches == 1 {
-			return fallback[0], nil
-		}
-	}
-	if len(candidates) == 0 {
-		return "", errors.New("gateway advertised no OAuth2 authentication domains")
-	}
-	slices.Sort(candidates)
-	domains := make([]string, 0, len(candidates))
-	for _, candidate := range slices.Compact(candidates) {
-		domains = append(domains, fmt.Sprintf("%q", candidate))
-	}
-	return "", fmt.Errorf("OAuth2 domain %q did not select one HUST login; choose --auth-domain from %s", wanted, strings.Join(domains, ", "))
-}
+func LoginMethod(domain string) auth.LoginMethod { return caslogin.LoginMethod(domain) }
 
 type handler struct {
 	authchallenge.UnsupportedHandler

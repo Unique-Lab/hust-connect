@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# SPDX-FileCopyrightText: 2026 hc authors
+#
+# SPDX-License-Identifier: AGPL-3.0-only
+
+set -euo pipefail
+export GOWORK=off
+repo="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+build_dir="$(mktemp -d)"
+trap 'rm -rf -- "$build_dir"' EXIT
+
+case "${1:-debug}" in
+    debug) task=:app:assembleDebug ;;
+    release) task=:app:assembleRelease ;;
+    *) echo "Usage: $0 [debug|release]" >&2
+       exit 2 ;;
+esac
+
+cd "$repo/mobile"
+mobile_version="$(go list -m -f '{{.Version}}' golang.org/x/mobile)"
+for tool in gomobile gobind; do
+    tool_path="$(command -v "$tool" || true)"
+    if [[ -z "$tool_path" ]] || ! go version -m "$tool_path" |
+        awk -v version="$mobile_version" '$1 == "mod" && $2 == "golang.org/x/mobile" && $3 == version { found = 1 } END { exit !found }'; then
+        echo "Install $tool with: go install golang.org/x/mobile/cmd/$tool@$mobile_version" >&2
+        exit 1
+    fi
+done
+
+gomobile bind -trimpath -target=android/arm64 -androidapi 26 -o "$build_dir/hustcore.aar" .
+mkdir -p "$repo/android/app/libs"
+mv -- "$build_dir/hustcore.aar" "$repo/android/app/libs/hustcore.aar"
+
+cd "$repo/android"
+./gradlew "$task"

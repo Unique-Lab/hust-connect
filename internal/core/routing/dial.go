@@ -101,6 +101,11 @@ func (d *Router) DialContext(ctx context.Context, network, address string) (net.
 		}
 		cancel()
 		if err == nil {
+			if route == nil {
+				d.trace(host, "route", "direct")
+			} else {
+				d.trace(host, "route", "VPN")
+			}
 			return conn, nil
 		}
 		failures = append(failures, fmt.Errorf("%s: %w", destination, err))
