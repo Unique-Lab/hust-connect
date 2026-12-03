@@ -124,7 +124,7 @@ func (c *Connection) RunTUN(ctx context.Context, device PacketDevice, options TU
 			return
 		}
 
-		addr, err := dns.flowAddress(destination, network, c.router.AllowsDomain)
+		addr, err := dns.flowAddress(destination)
 		if err != nil {
 			return
 		}
@@ -146,16 +146,17 @@ func (c *Connection) RunTUN(ctx context.Context, device PacketDevice, options TU
 	})
 }
 
-func (dns *tunDNS) flowAddress(destination netip.AddrPort, network string, allowsDomain func(string, string, int) bool) (string, error) {
+func (dns *tunDNS) flowAddress(destination netip.AddrPort) (string, error) {
 	if !dns.prefix.Contains(destination.Addr()) {
 		return destination.String(), nil
 	}
 	dns.mu.Lock()
 	host := dns.hostByIP[destination.Addr()]
 	dns.mu.Unlock()
-	if host == "" || !allowsDomain(host, network, int(destination.Port())) {
+	if host == "" {
 		return "", policy.ErrResourceNotFound
 	}
+	// DNS cannot see the port or protocol. The router chooses the VPN or direct route per flow.
 	return net.JoinHostPort(host, strconv.Itoa(int(destination.Port()))), nil
 }
 

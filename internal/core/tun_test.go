@@ -38,10 +38,14 @@ func TestRunTUNPacketFlows(t *testing.T) {
 	dnsIP := netip.MustParseAddr("192.0.2.53")
 	prefix := netip.MustParsePrefix("198.18.0.0/24")
 	const port = 8443
+	const httpsPort = 443
 
 	vpn := tunTestVPN{t: t, campusIP: campusIP, hostIP: hostIP}
 	direct := func(_ context.Context, network, address string) (net.Conn, error) {
-		if network != "udp4" || address != netip.AddrPortFrom(hostIP, port).String() {
+		switch {
+		case network == "udp4" && address == netip.AddrPortFrom(hostIP, port).String():
+		case network == "tcp4" && address == netip.AddrPortFrom(hostIP, httpsPort).String():
+		default:
 			t.Errorf("unexpected direct %s dial to %s", network, address)
 			return nil, errors.New("unexpected direct dial")
 		}
@@ -143,15 +147,20 @@ func TestRunTUNPacketFlows(t *testing.T) {
 	for _, tc := range []struct {
 		tcp  bool
 		ip   netip.Addr
+		port uint16
 		want string
-	}{{true, fake, "tunnel"}, {false, hostIP, "direct"}} {
-		conn := tunTestDial(t, ctx, app, tc.tcp, tc.ip, port)
+	}{
+		{true, fake, port, "tunnel"},
+		{true, fake, httpsPort, "direct"},
+		{false, hostIP, port, "direct"},
+	} {
+		conn := tunTestDial(t, ctx, app, tc.tcp, tc.ip, tc.port)
 		if _, err := conn.Write([]byte("hello")); err != nil {
 			t.Fatal(err)
 		}
 		reply := make([]byte, len(tc.want))
 		if _, err := io.ReadFull(conn, reply); err != nil || string(reply) != tc.want {
-			t.Fatalf("flow %s returned %q, %v, want %q", tc.ip, reply, err, tc.want)
+			t.Fatalf("flow %s returned %q, %v, want %q", netip.AddrPortFrom(tc.ip, tc.port), reply, err, tc.want)
 		}
 	}
 

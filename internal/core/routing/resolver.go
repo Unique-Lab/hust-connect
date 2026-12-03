@@ -85,12 +85,6 @@ func (r *Router) LookupTUNHost(ctx context.Context, host string) ([]net.IP, bool
 	return ips, len(rules) != 0, err
 }
 
-func (r *Router) AllowsDomain(host, network string, port int) bool {
-	_, rules, _ := r.domainIndex.Match(policy.NormalizeHostname(host))
-	_, ok := policy.MatchDomainTunnel(rules, network, port)
-	return ok
-}
-
 func (r *Router) resolveHost(ctx context.Context, host, systemHost string, rule policy.DomainResource, matched bool) ([]net.IP, error) {
 	if matched && len(rule.Addresses) != 0 {
 		// The cursor belongs to a policy rule, including for wildcard names.
