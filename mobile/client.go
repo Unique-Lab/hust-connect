@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"github.com/HIkaede/hust-connect/internal/controller"
-	"github.com/HIkaede/hust-connect/internal/core"
 	"github.com/HIkaede/hust-connect/internal/core/atrust"
 	"github.com/HIkaede/hust-connect/internal/core/atrust/auth"
 )
@@ -27,7 +26,6 @@ type Client struct {
 	loginMu   sync.Mutex
 	nextID    int64
 	pending   *loginAttempt
-	counters  core.TUNCounters
 }
 
 func NewClient(statePath string) *Client {

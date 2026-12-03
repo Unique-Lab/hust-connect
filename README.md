@@ -78,13 +78,28 @@ CLI 可同样选择自动系统代理，或者单独触发崩溃恢复。
 ./hust-connect --recover-system-proxy
 ```
 
-断开会恢复先前设置。异常退出后，GUI 下次启动会尝试恢复。若已检测到其他程序修改了相关设置，恢复会提示冲突并保留当前设置和恢复记录。系统级透明接入由 TUN 阶段提供。
+断开会恢复先前设置。异常退出后，GUI 下次启动会尝试恢复。若已检测到其他程序修改了相关设置，恢复会提示冲突并保留当前设置和恢复记录。
 
-## Android 开发版
+### Linux TUN
+
+Linux 桌面端可在 Settings 的 Network mode 选择 **TUN**。需要 `/dev/net/tun`、iproute2、polkit（含桌面授权代理），以及使用 `127.0.0.53` stub 的 systemd-resolved。
+
+```sh
+GOWORK=off CGO_ENABLED=0 go build -trimpath -o dist/hust-connect-tun ./cmd/hust-connect-tun
+sudo install -D -o root -g root -m 0755 dist/hust-connect-tun /usr/libexec/hust-connect-tun
+```
+
+用普通用户启动桌面程序并点击 Connect。登录后，polkit 会为独立的 TUN helper 请求管理员授权。CLI 可在桌面会话里使用 `./hust-connect --mode tun`。
+
+TUN 只安装校内资源的 IPv4 路由，并对校内和网关下发的域名配置分域 DNS。断开时，helper 撤销 TUN 接口的 DNS，内核在最后一个设备描述符关闭后移除接口及其路由。当前会话使用连接时的物理出口，切换 Wi-Fi 或有线网络后需要重新连接。首次验证请选用没有运行 Clash TUN 的桌面会话。
+
+实现依赖 [Linux TUN/TAP 接口](https://docs.kernel.org/networking/tuntap.html) 和 [systemd-resolved 分域 DNS](https://www.freedesktop.org/software/systemd/man/latest/systemd-resolved.service.html)。
+
+## Android
 
 Android 版通过系统 VPN 接入校园 IPv4 资源。点击 **Connect** 后按系统提示授权 VPN，在学校页面登录即可使用。手机上其他应用可以直接访问有权限的校园资源，无需配置本地代理。
 
-Linux 构建需要 Go 1.27.4、JDK 17、SDK Platform 36、Build Tools 36.0.0 和 NDK 28.2.13676358。设置 `JAVA_HOME`、`ANDROID_HOME`、`ANDROID_NDK_HOME`，将 Go 工具和 SDK 的 `platform-tools` 加入 `PATH`。Gradle 8.13 由 Wrapper 提供，Android Gradle Plugin 固定为 8.13.2，AndroidX WebKit 固定为 1.15.0。
+Linux 构建需要 Go 1.27.4、JDK 17、SDK Platform 36、Build Tools 36.0.0 和 NDK 28.2.13676358。设置 `JAVA_HOME`、`ANDROID_HOME`、`ANDROID_NDK_HOME`，将 Go 工具和 SDK 的 `platform-tools` 加入 `PATH`。Gradle 8.13 由 Wrapper 提供，Android Gradle Plugin 固定为 8.13.2。
 
 ```sh
 go install golang.org/x/mobile/cmd/gomobile@v0.0.0-20261202152028-1141fba19917
@@ -93,13 +108,11 @@ go install golang.org/x/mobile/cmd/gobind@v0.0.0-20261202152028-1141fba19917
 adb -d install -r android/app/build/outputs/apk/debug/app-debug.apk
 ```
 
-在已授权 USB 调试的 arm64 手机上打开 **HUST Connect**，选择 **Connect**，在显示 `pass.hust.edu.cn` 的学校页面完成登录。看到 **Connected** 后打开 **Campus browser**。默认校园入口为计算机开放实验室预约系统 `https://crs.hust.edu.cn/`。地址栏默认使用 HTTPS，工程训练系统可输入完整地址 `http://gcxl.hust.edu.cn/`。
+在已授权 USB 调试的 arm64 手机上打开 **HUST Connect**，选择 **Connect**，在显示 `pass.hust.edu.cn` 的学校页面完成登录。看到 **Connected** 后，可在手机浏览器或其他应用中访问校园资源，例如 `http://gcxl.hust.edu.cn/`。
 
 VPN 建立后，网关下发的 IPv4 资源前缀、虚拟域名地址和虚拟 DNS 进入 TUN。Go Core 继续按 aTrust 策略匹配资源，并分别向校园 DNS 或当前网络的 DNS 解析域名。其余 IPv4 流量使用原有网络。此版本连接期间不转发 IPv6，Android 专用 DNS 和浏览器安全 DNS 可能绕过校园 DNS 解析。
 
-前台服务负责保持连接和在 Wi-Fi 与移动网络间切换后重连。允许通知后可从通知栏查看状态和断开。手机强制停止应用或应用进程被终止后，重新打开 App 并选择 **Connect** 可尝试恢复已保存会话。选择 **Disconnect** 会结束连接并保留会话。要清除会话，先断开，然后选择 **Forget session**。
-
-**Check campus access** 通过手机当前的系统网络发起 GCXL HTTP、CRS HTTPS 和百度 HTTPS 请求，并显示响应状态。
+前台服务负责保持连接和在 Wi-Fi 与移动网络间切换后重连。允许通知后可从通知栏查看状态和断开。手机强制停止应用或应用进程被终止后，重新打开 App 并选择 **Connect** 可尝试恢复已保存会话。选择 **Disconnect** 会结束连接并保留会话。要清除会话，先断开，然后从 **Settings** 的 **Account** 区选择 **Clear saved session**。**Logs** 可查看和复制近期的连接事件。
 
 开发包的包名为 `io.github.hikaede.hustconnect.debug`，使用本机调试签名并关闭应用和 WebView 的调试。构建目标为 arm64，最低 API 为 26。
 

@@ -8,20 +8,28 @@ import android.Manifest;
 import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.ActivityNotFoundException;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.ComponentName;
 import android.content.Intent;
 import android.content.ServiceConnection;
 import android.content.pm.PackageManager;
+import android.content.res.ColorStateList;
+import android.graphics.Typeface;
 import android.net.VpnService;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
+import android.provider.Settings;
+import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.Button;
 import android.widget.FrameLayout;
+import android.widget.ImageButton;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
@@ -29,14 +37,9 @@ import android.widget.TextView;
 import android.window.OnBackInvokedCallback;
 import android.window.OnBackInvokedDispatcher;
 
-import java.io.IOException;
-import java.net.HttpURLConnection;
-import java.net.Proxy;
-import java.net.URL;
-
 import mobile.Client;
-import mobile.Mobile;
 import mobile.LoginRequest;
+import mobile.Mobile;
 
 public final class MainActivity extends Activity {
     private static final int REQUEST_VPN = 2;
@@ -48,14 +51,17 @@ public final class MainActivity extends Activity {
     private FrameLayout root;
     private ScrollView home;
     private LoginPage login;
-    private CampusPage campus;
+    private AlertDialog settingsDialog;
+    private AlertDialog logsDialog;
+    private ScrollView logScroll;
+    private TextView logOutput;
+    private Button clearSession;
+    private TextView sessionHint;
     private TextView status;
     private TextView detail;
+    private TextView session;
+    private ImageButton power;
     private Button connect;
-    private Button browse;
-    private Button check;
-    private Button forget;
-    private boolean checking;
     private boolean requestingVPN;
     private String permissionMessage = "";
     private Object backCallback;
@@ -81,49 +87,31 @@ public final class MainActivity extends Activity {
         root = new FrameLayout(this);
         root.setFitsSystemWindows(true);
 
-        home = new ScrollView(this);
-        home.setFillViewport(true);
-        LinearLayout controls = new LinearLayout(this);
-        controls.setOrientation(LinearLayout.VERTICAL);
-        int padding = dp(24);
-        controls.setPadding(padding, padding, padding, padding);
+        home = (ScrollView) getLayoutInflater().inflate(R.layout.connection_home, root, false);
+        status = home.findViewById(R.id.connection_status);
+        detail = home.findViewById(R.id.connection_detail);
+        power = home.findViewById(R.id.power);
+        connect = home.findViewById(R.id.connect);
+        power.setOnClickListener(view -> toggleConnection());
+        connect.setOnClickListener(view -> toggleConnection());
+        home.findViewById(R.id.logs).setOnClickListener(view -> showLogs());
+        home.findViewById(R.id.settings).setOnClickListener(view -> showSettings());
 
-        LinearLayout title = new LinearLayout(this);
-        title.setGravity(android.view.Gravity.CENTER_VERTICAL);
-        ImageView mark = new ImageView(this);
-        mark.setImageResource(R.drawable.ic_brand);
-        title.addView(mark, new LinearLayout.LayoutParams(dp(44), dp(44)));
-        TextView name = new TextView(this);
-        name.setText("HUST Connect");
-        name.setTextSize(26);
-        title.addView(name);
-        controls.addView(title);
-
-        status = new TextView(this);
-        status.setTextSize(20);
-        status.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
-        detail = new TextView(this);
-        detail.setTextSize(15);
-        connect = button("Connect", this::toggleConnection);
-        browse = button("Campus browser", this::openCampus);
-        check = button("Check campus access", this::checkCampus);
-        forget = button("Forget session", () -> new AlertDialog.Builder(this)
-                .setMessage("Clear the saved HUST session on this phone?")
-                .setNegativeButton("Cancel", null)
-                .setPositiveButton("Clear session", (dialog, which) -> {
-                    if (service != null) {
-                        service.forget();
-                        render();
-                    }
-                }).show());
-
-        controls.addView(status);
-        controls.addView(detail);
-        controls.addView(connect);
-        controls.addView(browse);
-        controls.addView(check);
-        controls.addView(forget);
-        home.addView(controls);
+        LinearLayout content = home.findViewById(R.id.home_content);
+        home.addOnLayoutChangeListener((view, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom) -> {
+            int width = Math.min(right - left, dp(460));
+            if (width > 0 && content.getLayoutParams().width != width) {
+                content.getLayoutParams().width = width;
+                content.requestLayout();
+            }
+        });
+        LinearLayout summary = home.findViewById(R.id.connection_summary);
+        divider(summary);
+        summaryRow(summary, R.drawable.ic_gateway, "Gateway", Mobile.gatewayHost());
+        summaryRow(summary, R.drawable.ic_routing, "Routing", "Campus resources");
+        summaryRow(summary, R.drawable.ic_network, "Network mode", "TUN");
+        session = summaryRow(summary, R.drawable.ic_session, "Session", "");
+        divider(summary);
         addPage(home);
         setContentView(root);
         bound = bindService(new Intent(this, ConnectionService.class), serviceConnection, BIND_AUTO_CREATE);
@@ -134,11 +122,160 @@ public final class MainActivity extends Activity {
         return Math.round(value * getResources().getDisplayMetrics().density);
     }
 
-    private Button button(String title, Runnable action) {
-        Button button = new Button(this);
-        button.setText(title);
-        button.setOnClickListener(view -> action.run());
-        return button;
+    private void divider(LinearLayout parent) {
+        View line = new View(this);
+        line.setBackgroundColor(getColor(R.color.vpn_border));
+        parent.addView(line, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1)));
+    }
+
+    private TextView summaryRow(LinearLayout parent, int icon, String label, String value) {
+        LinearLayout row = new LinearLayout(this);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setMinimumHeight(dp(40));
+        row.setPadding(dp(4), dp(5), dp(4), dp(5));
+        parent.addView(row);
+
+        ImageView image = new ImageView(this);
+        image.setImageResource(icon);
+        image.setImageTintList(ColorStateList.valueOf(getColor(R.color.vpn_muted)));
+        image.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        row.addView(image, new LinearLayout.LayoutParams(dp(18), dp(18)));
+
+        TextView key = new TextView(this);
+        key.setText(label);
+        key.setTextSize(13);
+        key.setTextColor(getColor(R.color.vpn_muted));
+        LinearLayout.LayoutParams keyWidth = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 2);
+        keyWidth.setMarginStart(dp(9));
+        row.addView(key, keyWidth);
+
+        TextView text = new TextView(this);
+        text.setGravity(Gravity.END);
+        text.setText(value);
+        text.setTextSize(13);
+        text.setTextColor(getColor(R.color.vpn_text));
+        row.addView(text, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 3));
+        return text;
+    }
+
+    private void showSettings() {
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle(R.string.settings)
+                .setView(R.layout.connection_settings)
+                .setPositiveButton(R.string.close, null)
+                .create();
+        settingsDialog = dialog;
+        dialog.setOnDismissListener(window -> {
+            settingsDialog = null;
+            clearSession = null;
+            sessionHint = null;
+        });
+        dialog.show();
+        dialog.findViewById(R.id.system_vpn_settings).setOnClickListener(view ->
+                openSystemSettings(new Intent(Settings.ACTION_VPN_SETTINGS)));
+        dialog.findViewById(R.id.notification_settings).setOnClickListener(view ->
+                openSystemSettings(new Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                        .putExtra(Settings.EXTRA_APP_PACKAGE, getPackageName())));
+        clearSession = dialog.findViewById(R.id.clear_session);
+        sessionHint = dialog.findViewById(R.id.clear_session_hint);
+        clearSession.setOnClickListener(view -> confirmClearSession());
+
+        LinearLayout summary = dialog.findViewById(R.id.settings_summary);
+        summaryRow(summary, R.drawable.ic_network, "Network mode", "TUN");
+        summaryRow(summary, R.drawable.ic_session, "Sign-in", "HUST unified sign-in");
+        divider(summary);
+        render();
+    }
+
+    private void showLogs() {
+        FrameLayout panel = new FrameLayout(this);
+        int pad = dp(16);
+        panel.setPadding(pad, 0, pad, 0);
+        logScroll = new ScrollView(this);
+        logScroll.setBackgroundColor(getColor(R.color.vpn_surface));
+        panel.addView(logScroll, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(200)));
+
+        logOutput = new TextView(this);
+        logOutput.setPadding(pad, pad, pad, pad);
+        logOutput.setTextColor(getColor(R.color.vpn_text));
+        logOutput.setTextSize(13);
+        logOutput.setTypeface(Typeface.MONOSPACE);
+        logOutput.setTextIsSelectable(true);
+        logScroll.addView(logOutput);
+
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle(R.string.logs)
+                .setView(panel)
+                .setNeutralButton(R.string.copy_logs, null)
+                .setPositiveButton(R.string.close, null)
+                .create();
+        logsDialog = dialog;
+        dialog.setOnDismissListener(window -> {
+            logsDialog = null;
+            logOutput = null;
+            logScroll = null;
+        });
+        dialog.show();
+        dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener(view -> {
+            String log = connectionLog();
+            if (!log.isEmpty()) {
+                getSystemService(ClipboardManager.class).setPrimaryClip(ClipData.newPlainText("HUST Connect logs", log));
+            }
+        });
+        renderLogs();
+    }
+
+    private String connectionLog() {
+        return service == null ? "" : service.connectionLog();
+    }
+
+    private void renderLogs() {
+        if (logsDialog == null) {
+            return;
+        }
+        String log = connectionLog();
+        String display = log.isEmpty() ? getString(R.string.no_logs) : log;
+        if (display.contentEquals(logOutput.getText())) {
+            return;
+        }
+        boolean atBottom = !logScroll.canScrollVertically(1);
+        logOutput.setText(display);
+        logsDialog.getButton(AlertDialog.BUTTON_NEUTRAL).setEnabled(!log.isEmpty());
+        if (atBottom) {
+            ScrollView scroll = logScroll;
+            scroll.post(() -> scroll.fullScroll(View.FOCUS_DOWN));
+        }
+    }
+
+    private void openSystemSettings(Intent intent) {
+        try {
+            startActivity(intent);
+        } catch (ActivityNotFoundException ignored) {
+            new AlertDialog.Builder(this).setMessage("This setting is unavailable on this device.")
+                    .setPositiveButton("OK", null).show();
+        }
+    }
+
+    private void confirmClearSession() {
+        new AlertDialog.Builder(this)
+                .setMessage("Clear the saved HUST session on this phone?")
+                .setNegativeButton("Cancel", null)
+                .setPositiveButton("Clear session", (dialog, button) -> {
+                    if (service != null) {
+                        service.forget();
+                        closeDialogs();
+                        render();
+                    }
+                }).show();
+    }
+
+    private void closeDialogs() {
+        if (settingsDialog != null) {
+            settingsDialog.dismiss();
+        }
+        if (logsDialog != null) {
+            logsDialog.dismiss();
+        }
     }
 
     private void addPage(View page) {
@@ -157,13 +294,13 @@ public final class MainActivity extends Activity {
     protected void onStop() {
         visible = false;
         main.removeCallbacks(refresh);
-        closeLogin();
+        // Keep the CAS page alive while the user scans its QR code in another app.
         super.onStop();
     }
 
     @Override
     protected void onDestroy() {
-        closeCampus();
+        closeDialogs();
         closeLogin();
         updateBackCallback();
         if (bound) {
@@ -185,12 +322,6 @@ public final class MainActivity extends Activity {
             login.cancel();
             return true;
         }
-        if (campus != null) {
-            if (!campus.goBack()) {
-                closeCampus();
-            }
-            return true;
-        }
         return false;
     }
 
@@ -198,7 +329,7 @@ public final class MainActivity extends Activity {
         if (Build.VERSION.SDK_INT < 33) {
             return;
         }
-        boolean active = login != null || campus != null;
+        boolean active = login != null;
         if (active && backCallback == null) {
             OnBackInvokedCallback callback = this::handleBack;
             getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
@@ -262,6 +393,7 @@ public final class MainActivity extends Activity {
 
     private void startVPN() {
         connect.setEnabled(false);
+        power.setEnabled(false);
         startForegroundService(new Intent(this, ConnectionService.class).setAction(ConnectionService.CONNECT));
         requestNotifications();
     }
@@ -275,90 +407,18 @@ public final class MainActivity extends Activity {
         }
     }
 
-    private boolean connected() {
-        return service != null && service.isConnected();
-    }
-
-    private void openCampus() {
-        if (!connected() || login != null || campus != null) {
-            return;
-        }
-        campus = new CampusPage(this, this::connected, this::closeCampus);
-        home.setVisibility(View.GONE);
-        addPage(campus);
-        campus.open();
-        render();
-    }
-
-    private void closeCampus() {
-        if (campus != null) {
-            campus.close();
-            root.removeView(campus);
-            campus = null;
-            if (login == null) {
-                home.setVisibility(View.VISIBLE);
-            }
-            updateBackCallback();
-        }
-    }
-
-    private void checkCampus() {
-        if (!connected() || checking) {
-            return;
-        }
-        checking = true;
-        render();
-        new Thread(() -> {
-            String result = "GCXL HTTP: " + probe("http://gcxl.hust.edu.cn/")
-                    + "\nCRS HTTPS: " + probe(Mobile.campusURL())
-                    + "\nBaidu HTTPS: " + probe("https://www.baidu.com/");
-            runOnUiThread(() -> {
-                checking = false;
-                if (!isDestroyed()) {
-                    render();
-                    if (visible) {
-                        new AlertDialog.Builder(this)
-                                .setTitle("Campus access check")
-                                .setMessage(result)
-                                .setPositiveButton("Close", null)
-                                .show();
-                    }
-                }
-            });
-        }, "Campus access check").start();
-    }
-
-    private static String probe(String target) {
-        HttpURLConnection connection = null;
-        try {
-            connection = (HttpURLConnection) new URL(target).openConnection(Proxy.NO_PROXY);
-            connection.setConnectTimeout(4000);
-            connection.setReadTimeout(4000);
-            connection.setInstanceFollowRedirects(false);
-            return "HTTP " + connection.getResponseCode();
-        } catch (IOException failure) {
-            return "request failed";
-        } finally {
-            if (connection != null) {
-                connection.disconnect();
-            }
-        }
-    }
-
     private void render() {
         Client client = service == null ? null : service.client();
         String state = service == null ? "" : service.status();
         boolean connected = state.equals("connected");
         boolean disconnected = state.equals("disconnected");
-        if (campus != null && (!connected || campus.isClosed())) {
-            closeCampus();
-        }
 
-        LoginRequest request = visible && state.equals("connecting") ? client.pendingLogin() : null;
+        LoginRequest request = state.equals("connecting") ? client.pendingLogin() : null;
         if (login != null && (request == null || request.attemptID() != login.attemptID())) {
             closeLogin();
         }
-        if (request != null && login == null) {
+        if (visible && request != null && login == null) {
+            closeDialogs();
             login = new LoginPage(this, client, request, this::render);
             home.setVisibility(View.GONE);
             addPage(login);
@@ -378,17 +438,52 @@ public final class MainActivity extends Activity {
             status.setText(heading);
         }
         String actionMessage = service == null ? "" : service.message();
-        if (actionMessage.isEmpty() && disconnected) {
-            actionMessage = permissionMessage.isEmpty() ? errorText(client.lastError()) : permissionMessage;
+        boolean connectionError = actionMessage.isEmpty() && disconnected;
+        if (connectionError) {
+            actionMessage = permissionMessage.isEmpty() ? service.connectionError() : permissionMessage;
         }
-        detail.setText(actionMessage);
+        if (!actionMessage.contentEquals(detail.getText())) {
+            detail.setText(actionMessage);
+        }
+        detail.setTextColor(getColor(connectionError ? R.color.vpn_error : R.color.vpn_muted));
+        detail.setVisibility(actionMessage.isEmpty() ? View.GONE : View.VISIBLE);
+
         boolean wanted = service != null && service.wantsConnection();
-        connect.setText(wanted || state.equals("disconnecting") ? "Disconnect" : "Connect");
-        connect.setEnabled(service != null && !requestingVPN && (wanted || (disconnected && !service.busy())));
-        browse.setEnabled(connected && campus == null);
-        check.setText(checking ? "Checking campus access…" : "Check campus access");
-        check.setEnabled(connected && !checking);
-        forget.setEnabled(service != null && !service.busy() && disconnected);
+        String action = switch (state) {
+            case "connected" -> "Disconnect";
+            case "disconnecting" -> "Disconnecting…";
+            default -> wanted ? "Cancel" : getString(R.string.connect);
+        };
+        boolean enabled = service != null && !requestingVPN && !state.equals("disconnecting")
+                && (wanted || (disconnected && !service.busy()));
+        if (!action.contentEquals(connect.getText())) {
+            connect.setText(action);
+            power.setContentDescription(action);
+        }
+        connect.setEnabled(enabled);
+        connect.setActivated(wanted);
+        power.setEnabled(enabled);
+        int accent = getColor(connected ? R.color.vpn_success : R.color.vpn_idle);
+        power.setImageTintList(ColorStateList.valueOf(accent));
+        status.setTextColor(connected ? accent : getColor(R.color.vpn_text));
+        if (clearSession != null) {
+            boolean canClear = service != null && disconnected && !service.busy();
+            clearSession.setEnabled(canClear);
+            sessionHint.setVisibility(canClear ? View.GONE : View.VISIBLE);
+        }
+
+        renderLogs();
+
+        String sessionText = switch (state) {
+            case "connected" -> "Campus traffic routed through TUN";
+            case "connecting" -> "Signing in or preparing TUN";
+            case "disconnecting" -> "Stopping session";
+            case "reconnecting", "waiting-network" -> "Waiting to reconnect";
+            default -> "Not connected";
+        };
+        if (!sessionText.contentEquals(session.getText())) {
+            session.setText(sessionText);
+        }
     }
 
     private void closeLogin() {
@@ -396,29 +491,8 @@ public final class MainActivity extends Activity {
             root.removeView(login);
             login.close();
             login = null;
-            if (campus == null) {
-                home.setVisibility(View.VISIBLE);
-            }
+            home.setVisibility(View.VISIBLE);
             updateBackCallback();
         }
-    }
-
-    private static String errorText(String code) {
-        return switch (code) {
-            case "" -> "";
-            case "login-canceled" -> "Sign-in canceled.";
-            case "login-timeout" -> "Sign-in timed out. Connect to try again.";
-            case "login-origin" -> "The gateway returned an unsupported sign-in address.";
-            case "login-response" -> "HUST did not return a valid authorization response.";
-            case "session-expired" -> "The HUST session expired. Connect to sign in again.";
-            case "vpn-interface" -> "Could not establish the Android VPN interface.";
-            case "vpn-underlay" -> "Could not use the underlying network.";
-            case "gateway-certificate" -> "Could not verify the gateway certificate.";
-            case "gateway" -> "Could not contact the HUST gateway.";
-            case "sign-in" -> "The HUST gateway could not complete sign-in.";
-            case "resources" -> "The gateway could not load campus access rules.";
-            case "tunnel" -> "The gateway could not establish a campus connection.";
-            default -> "The connection ended with an error.";
-        };
     }
 }

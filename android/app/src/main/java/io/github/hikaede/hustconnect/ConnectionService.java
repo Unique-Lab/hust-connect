@@ -26,11 +26,13 @@ import android.webkit.CookieManager;
 import android.webkit.WebStorage;
 
 import java.io.File;
-import java.io.FileDescriptor;
 import java.io.IOException;
-import java.io.PrintWriter;
 import java.net.Inet4Address;
 import java.net.InetAddress;
+import java.time.LocalTime;
+import java.time.format.DateTimeFormatter;
+import java.util.ArrayDeque;
+import java.util.Locale;
 import java.util.Objects;
 import java.util.StringJoiner;
 import java.util.concurrent.ExecutorService;
@@ -45,11 +47,14 @@ public final class ConnectionService extends VpnService {
     private static final String DISCONNECT = "io.github.hikaede.hustconnect.DISCONNECT";
     private static final String CHANNEL = "connection";
     private static final int NOTIFICATION_ID = 1;
+    private static final int LOG_LIMIT = 80;
+    private static final DateTimeFormatter LOG_TIME = DateTimeFormatter.ofPattern("HH:mm:ss", Locale.ROOT);
     private static final long[] RETRY_DELAYS_MS = {1000, 2000, 5000};
 
     private final Handler main = new Handler(Looper.getMainLooper());
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private final LocalBinder binder = new LocalBinder();
+    private final ArrayDeque<String> events = new ArrayDeque<>();
     private Client client;
     private ConnectivityManager connectivity;
     private Network availableNetwork;
@@ -64,8 +69,6 @@ public final class ConnectionService extends VpnService {
     private boolean recovering;
     private int retries;
     private long startAt;
-    private long attemptStartedAt;
-    private long connectMillis = -1;
     private String message = "";
     private String notificationStatus;
 
@@ -189,6 +192,7 @@ public final class ConnectionService extends VpnService {
         super.onCreate();
         client = Mobile.newClient(new File(getNoBackupFilesDir(), "client-data.json").getPath());
         connectivity = getSystemService(ConnectivityManager.class);
+        logEvent("Ready");
         getSystemService(NotificationManager.class).createNotificationChannel(
                 new NotificationChannel(CHANNEL, "Campus connection", NotificationManager.IMPORTANCE_LOW));
     }
@@ -205,6 +209,7 @@ public final class ConnectionService extends VpnService {
             if (!foreground) {
                 if (prepare(this) != null) {
                     message = "VPN permission is required.";
+                    logEvent(message);
                     stopSelf(startId);
                     return START_NOT_STICKY;
                 }
@@ -213,8 +218,10 @@ public final class ConnectionService extends VpnService {
                     startForeground(NOTIFICATION_ID, notification(notificationStatus));
                     foreground = true;
                     watchNetwork();
+                    logEvent(notificationStatus);
                 } catch (RuntimeException failure) {
                     message = "Could not start the VPN service.";
+                    logEvent(message);
                     foreground = false;
                     stopForeground(STOP_FOREGROUND_REMOVE);
                     stopSelf(startId);
@@ -243,7 +250,37 @@ public final class ConnectionService extends VpnService {
     boolean busy() { return busy; }
     boolean wantsConnection() { return wanted; }
     String message() { return message; }
-    boolean isConnected() { return status().equals("connected"); }
+
+    String connectionLog() { return String.join("\n", events); }
+
+    private void logEvent(String event) {
+        if (event.isEmpty()) {
+            return;
+        }
+        if (events.size() == LOG_LIMIT) {
+            events.removeFirst();
+        }
+        events.addLast(LocalTime.now().format(LOG_TIME) + "  " + event);
+    }
+
+    String connectionError() {
+        return switch (client.lastError()) {
+            case "" -> "";
+            case "login-canceled" -> "Sign-in canceled.";
+            case "login-timeout" -> "Sign-in timed out. Connect to try again.";
+            case "login-origin" -> "The gateway returned an unsupported sign-in address.";
+            case "login-response" -> "HUST did not return a valid authorization response.";
+            case "session-expired" -> "The HUST session expired. Connect to sign in again.";
+            case "vpn-interface" -> "Could not establish the Android VPN interface.";
+            case "vpn-underlay" -> "Could not use the underlying network.";
+            case "gateway-certificate" -> "Could not verify the gateway certificate.";
+            case "gateway" -> "Could not contact the HUST gateway.";
+            case "sign-in" -> "The HUST gateway could not complete sign-in.";
+            case "resources" -> "The gateway could not load campus access rules.";
+            case "tunnel" -> "The gateway could not establish a campus connection.";
+            default -> "The connection ended with an error.";
+        };
+    }
 
     String status() {
         String state = client.status();
@@ -324,6 +361,7 @@ public final class ConnectionService extends VpnService {
             if (!destroyed) {
                 if (result != null) {
                     message = result;
+                    logEvent(result);
                 }
                 busy = false;
                 wake();
@@ -351,16 +389,11 @@ public final class ConnectionService extends VpnService {
             return;
         }
         if (state.equals("connected")) {
-            if (attemptStartedAt != 0) {
-                connectMillis = SystemClock.elapsedRealtime() - attemptStartedAt;
-                attemptStartedAt = 0;
-            }
             recovering = true;
             retries = 0;
         } else if (disconnected && startPending && SystemClock.elapsedRealtime() >= startAt) {
             startPending = false;
             busy = true;
-            attemptStartedAt = SystemClock.elapsedRealtime();
             Uplink selected = uplink;
             worker.execute(() -> finishAction(client.startVPN(platform(selected.network()),
                     selected.dns(), selected.localPrefixes()) ? "" : "Could not start the VPN."));
@@ -390,6 +423,8 @@ public final class ConnectionService extends VpnService {
             updateConnection();
             String state = status();
             if (state.equals("disconnected") && !busy) {
+                logEvent("Disconnected");
+                logEvent(connectionError());
                 foreground = false;
                 unwatchNetwork();
                 stopForeground(STOP_FOREGROUND_REMOVE);
@@ -405,6 +440,7 @@ public final class ConnectionService extends VpnService {
             };
             if (!text.equals(notificationStatus)) {
                 notificationStatus = text;
+                logEvent(text);
                 getSystemService(NotificationManager.class).notify(NOTIFICATION_ID, notification(text));
             }
             main.postDelayed(this, 500);
@@ -419,7 +455,7 @@ public final class ConnectionService extends VpnService {
                 new Intent(this, ConnectionService.class).setAction(DISCONNECT), flags);
         return new Notification.Builder(this, CHANNEL)
                 .setSmallIcon(R.drawable.ic_status)
-                .setContentTitle("HUST Connect")
+                .setContentTitle(getString(R.string.app_name))
                 .setContentText(status)
                 .setContentIntent(open)
                 .setOngoing(true)
@@ -429,21 +465,12 @@ public final class ConnectionService extends VpnService {
     }
 
     @Override
-    protected void dump(FileDescriptor fd, PrintWriter writer, String[] args) {
-        writer.println("connection=" + status());
-        writer.println("foreground=" + foreground);
-        writer.println("networkAvailable=" + (uplink != null));
-        writer.println("retryCount=" + retries);
-        writer.println("lastConnectMillis=" + connectMillis);
-        writer.println(client.vpnStats());
-    }
-
-    @Override
     public void onRevoke() {
         main.post(() -> {
             if (!destroyed) {
                 disconnect();
                 message = "VPN permission was revoked.";
+                logEvent(message);
             }
         });
     }

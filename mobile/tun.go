@@ -64,7 +64,7 @@ func (c *Client) StartVPN(platform VPNPlatform, publicDNS, localPrefixes string)
 			UnderlayDialer: dialer,
 			PublicDNS:      upstream,
 			Open: func(ctx context.Context, prefixes []netip.Prefix) (core.PacketDevice, core.TUNOptions, error) {
-				return c.openTUN(ctx, platform, prefixes, local)
+				return openTUN(ctx, platform, prefixes, local)
 			},
 		},
 	}) == nil
@@ -88,7 +88,7 @@ func protectedDialer(platform VPNPlatform, upstream netip.AddrPort) *net.Dialer 
 	return dialer
 }
 
-func (c *Client) openTUN(ctx context.Context, platform VPNPlatform, campus, local []netip.Prefix) (core.PacketDevice, core.TUNOptions, error) {
+func openTUN(ctx context.Context, platform VPNPlatform, campus, local []netip.Prefix) (core.PacketDevice, core.TUNOptions, error) {
 	reserved := reservedPrefix(campus, local)
 	if !reserved.IsValid() {
 		return nil, core.TUNOptions{}, fmt.Errorf("%w: no free IPv4 space for virtual DNS and domain routes", errTUN)
@@ -121,7 +121,7 @@ func (c *Client) openTUN(ctx context.Context, platform VPNPlatform, campus, loca
 		_ = file.Close()
 		return nil, core.TUNOptions{}, fmt.Errorf("%w: %w", errTUN, err)
 	}
-	return tunDevice{file}, core.TUNOptions{DNS: dns, DomainPrefix: domain, Counters: &c.counters}, nil
+	return tunDevice{file}, core.TUNOptions{DNS: dns, DomainPrefix: domain}, nil
 }
 
 func reservedPrefix(campus, local []netip.Prefix) netip.Prefix {
@@ -150,10 +150,7 @@ func (d tunDevice) ReadPacket(p []byte) (int, error)  { return d.Read(p) }
 func (d tunDevice) WritePacket(p []byte) (int, error) { return d.Write(p) }
 func (tunDevice) MTU() uint32                         { return tunMTU }
 
-func (c *Client) VPNStats() string {
-	stats := c.counters.Snapshot()
-	return fmt.Sprintf("tunRxPackets=%d\ntunRxBytes=%d\ntunTxPackets=%d\ntunTxBytes=%d",
-		stats.PacketsRead, stats.BytesRead, stats.PacketsWritten, stats.BytesWritten)
+func GatewayHost() string {
+	host, _, _ := net.SplitHostPort(controller.DefaultGateway)
+	return host
 }
-
-func CampusURL() string { return "https://crs.hust.edu.cn/" }

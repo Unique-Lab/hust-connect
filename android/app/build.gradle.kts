@@ -12,8 +12,8 @@ android {
         applicationId = "io.github.hikaede.hustconnect"
         minSdk = 26
         targetSdk = 36
-        versionCode = 3
-        versionName = "0.1.0"
+        versionCode = 4
+        versionName = "0.2.0"
 
         ndk {
             abiFilters += "arm64-v8a"
@@ -35,5 +35,4 @@ android {
 
 dependencies {
     implementation(files("libs/hustcore.aar"))
-    implementation("androidx.webkit:webkit:1.15.0")
 }

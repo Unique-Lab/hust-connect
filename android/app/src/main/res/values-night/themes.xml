@@ -1,7 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <style name="AppTheme" parent="android:style/Theme.Material.NoActionBar">
-        <item name="android:colorAccent">#79BEF5</item>
+        <item name="android:colorAccent">@color/vpn_accent</item>
+        <item name="android:windowBackground">@color/vpn_background</item>
+        <item name="android:statusBarColor">@color/vpn_background</item>
         <item name="android:windowLightStatusBar">false</item>
     </style>
 </resources>

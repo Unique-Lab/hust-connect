@@ -43,13 +43,15 @@ final class LoginPage extends LinearLayout {
         setOrientation(VERTICAL);
 
         heading = new TextView(context);
-        heading.setText("HUST sign-in   ·   pass.hust.edu.cn");
+        heading.setText(R.string.sign_in_heading);
         heading.setTextSize(16);
+        heading.setTextColor(context.getColor(R.color.vpn_text));
+        heading.setBackgroundColor(context.getColor(R.color.vpn_surface));
         int padding = Math.round(12 * getResources().getDisplayMetrics().density);
         heading.setPadding(padding, padding, padding, padding);
         addView(heading);
-        Button cancel = new Button(context);
-        cancel.setText("Cancel sign-in");
+        Button cancel = new Button(context, null, 0, R.style.VPNTextButton);
+        cancel.setText(R.string.sign_in_cancel);
         cancel.setOnClickListener(view -> cancel());
         addView(cancel);
 
@@ -96,7 +98,7 @@ final class LoginPage extends LinearLayout {
                 return true;
             }
             if (navigation.isForMainFrame() && !Mobile.allowLoginNavigation(url)) {
-                heading.setText("HUST sign-in stopped at an unsupported address.");
+                heading.setText(R.string.sign_in_unsupported_address);
                 return true;
             }
             return !"https".equals(navigation.getUrl().getScheme());
@@ -117,20 +119,20 @@ final class LoginPage extends LinearLayout {
         public void onPageStarted(WebView view, String url, Bitmap favicon) {
             if (!Mobile.allowLoginNavigation(url)) {
                 view.stopLoading();
-                heading.setText("HUST sign-in stopped at an unsupported address.");
+                heading.setText(R.string.sign_in_unsupported_address);
             }
         }
 
         @Override
         public void onReceivedSslError(WebView view, SslErrorHandler handler, SslError error) {
             handler.cancel();
-            heading.setText("The sign-in page certificate could not be verified.");
+            heading.setText(R.string.sign_in_invalid_certificate);
         }
 
         @Override
         public void onReceivedError(WebView view, WebResourceRequest resource, WebResourceError error) {
             if (resource.isForMainFrame()) {
-                heading.setText("The HUST sign-in page could not be loaded.");
+                heading.setText(R.string.sign_in_load_failed);
             }
         }
 

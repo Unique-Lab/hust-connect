@@ -43,10 +43,9 @@ func TestTUNDeviceClosesPendingRead(t *testing.T) {
 	defer unix.Close(fds[1])
 
 	platform := &testVPNPlatform{fd: fds[0]}
-	client := NewClient("")
 	campus := []netip.Prefix{netip.MustParsePrefix("202.114.0.0/16")}
 	local := []netip.Prefix{netip.MustParsePrefix("198.19.254.0/24")}
-	device, opts, err := client.openTUN(t.Context(), platform, campus, local)
+	device, opts, err := openTUN(t.Context(), platform, campus, local)
 	if err != nil {
 		t.Fatal(err)
 	}
