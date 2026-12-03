@@ -21,11 +21,11 @@ func (blockingUnderlayDialer) DialContext(ctx context.Context, network, address 
 }
 
 func TestSetupContextCancellationReachesManifestDial(t *testing.T) {
-	client := NewClient(ClientOptions{UnderlayDialer: blockingUnderlayDialer{}})
+	client := NewControl(ControlOptions{UnderlayDialer: blockingUnderlayDialer{}})
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() {
-		_, err := client.SetupContext(ctx, SetupOptions{ServerAddress: "vpn.example", ServerPort: 443})
+		_, _, err := client.SetupContext(ctx, SetupOptions{ServerAddress: "vpn.example", ServerPort: 443})
 		done <- err
 	}()
 	time.Sleep(20 * time.Millisecond)
@@ -41,10 +41,10 @@ func TestSetupContextCancellationReachesManifestDial(t *testing.T) {
 }
 
 func TestClientCloseCancelsSetupContext(t *testing.T) {
-	client := NewClient(ClientOptions{UnderlayDialer: blockingUnderlayDialer{}})
+	client := NewControl(ControlOptions{UnderlayDialer: blockingUnderlayDialer{}})
 	done := make(chan error, 1)
 	go func() {
-		_, err := client.SetupContext(context.Background(), SetupOptions{ServerAddress: "vpn.example", ServerPort: 443})
+		_, _, err := client.SetupContext(context.Background(), SetupOptions{ServerAddress: "vpn.example", ServerPort: 443})
 		done <- err
 	}()
 	time.Sleep(20 * time.Millisecond)
@@ -55,6 +55,6 @@ func TestClientCloseCancelsSetupContext(t *testing.T) {
 			t.Fatalf("got %v, want context.Canceled", err)
 		}
 	case <-time.After(time.Second):
-		t.Fatal("Client.Close did not cancel in-flight setup")
+		t.Fatal("Control.Close did not cancel in-flight setup")
 	}
 }

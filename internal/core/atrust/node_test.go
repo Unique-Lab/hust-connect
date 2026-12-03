@@ -14,8 +14,6 @@ import (
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/HIkaede/hust-connect/internal/core/ping"
 )
 
 func TestNodeProbeErrorOmitsRawErrors(t *testing.T) {
@@ -23,11 +21,11 @@ func TestNodeProbeErrorOmitsRawErrors(t *testing.T) {
 	sensitive := errors.New("private fixture endpoint")
 	failures.record(&net.DNSError{Name: sensitive.Error()})
 	failures.record(sensitive)
-	failures.record(&ping.TLSError{Err: sensitive})
-	failures.record(&ping.TLSError{Err: &tls.CertificateVerificationError{Err: sensitive}})
-	failures.record(&ping.TLSError{Err: &tls.CertificateVerificationError{Err: x509.HostnameError{Host: sensitive.Error()}}})
-	failures.record(&ping.TLSError{Err: &tls.CertificateVerificationError{Err: x509.UnknownAuthorityError{}}})
-	failures.record(&ping.TLSError{Err: &tls.CertificateVerificationError{Err: x509.CertificateInvalidError{Reason: x509.Expired}}})
+	failures.record(&tlsHandshakeError{error: sensitive})
+	failures.record(&tlsHandshakeError{error: &tls.CertificateVerificationError{Err: sensitive}})
+	failures.record(&tlsHandshakeError{error: &tls.CertificateVerificationError{Err: x509.HostnameError{Host: sensitive.Error()}}})
+	failures.record(&tlsHandshakeError{error: &tls.CertificateVerificationError{Err: x509.UnknownAuthorityError{}}})
+	failures.record(&tlsHandshakeError{error: &tls.CertificateVerificationError{Err: x509.CertificateInvalidError{Reason: x509.Expired}}})
 	if got := failures.Error(); !strings.Contains(got, "DNS: 1, TCP: 1, TLS: 1, certificate: 4") ||
 		!strings.Contains(got, "name mismatch: 1, untrusted issuer: 1, expired or not yet valid: 1, other: 1") || strings.Contains(got, sensitive.Error()) {
 		t.Fatalf("unexpected failure summary: %s", got)
@@ -35,8 +33,6 @@ func TestNodeProbeErrorOmitsRawErrors(t *testing.T) {
 }
 
 func TestParseResourceSeparatesWANAndLANNodes(t *testing.T) {
-	client := NewClient(ClientOptions{})
-	client.serverAddress = "vpn.example.com"
 	resource := []byte(`{
 		"data": {
 			"appList": {
@@ -61,20 +57,22 @@ func TestParseResourceSeparatesWANAndLANNodes(t *testing.T) {
 		}
 	}`)
 
-	if err := client.parseResource(resource); err != nil {
-		t.Fatalf("parseResource() error = %v", err)
+	response, err := ParseResource(resource, "vpn.example.com")
+	if err != nil {
+		t.Fatalf("ParseResource() error = %v", err)
 	}
-	if got, want := client.NodeGroups["group"].WAN, []string{"wan.example.com:441", "[2001:db8::1]:441"}; !reflect.DeepEqual(got, want) {
+	nodes := response.nodes
+	if got, want := nodes.groups["group"].WAN, []string{"wan.example.com:441", "[2001:db8::1]:441"}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("WAN nodes = %v, want %v", got, want)
 	}
-	if got, want := client.NodeGroups["group"].LAN, []string{"[2001:db8::2]:443", "vpn.example.com:441"}; !reflect.DeepEqual(got, want) {
+	if got, want := nodes.groups["group"].LAN, []string{"[2001:db8::2]:443", "vpn.example.com:441"}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("LAN nodes = %v, want %v", got, want)
 	}
 }
 
 func TestNodeProbeScoreAcceptsPartialReachabilityWithLossPenalty(t *testing.T) {
-	partial := ping.Result{Counter: 3, SuccessCounter: 2, TotalDuration: 40 * time.Millisecond}
-	stable := ping.Result{Counter: 3, SuccessCounter: 3, TotalDuration: 150 * time.Millisecond}
+	partial := nodeProbeResult{Counter: 3, SuccessCounter: 2, TotalDuration: 40 * time.Millisecond}
+	stable := nodeProbeResult{Counter: 3, SuccessCounter: 3, TotalDuration: 150 * time.Millisecond}
 	partialScore, reachable := nodeProbeScore(partial)
 	if !reachable {
 		t.Fatal("partially reachable node was rejected")
@@ -86,7 +84,7 @@ func TestNodeProbeScoreAcceptsPartialReachabilityWithLossPenalty(t *testing.T) {
 	if partialScore <= stableScore {
 		t.Fatalf("partial score %s should be worse than stable score %s", partialScore, stableScore)
 	}
-	if _, reachable := nodeProbeScore(ping.Result{Counter: 3}); reachable {
+	if _, reachable := nodeProbeScore(nodeProbeResult{Counter: 3}); reachable {
 		t.Fatal("unreachable node was accepted")
 	}
 }

@@ -43,14 +43,13 @@ func withHandshakeDeadline(ctx context.Context, conn net.Conn, exchange func() e
 	return err
 }
 
-func (c *Client) tunnelTLSConfig() *tls.Config {
+func (c *Control) tunnelTLSConfig() *tls.Config {
 	return &tls.Config{
 		// Match upstream for nodes advertised by IP with certificates that lack IP SANs.
 		// Explicit trust settings opt in to normal certificate verification.
 		InsecureSkipVerify:     c.rootCAs == nil && c.tunnelServerName == "",
 		RootCAs:                c.rootCAs,
 		ServerName:             c.tunnelServerName,
-		KeyLogWriter:           c.tlsKeyLogWriter,
 		SessionTicketsDisabled: true,
 	}
 }
@@ -77,7 +76,11 @@ func dialTLSContext(ctx context.Context, dialer UnderlayDialer, network, address
 	tlsConn := tls.Client(rawConn, config)
 	if err := tlsConn.HandshakeContext(ctx); err != nil {
 		_ = rawConn.Close()
-		return nil, err
+		return nil, &tlsHandshakeError{err}
 	}
 	return tlsConn, nil
 }
+
+type tlsHandshakeError struct{ error }
+
+func (e *tlsHandshakeError) Unwrap() error { return e.error }

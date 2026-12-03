@@ -16,20 +16,19 @@ import (
 	"net/url"
 	"strings"
 
-	"github.com/HIkaede/hust-connect/internal/core/authchallenge"
-	"github.com/HIkaede/hust-connect/internal/core/log"
+	"log"
 )
 
 func (s *Session) ServerVersionInfo() ([]byte, error) {
 	log.Println("Perform GET /public/manifest")
 
-	req, err := http.NewRequest(http.MethodGet, s.baseURL+"/public/manifest", nil)
+	req, err := http.NewRequestWithContext(s.ctx, http.MethodGet, s.baseURL+"/public/manifest", nil)
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("User-Agent", UserAgent)
 
-	resp, err := s.request(req)
+	resp, err := s.client.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -47,41 +46,35 @@ func (s *Session) ServerVersionInfo() ([]byte, error) {
 	return body, nil
 }
 
-func (s *Session) authConfig(mod, needTicket bool) (int, []AuthInfo, error) {
-	return s.authConfigContext(s.ctx, mod, needTicket, false)
-}
+type authConfigMode uint8
 
-func (s *Session) authConfigContext(ctx context.Context, mod, needTicket, refresh bool) (int, []AuthInfo, error) {
-	log.Println("Perform GET /passport/v1/public/authConfig")
+const (
+	authDiscovery authConfigMode = iota
+	authAfterOAuth
+	authRefresh
+)
 
-	params := WithSharedParams(nil)
-	if mod {
-		params.Set("mod", "1")
-	}
-	if needTicket {
+func (s *Session) authConfig(ctx context.Context, mode authConfigMode) (int, []AuthInfo, error) {
+	params := sharedParams()
+	switch mode {
+	case authDiscovery:
 		params.Set("needTicket", "1")
-	} else if refresh {
+	case authAfterOAuth:
+		params.Set("mod", "1")
+	case authRefresh:
 		params.Set("needTicket", "0")
 	}
 
-	u := s.baseURL + "/passport/v1/public/authConfig"
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u+"?"+params.Encode(), nil)
+	req, err := s.controlRequest(ctx, http.MethodGet, "/passport/v1/public/authConfig", params, nil)
 	if err != nil {
 		return 0, nil, err
 	}
-	req.Header.Set("User-Agent", UserAgent)
-	req.Header.Set("x-csrf-token", s.csrfToken)
 	req.Header.Set("x-sdp-rid", s.rid)
-	req.Header.Set("x-sdp-traceid", s.randSdpId())
-
 	resp, err := s.client.Do(req)
 	if err != nil {
 		return 0, nil, err
 	}
-
-	defer func(Body io.ReadCloser) {
-		_ = Body.Close()
-	}(resp.Body)
+	defer resp.Body.Close()
 	body, err := sessionResponseBody("authConfig", resp)
 	if err != nil {
 		return 0, nil, err
@@ -96,10 +89,7 @@ func (s *Session) authConfigContext(ctx context.Context, mod, needTicket, refres
 			Security           struct {
 				CSRF string `json:"csrfToken"`
 			} `json:"security"`
-			PubKey         string             `json:"pubKey"`
-			PubKeyExp      string             `json:"pubKeyExp"`
-			AntiReplayRand string             `json:"antiReplayRand"`
-			AntiMITM       antiMITMAttackData `json:"antiMITMAttackData"`
+			AntiMITM antiMITMAttackData `json:"antiMITMAttackData"`
 		} `json:"data"`
 	}
 	err = json.Unmarshal(body, &re)
@@ -111,13 +101,13 @@ func (s *Session) authConfigContext(ctx context.Context, mod, needTicket, refres
 			return 0, nil, err
 		}
 	}
-	if refresh && (re.Code == nil || re.Data.IsLogin == nil) {
+	if mode == authRefresh && (re.Code == nil || re.Data.IsLogin == nil) {
 		return 0, nil, fmt.Errorf("authConfig response missing code or isLogin")
 	}
 	if re.Data.IsLogin != nil && *re.Data.IsLogin != 0 && *re.Data.IsLogin != 1 {
 		return 0, nil, fmt.Errorf("authConfig returned invalid login state")
 	}
-	if refresh && *re.Data.IsLogin == 0 {
+	if mode == authRefresh && *re.Data.IsLogin == 0 {
 		return 0, nil, ErrSessionInvalid
 	}
 	responseCSRFToken := re.Data.CSRF
@@ -136,9 +126,6 @@ func (s *Session) authConfigContext(ctx context.Context, mod, needTicket, refres
 	}
 
 	s.csrfToken = responseCSRFToken
-	s.pubKey = re.Data.PubKey
-	s.pubKeyExp = re.Data.PubKeyExp
-	s.antiReplayRand = re.Data.AntiReplayRand
 	s.signKey = sangforSignatureKey(re.Data.AntiMITM)
 
 	isLogin := -1 // Missing is distinct from an explicit logged-out state.
@@ -170,31 +157,21 @@ func (s *Session) checkAntiMITMAuthConfig(ctx context.Context, resp *http.Respon
 	return s.performAntiMITMRequestContext(ctx, data, csrfToken)
 }
 
-func (s *Session) performAntiMITMRequest(data antiMITMAttackData, csrfToken string) error {
-	return s.performAntiMITMRequestContext(s.ctx, data, csrfToken)
-}
-
 func (s *Session) performAntiMITMRequestContext(ctx context.Context, data antiMITMAttackData, csrfToken string) error {
-	nonce, err := sangforNonce()
-	if err != nil {
-		return fmt.Errorf("aTrust anti-MITM request failed: generate nonce: %w", err)
-	}
+	nonce := sangforNonce()
 	payload := []byte(fmt.Sprintf("\n            {\n                \"nonce\": \"%s\",\n                \"ticket\": \"%s\"\n            }\n        ", nonce, data.Ticket))
 
-	params := WithSharedParams(nil)
+	params := sharedParams()
 	if s.deviceID != "" {
 		params.Set("mobileId", s.deviceID)
 	}
-	u := s.baseURL + "/controller/v1/public/antiMITMRequest"
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u+"?"+params.Encode(), bytes.NewReader(payload))
+	req, err := s.controlRequest(ctx, http.MethodPost, "/controller/v1/public/antiMITMRequest", params, payload)
 	if err != nil {
 		return err
 	}
-	req.Header.Set("User-Agent", UserAgent)
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("x-csrf-token", csrfToken)
 	req.Header.Set("x-sdp-rid", s.rid)
-	req.Header.Set("x-sdp-traceid", s.randSdpId())
 
 	resp, err := s.client.Do(req)
 	if err != nil {
@@ -210,11 +187,9 @@ func (s *Session) performAntiMITMRequestContext(ctx context.Context, data antiMI
 	}
 
 	var result struct {
-		Code    int    `json:"code"`
-		Message string `json:"message"`
-		Data    struct {
-			Nonce          string `json:"nonce"`
-			AntiMITMEnable int    `json:"antiMITMEnable"`
+		Code int `json:"code"`
+		Data struct {
+			Nonce string `json:"nonce"`
 		} `json:"data"`
 	}
 	if err := json.Unmarshal(body, &result); err != nil {
@@ -230,7 +205,7 @@ func (s *Session) performAntiMITMRequestContext(ctx context.Context, data antiMI
 		return fmt.Errorf("aTrust anti-MITM request detected a MITM attack")
 	}
 
-	expected := sangforHMAC(sangforSignatureKey(data), body)
+	expected := Signature(sangforSignatureKey(data), body)
 	actual := strings.ToUpper(resp.Header.Get("X-Response-Sig"))
 	if subtle.ConstantTimeCompare([]byte(actual), []byte(expected)) != 1 {
 		return fmt.Errorf("aTrust anti-MITM response signature mismatch")
@@ -239,10 +214,6 @@ func (s *Session) performAntiMITMRequestContext(ctx context.Context, data antiMI
 }
 
 func (s *Session) reportEnv() error {
-	log.Println("Perform POST /controller/v1/public/reportEnv")
-
-	u := s.baseURL + "/controller/v1/public/reportEnv"
-
 	if s.ticket == "" {
 		return fmt.Errorf("ticket is empty")
 	}
@@ -261,21 +232,15 @@ func (s *Session) reportEnv() error {
 		},
 	}
 	body, _ := json.Marshal(payload)
-	req, _ := http.NewRequest("POST", u+"?"+WithSharedParams(nil).Encode(), bytes.NewReader(body))
-	req.Header.Set("User-Agent", UserAgent)
-	req.Header.Set("Content-Type", "application/json;charset=utf-8")
-	req.Header.Set("x-csrf-token", s.csrfToken)
-	req.Header.Set("x-sdp-traceid", s.randSdpId())
-	req.Header.Set("X-Request-Sig", sangforHMAC(s.signKey, append([]byte("/controller/v1/public/reportEnv?"+WithSharedParams(nil).Encode()), body...)))
-
-	resp, err := s.request(req)
+	req, err := s.controlRequest(s.ctx, http.MethodPost, "/controller/v1/public/reportEnv", nil, body)
 	if err != nil {
 		return err
 	}
-	defer func(Body io.ReadCloser) {
-		_ = Body.Close()
-	}(resp.Body)
-	body, _ = io.ReadAll(resp.Body)
+	req.Header.Set("X-Request-Sig", Signature(s.signKey, append([]byte(req.URL.RequestURI()), body...)))
+	body, err = s.controlBody(req, "")
+	if err != nil {
+		return err
+	}
 
 	var re struct {
 		Code int `json:"code"`
@@ -294,18 +259,9 @@ func (s *Session) reportEnv() error {
 	return nil
 }
 
-type smsMode uint8
-
-const (
-	smsModeUnknown smsMode = iota
-	smsWithoutAuthID
-	smsWithAuthID
-)
-
 type authServiceInfo struct {
 	AuthID   string `json:"authId"`
 	AuthType string `json:"authType"`
-	SubType  string `json:"subType"`
 }
 
 type authStepData struct {
@@ -316,7 +272,6 @@ type authStepData struct {
 type authStep struct {
 	Service string
 	AuthID  string
-	SMSMode smsMode
 }
 
 func authStepFromData(data authStepData) authStep {
@@ -336,301 +291,87 @@ func authStepFromData(data authStepData) authStep {
 
 	if selected != nil {
 		step.AuthID = selected.AuthID
-		switch step.Service {
-		case "":
+		if step.Service == "" {
 			step.Service = selected.AuthType
-		case "auth/token":
-			switch selected.AuthType {
-			case "auth/totp", "auth/radius", "auth/challenge":
-				step.Service = selected.AuthType
-			case "auth/token":
-				if selected.SubType == "totp" {
-					step.Service = "auth/totp"
-				}
-			}
 		}
 	}
-
-	if step.Service == "auth/sendSms" {
-		step.Service = "auth/sms"
-	}
-
-	// Some older gateways omit authType and only return an authId. This was
-	// historically the response shape for SMS secondary authentication.
+	// An untyped step with an ID is still a gateway challenge.
 	if step.Service == "" && step.AuthID != "" {
-		step.Service = "auth/sms"
-	}
-
-	if step.Service == "auth/sms" {
-		if step.AuthID == "" {
-			step.SMSMode = smsWithoutAuthID
-		} else {
-			step.SMSMode = smsWithAuthID
-		}
+		step.Service = "unknown"
 	}
 
 	return step
 }
 
-func (s *Session) authCheck() (authStep, error) {
-	log.Println("Perform GET /passport/v1/auth/authCheck")
-
-	u := s.baseURL + "/passport/v1/auth/authCheck"
-	req, _ := http.NewRequest("GET", u+"?"+WithSharedParams(nil).Encode(), nil)
-	req.Header.Set("User-Agent", UserAgent)
-	req.Header.Set("x-csrf-token", s.csrfToken)
-	req.Header.Set("x-sdp-traceid", s.randSdpId())
-
-	resp, err := s.request(req)
-	if err != nil {
-		return authStep{}, err
+func (s *Session) controlRequest(ctx context.Context, method, path string, params url.Values, body []byte) (*http.Request, error) {
+	if params == nil {
+		params = sharedParams()
 	}
-	defer func(Body io.ReadCloser) {
-		_ = Body.Close()
-	}(resp.Body)
-	body, _ := io.ReadAll(resp.Body)
-
-	var ac struct {
-		Code    int          `json:"code"`
-		Message string       `json:"message"`
-		Data    authStepData `json:"data"`
-	}
-	err = json.Unmarshal(body, &ac)
-	if err != nil {
-		return authStep{}, err
-	}
-
-	if ac.Code != 0 {
-		return authStep{}, fmt.Errorf("authCheck failed with code %d", ac.Code)
-	}
-
-	return authStepFromData(ac.Data), nil
-}
-
-func (s *Session) phoneNumber(authID string) ([]string, error) {
-	log.Println("Perform GET /passport/v1/public/phoneNumber")
-
-	u := s.baseURL + "/passport/v1/public/phoneNumber"
-	params := WithSharedParams(nil)
-	if authID != "" {
-		params.Set("authId", authID)
-	}
-	req, _ := http.NewRequest("GET", u+"?"+params.Encode(), nil)
-	req.Header.Set("User-Agent", UserAgent)
-	req.Header.Set("x-csrf-token", s.csrfToken)
-	req.Header.Set("x-sdp-traceid", s.randSdpId())
-
-	resp, err := s.request(req)
+	req, err := http.NewRequestWithContext(ctx, method, s.baseURL+path+"?"+params.Encode(), bytes.NewReader(body))
 	if err != nil {
 		return nil, err
 	}
-	defer func(Body io.ReadCloser) {
-		_ = Body.Close()
-	}(resp.Body)
-	body, _ := io.ReadAll(resp.Body)
-
-	var re struct {
-		Code    int    `json:"code"`
-		Message string `json:"message"`
-		Data    struct {
-			PhoneNumber         json.RawMessage `json:"phoneNumber"`
-			MaskIdentifierValue string          `json:"maskIdentifierValue"`
-		} `json:"data"`
-	}
-	if err := json.Unmarshal(body, &re); err != nil {
-		return nil, err
-	}
-	if re.Code != 0 {
-		return nil, fmt.Errorf("phoneNumber failed with code %d", re.Code)
-	}
-
-	phoneNumbers, err := parsePhoneNumbers(re.Data.PhoneNumber)
-	if err != nil {
-		return nil, err
-	}
-	if len(phoneNumbers) == 0 && re.Data.MaskIdentifierValue != "" {
-		phoneNumbers = append(phoneNumbers, re.Data.MaskIdentifierValue)
-	}
-	return phoneNumbers, nil
-}
-
-func parsePhoneNumbers(raw json.RawMessage) ([]string, error) {
-	raw = bytes.TrimSpace(raw)
-	if len(raw) == 0 || bytes.Equal(raw, []byte("null")) {
-		return nil, nil
-	}
-
-	if raw[0] == '[' {
-		var phoneNumbers []string
-		if err := json.Unmarshal(raw, &phoneNumbers); err != nil {
-			return nil, fmt.Errorf("parse phoneNumber list: %w", err)
-		}
-		return phoneNumbers, nil
-	}
-
-	var phoneNumber string
-	if err := json.Unmarshal(raw, &phoneNumber); err != nil {
-		return nil, fmt.Errorf("parse phoneNumber: %w", err)
-	}
-	if phoneNumber == "" {
-		return nil, nil
-	}
-	return []string{phoneNumber}, nil
-}
-
-func (s *Session) authSms(step authStep) error {
-	log.Println("Perform GET /passport/v1/auth/sms")
-	u := s.baseURL + "/passport/v1/auth/sms"
-	params := WithSharedParams(url.Values{
-		"action": {"sendsms"},
-	})
-	switch step.SMSMode {
-	case smsWithAuthID:
-		if step.AuthID == "" {
-			return fmt.Errorf("SMS authentication requires authId")
-		}
-		params.Set("isPrevEffect", "0")
-		params.Set("taskId", "")
-		params.Set("authId", step.AuthID)
-	case smsWithoutAuthID:
-		// The stateful SMS flow does not use authId.
-	default:
-		return fmt.Errorf("unknown SMS authentication mode")
-	}
-	req, _ := http.NewRequest("GET", u+"?"+params.Encode(), nil)
-	req.Header.Set("User-Agent", UserAgent)
-	req.Header.Set("x-csrf-token", s.csrfToken)
-	req.Header.Set("x-sdp-traceid", s.randSdpId())
-
-	resp, err := s.request(req)
-	if err != nil {
-		return err
-	}
-	defer func(Body io.ReadCloser) {
-		_ = Body.Close()
-	}(resp.Body)
-	body, _ := io.ReadAll(resp.Body)
-
-	var re struct {
-		Code    int    `json:"code"`
-		Message string `json:"message"`
-		Data    struct {
-			Tips string `json:"tips"`
-		}
-	}
-	err = json.Unmarshal(body, &re)
-	if err != nil {
-		return err
-	}
-
-	if re.Code != 0 && re.Code != 75500401 {
-		log.Printf("authSms failed with code %d", re.Code)
-		return fmt.Errorf("authSms failed with code %d", re.Code)
-	}
-
-	return nil
-}
-
-func (s *Session) smsCheckCode(step authStep) (authStep, error) {
-	log.Println("Perform POST /passport/v1/auth/sms")
-
-	challenge := authchallenge.CodeChallenge{
-		Kind:                 authchallenge.CodeSMS,
-		Message:              "Please enter the SMS verification code:",
-		CanSkipSecondaryAuth: true,
-	}
-	response, err := s.challengeHandler.HandleCodeChallenge(challenge)
-	if err != nil {
-		return authStep{}, fmt.Errorf("complete secondary SMS challenge: %w", err)
-	}
-	return s.secondarySMSCheckCodeImpl(step, response.Code, response.SkipSecondaryAuth)
-}
-
-func (s *Session) secondarySMSCheckCodeImpl(step authStep, code string, skipSecondaryAuth bool) (authStep, error) {
-	u := s.baseURL + "/passport/v1/auth/sms"
-	params := WithSharedParams(url.Values{
-		"action": {"checkcode"},
-	})
-
-	skipSecondaryAuthStr := "0"
-	if skipSecondaryAuth {
-		skipSecondaryAuthStr = "1"
-	}
-
-	var req *http.Request
-	switch step.SMSMode {
-	case smsWithoutAuthID:
-		form := url.Values{
-			"code":              {code},
-			"skipSecondaryAuth": {skipSecondaryAuthStr},
-		}
-		req, _ = http.NewRequest("POST", u+"?"+params.Encode(), strings.NewReader(form.Encode()))
-		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	case smsWithAuthID:
-		if step.AuthID == "" {
-			return authStep{}, fmt.Errorf("SMS authentication requires authId")
-		}
-		payload := map[string]any{
-			"isPrevEffect":      false,
-			"code":              code,
-			"skipSecondaryAuth": skipSecondaryAuthStr,
-			"taskId":            "",
-			"authId":            step.AuthID,
-		}
-		bdy, _ := json.Marshal(payload)
-		req, _ = http.NewRequest("POST", u+"?"+params.Encode(), bytes.NewReader(bdy))
+	log.Printf("Perform %s %s", method, path)
+	s.setControlHeaders(req)
+	if body != nil {
 		req.Header.Set("Content-Type", "application/json;charset=utf-8")
-	default:
-		return authStep{}, fmt.Errorf("unknown SMS authentication mode")
 	}
+	return req, nil
+}
+
+func (s *Session) setControlHeaders(req *http.Request) {
 	req.Header.Set("User-Agent", UserAgent)
 	req.Header.Set("x-csrf-token", s.csrfToken)
-	req.Header.Set("x-sdp-traceid", s.randSdpId())
+	req.Header.Set("x-sdp-traceid", traceID())
+}
 
-	resp, err := s.request(req)
+func (s *Session) controlBody(req *http.Request, sessionOperation string) ([]byte, error) {
+	resp, err := s.client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if sessionOperation != "" {
+		return sessionResponseBody(sessionOperation, resp)
+	}
+	return io.ReadAll(resp.Body)
+}
+
+func (s *Session) requestStep(step authStep, enhanced bool) (authStep, error) {
+	params := sharedParams()
+	if enhanced && step.AuthID != "" {
+		params.Set("authId", step.AuthID)
+	}
+	req, err := s.controlRequest(s.ctx, http.MethodGet, "/passport/v1/"+step.Service, params, nil)
 	if err != nil {
 		return authStep{}, err
 	}
-	defer func(Body io.ReadCloser) {
-		_ = Body.Close()
-	}(resp.Body)
-	body, _ := io.ReadAll(resp.Body)
-
-	var re struct {
-		Code    int          `json:"code"`
-		Message string       `json:"message"`
-		Data    authStepData `json:"data"`
+	if enhanced {
+		req.Header.Set("x-sdp-env", s.env)
 	}
-	err = json.Unmarshal(body, &re)
+	body, err := s.controlBody(req, "")
 	if err != nil {
 		return authStep{}, err
 	}
-
-	if re.Code != 0 {
-		log.Printf("smsCheckCode failed with code %d", re.Code)
-		return authStep{}, fmt.Errorf("smsCheckCode failed with code %d", re.Code)
+	var result struct {
+		Code int          `json:"code"`
+		Data authStepData `json:"data"`
 	}
-
-	return authStepFromData(re.Data), nil
+	if err := json.Unmarshal(body, &result); err != nil {
+		return authStep{}, err
+	}
+	if result.Code != 0 {
+		return authStep{}, fmt.Errorf("%s failed with code %d", step.Service, result.Code)
+	}
+	return authStepFromData(result.Data), nil
 }
 
 func (s *Session) onlineInfo() (string, error) {
-	log.Println("Perform GET /passport/v1/user/onlineInfo")
-
-	u := s.baseURL + "/passport/v1/user/onlineInfo"
-	req, _ := http.NewRequest("GET", u+"?"+WithSharedParams(nil).Encode(), nil)
-	req.Header.Set("User-Agent", UserAgent)
-	req.Header.Set("x-csrf-token", s.csrfToken)
-	req.Header.Set("x-sdp-traceid", s.randSdpId())
-
-	resp, err := s.request(req)
+	req, err := s.controlRequest(s.ctx, http.MethodGet, "/passport/v1/user/onlineInfo", nil, nil)
 	if err != nil {
 		return "", err
 	}
-	defer func(Body io.ReadCloser) {
-		_ = Body.Close()
-	}(resp.Body)
-	body, err := sessionResponseBody("onlineInfo", resp)
+	body, err := s.controlBody(req, "onlineInfo")
 	if err != nil {
 		return "", err
 	}
@@ -660,35 +401,12 @@ func (s *Session) onlineInfo() (string, error) {
 }
 
 func (s *Session) ClientResource() ([]byte, error) {
-	log.Println("Perform POST /controller/v1/user/clientResource")
-
-	u := s.baseURL + "/controller/v1/user/clientResource"
-	payload := map[string]interface{}{
-		"resourceType": map[string]interface{}{
-			"sdpPolicy":       struct{}{},
-			"appList":         struct{}{},
-			"favoriteAppList": struct{}{},
-			"featureCenter":   struct{}{},
-			"uemSpace": map[string]interface{}{
-				"params": map[string]string{"action": "login"},
-			},
-		},
-	}
-	bdy, _ := json.Marshal(payload)
-	req, _ := http.NewRequest("POST", u+"?"+WithSharedParams(nil).Encode(), bytes.NewReader(bdy))
-	req.Header.Set("User-Agent", UserAgent)
-	req.Header.Set("Content-Type", "application/json;charset=utf-8")
-	req.Header.Set("x-csrf-token", s.csrfToken)
-	req.Header.Set("x-sdp-traceid", s.randSdpId())
-
-	resp, err := s.request(req)
+	const request = `{"resourceType":{"appList":{},"favoriteAppList":{},"featureCenter":{},"sdpPolicy":{},"uemSpace":{"params":{"action":"login"}}}}`
+	req, err := s.controlRequest(s.ctx, http.MethodPost, "/controller/v1/user/clientResource", nil, []byte(request))
 	if err != nil {
 		return nil, err
 	}
-	defer func(Body io.ReadCloser) {
-		_ = Body.Close()
-	}(resp.Body)
-	body, err := sessionResponseBody("clientResource", resp)
+	body, err := s.controlBody(req, "clientResource")
 	if err != nil {
 		return nil, err
 	}

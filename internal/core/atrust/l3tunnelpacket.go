@@ -14,14 +14,14 @@ import (
 	"strings"
 	"time"
 
-	"github.com/HIkaede/hust-connect/internal/core/log"
-	"github.com/HIkaede/hust-connect/internal/core/policy"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
+	"log"
 )
 
 var errInvalidPacketLength = errors.New("invalid packet length")
 
-func (t *L3Tunnel) processIPV4(packet header.IPv4) error {
+func (c *L3Conn) processIPV4(packet header.IPv4) error {
+	t := c.l3Tunnel
 	if !packet.IsValid(len(packet)) {
 		return errInvalidPacketLength
 	}
@@ -41,13 +41,12 @@ func (t *L3Tunnel) processIPV4(packet header.IPv4) error {
 	if err != nil {
 		return err
 	}
-	meta.key = connTrackKey(meta)
 	protocol := protoName(meta.proto)
 	port := int(meta.dstPort)
 	if packet.TransportProtocol() == header.ICMPv4ProtocolNumber {
 		port = -1
 	}
-	resource, ok := t.selectL3Resource(meta, protocol, port)
+	resource, ok := c.selectL3Resource(meta, protocol, port)
 	if ok {
 		if more && !t.rememberFragment(packet, fragmentRoute{meta: meta, appID: resource.AppID, nodeGroupID: resource.NodeGroupID}) {
 			return nil
@@ -56,15 +55,9 @@ func (t *L3Tunnel) processIPV4(packet header.IPv4) error {
 	}
 
 	if port != -1 {
-		return fmt.Errorf("%s:%d, [%s]: %w", net.IP(packet.DestinationAddressSlice()), port, protocol, policy.ErrResourceNotFound)
+		return fmt.Errorf("%s:%d, [%s]: %w", net.IP(packet.DestinationAddressSlice()), port, protocol, ErrResourceNotFound)
 	}
-	return fmt.Errorf("%s, [%s]: %w", net.IP(packet.DestinationAddressSlice()), protocol, policy.ErrResourceNotFound)
-}
-
-func matchL3IPResource(index *policy.IPIndex, destination net.IP, protocol string, port int) (policy.IPResource, bool) {
-	return index.MatchWhere(destination, protocol, port, func(resource policy.IPResource) bool {
-		return protocol != "tcp" || resource.EnableTCPPrefL3
-	})
+	return fmt.Errorf("%s, [%s]: %w", net.IP(packet.DestinationAddressSlice()), protocol, ErrResourceNotFound)
 }
 
 type fragmentKey struct {
@@ -83,7 +76,7 @@ type fragmentRoute struct {
 	expires            time.Time
 }
 
-func (t *L3Tunnel) fragmentFor(packet header.IPv4, remove bool) (fragmentRoute, bool) {
+func (t *DataPlane) fragmentFor(packet header.IPv4, remove bool) (fragmentRoute, bool) {
 	t.fragmentMu.Lock()
 	defer t.fragmentMu.Unlock()
 	key := keyForFragment(packet)
@@ -98,7 +91,7 @@ func (t *L3Tunnel) fragmentFor(packet header.IPv4, remove bool) (fragmentRoute, 
 	return route, valid
 }
 
-func (t *L3Tunnel) rememberFragment(packet header.IPv4, route fragmentRoute) bool {
+func (t *DataPlane) rememberFragment(packet header.IPv4, route fragmentRoute) bool {
 	t.fragmentMu.Lock()
 	defer t.fragmentMu.Unlock()
 	const maxDatagrams = 1024
@@ -121,51 +114,28 @@ func (t *L3Tunnel) rememberFragment(packet header.IPv4, route fragmentRoute) boo
 	return true
 }
 
-func (t *L3Tunnel) writePacket(packet header.IPv4, meta packetMeta, appID, nodeGroupID string) error {
-	conn, err := t.getConn(nodeGroupID)
-	if err != nil {
-		if errors.Is(err, context.DeadlineExceeded) {
-			return nil // The group is reconnecting in the background.
+func (t *DataPlane) writePacket(packet header.IPv4, meta packetMeta, appID, nodeGroupID string) error {
+	// Retry a failed write once after evicting the closed connection.
+	for range 2 {
+		conn, err := t.getConn(nodeGroupID)
+		if err != nil {
+			if errors.Is(err, context.DeadlineExceeded) || isClosedConnErr(err) {
+				return nil // The group reconnects in the background.
+			}
+			return err
 		}
-		if isClosedConnErr(err) {
-			log.Printf("Drop packet while l3-tunnel reconnects after connection failure: %v", err)
-			return nil
-		}
-		return err
-	}
-	log.DebugPrintf("l3-tunnel send packet appID=%s group=%s len=%d", appID, nodeGroupID, len(packet))
-	logPacket("send", packet)
-	err = conn.WritePacket(meta, appID, nodeGroupID, packet)
-	for retry := 0; retry < 1 && isClosedConnErr(err); retry++ {
-		// If the cached tunnel conn was closed by network flaps, evict it and retry.
-		log.Printf("Write packet failed with closed connection, evicting conn and retrying: %v", err)
-		t.evictConn(nodeGroupID, conn)
-		t.startReconnect(nodeGroupID)
-		retryConn, retryErr := t.getConn(nodeGroupID)
-		if retryErr != nil {
-			if errors.Is(retryErr, context.DeadlineExceeded) {
+		err = conn.WritePacket(meta, appID, packet)
+		if !isClosedConnErr(err) {
+			if isAuthTimeoutErr(err) {
+				log.Printf("Drop packet after conntrack authentication timed out: %v", err)
 				return nil
 			}
-			if isClosedConnErr(retryErr) {
-				err = retryErr
-				continue
-			}
-			return retryErr
+			return err
 		}
-		conn = retryConn
-		err = conn.WritePacket(meta, appID, nodeGroupID, packet)
-	}
-	if isAuthTimeoutErr(err) {
-		log.Printf("Drop packet after conntrack authentication timed out: %v", err)
-		return nil
-	}
-	if isClosedConnErr(err) {
-		log.Printf("Drop packet while l3-tunnel reconnect remains unavailable: %v", err)
 		t.evictConn(nodeGroupID, conn)
 		t.startReconnect(nodeGroupID)
-		return nil
 	}
-	return err
+	return nil
 }
 
 func isClosedConnErr(err error) bool {
@@ -181,9 +151,7 @@ func isClosedConnErr(err error) bool {
 	return strings.Contains(err.Error(), "use of closed network connection")
 }
 
-func isAuthTimeoutErr(err error) bool {
-	return errors.Is(err, errL3TunnelAuthTimeout)
-}
+func isAuthTimeoutErr(err error) bool { return errors.Is(err, errL3TunnelAuthTimeout) }
 
 func buildPacketMeta(packet header.IPv4) (packetMeta, error) {
 	if !packet.IsValid(len(packet)) || packet.FragmentOffset() != 0 {
@@ -213,66 +181,14 @@ func buildPacketMeta(packet header.IPv4) (packetMeta, error) {
 			return packetMeta{}, errInvalidPacketLength
 		}
 	default:
-		return packetMeta{}, fmt.Errorf("protocol %d: %w", packet.TransportProtocol(), policy.ErrResourceNotFound)
+		return packetMeta{}, fmt.Errorf("protocol %d: %w", packet.TransportProtocol(), ErrResourceNotFound)
 	}
 
 	return packetMeta{
-		atype:   4,
 		proto:   int(packet.TransportProtocol()),
-		srcIP:   net.IP(packet.SourceAddressSlice()),
-		dstIP:   net.IP(packet.DestinationAddressSlice()),
+		srcIP:   [4]byte(packet.SourceAddressSlice()),
+		dstIP:   [4]byte(packet.DestinationAddressSlice()),
 		srcPort: srcPort,
 		dstPort: dstPort,
 	}, nil
-}
-
-func logPacket(direction string, packet []byte) {
-	if !log.DebugEnabled() {
-		return
-	}
-	if len(packet) == 0 {
-		log.DebugPrintf("l3-tunnel %s packet len=0", direction)
-		return
-	}
-
-	version := header.IPVersion(packet)
-	switch version {
-	case header.IPv4Version:
-		ipHeader := header.IPv4(packet)
-		if !ipHeader.IsValid(len(ipHeader)) {
-			log.DebugPrintf("l3-tunnel %s ipv4 invalid len=%d", direction, len(packet))
-			return
-		}
-		src, dst := net.IP(ipHeader.SourceAddressSlice()), net.IP(ipHeader.DestinationAddressSlice())
-		switch ipHeader.TransportProtocol() {
-		case header.TCPProtocolNumber:
-			payload := ipHeader.Payload()
-			if len(payload) < header.TCPMinimumSize {
-				log.DebugPrintf("l3-tunnel %s tcp %s -> %s len=%d invalid", direction, src, dst, len(packet))
-				return
-			}
-			tcpHeader := header.TCP(payload)
-			log.DebugPrintf("l3-tunnel %s tcp %s:%d -> %s:%d len=%d", direction, src, tcpHeader.SourcePort(), dst, tcpHeader.DestinationPort(), len(packet))
-		case header.UDPProtocolNumber:
-			payload := ipHeader.Payload()
-			if len(payload) < header.UDPMinimumSize {
-				log.DebugPrintf("l3-tunnel %s udp %s -> %s len=%d invalid", direction, src, dst, len(packet))
-				return
-			}
-			udpHeader := header.UDP(payload)
-			if int(udpHeader.Length()) > len(udpHeader) {
-				log.DebugPrintf("l3-tunnel %s udp %s -> %s len=%d invalid", direction, src, dst, len(packet))
-				return
-			}
-			log.DebugPrintf("l3-tunnel %s udp %s:%d -> %s:%d len=%d", direction, src, udpHeader.SourcePort(), dst, udpHeader.DestinationPort(), len(packet))
-		case header.ICMPv4ProtocolNumber:
-			log.DebugPrintf("l3-tunnel %s icmp %s -> %s len=%d", direction, src, dst, len(packet))
-		default:
-			log.DebugPrintf("l3-tunnel %s proto %d %s -> %s len=%d", direction, ipHeader.TransportProtocol(), src, dst, len(packet))
-		}
-	case header.IPv6Version:
-		log.DebugPrintf("l3-tunnel %s ipv6 len=%d", direction, len(packet))
-	default:
-		log.DebugPrintf("l3-tunnel %s ipver %d len=%d", direction, version, len(packet))
-	}
 }

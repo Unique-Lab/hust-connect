@@ -181,11 +181,7 @@ func gnomeKey(key string) (schema, name string) {
 
 func (b gnomeProxy) Read(ctx context.Context, key string) (value, error) {
 	schema, name := gnomeKey(key)
-	args := []string{"-c", b.script}
-	if b.script == gnomeReadJS {
-		args = append(args, "--")
-	}
-	text, err := linuxProxyCommand(ctx, b.command, append(args, schema, name)...)
+	text, err := linuxProxyCommand(ctx, b.command, "-c", b.script, schema, name)
 	if err != nil {
 		return value{}, fmt.Errorf("read GNOME %s with gjs or Python 3 with PyGObject: %w", key, err)
 	}

@@ -20,8 +20,7 @@ import (
 	"github.com/HIkaede/hust-connect/internal/core/atrust"
 	"github.com/HIkaede/hust-connect/internal/core/atrust/auth"
 	"github.com/HIkaede/hust-connect/internal/core/authchallenge"
-	"github.com/HIkaede/hust-connect/internal/core/routing"
-	"github.com/HIkaede/hust-connect/internal/core/stack/gvisor"
+	"github.com/HIkaede/hust-connect/internal/core/log"
 )
 
 type Options struct {
@@ -44,9 +43,9 @@ type Connection struct {
 	lifecycle context.Context
 	cancel    context.CancelCauseFunc
 	closeOnce sync.Once
-	vpn       *atrust.Client
-	stack     *gvisor.Stack
-	router    *routing.Router
+	control   *atrust.Control
+	stack     *nodeStack
+	router    *Router
 	tunReady  bool
 }
 
@@ -74,13 +73,13 @@ func Connect(ctx context.Context, options Options) (*Connection, error) {
 			return underlay.DialContext(ctx, network, options.PublicDNS.String())
 		}}
 	}
-	vpn := atrust.NewClient(atrust.ClientOptions{
+	control := atrust.NewControl(atrust.ControlOptions{
 		Context:          ctx,
 		UnderlayDialer:   underlay,
 		RootCAs:          options.RootCAs,
 		TunnelServerName: options.TunnelServerName,
 	})
-	if _, err := vpn.SetupContext(ctx, atrust.SetupOptions{
+	resources, setup, err := control.SetupContext(ctx, atrust.SetupOptions{
 		ServerAddress:            host,
 		ServerPort:               port,
 		LoginMethod:              options.LoginMethod,
@@ -89,43 +88,60 @@ func Connect(ctx context.Context, options Options) (*Connection, error) {
 		ChallengeHandler:         options.ChallengeHandler,
 		SessionRefreshInterval:   30 * time.Minute,
 		SaveClientData:           options.SaveClientData,
-	}); err != nil {
-		vpn.Close()
+	})
+	if err != nil {
+		control.Close()
 		return nil, fmt.Errorf("set up aTrust session: %w", err)
 	}
 
-	vpnStack, err := gvisor.NewStack(vpn)
+	snapshot := compileSessionPolicy(resources)
+	transport := atrust.NewDataPlane(setup)
+	vpnStack, err := newNodeStack(transport, snapshot)
 	if err != nil {
-		vpn.Close()
+		cause := context.Cause(control.Context())
+		transport.Close()
+		control.Close()
+		if cause != nil {
+			return nil, cause
+		}
 		return nil, fmt.Errorf("set up gVisor stack: %w", err)
 	}
 
-	domainResources, _ := vpn.DomainResources()
-	servers, _ := vpn.DNSServers()
-	index := vpn.ResourceIndex()
-
-	lifecycle, cancel := context.WithCancelCause(vpn.Context())
+	lifecycle, cancel := context.WithCancelCause(control.Context())
 	c := &Connection{
 		lifecycle: lifecycle,
 		cancel:    cancel,
-		vpn:       vpn,
+		control:   control,
 		stack:     vpnStack,
-		router:    routing.NewWithUnderlay(vpnStack, servers, domainResources, index, underlay.DialContext, resolver),
+		router:    newSessionRouter(vpnStack, snapshot, underlay.DialContext, resolver),
 		tunReady:  resolver != nil,
 	}
 	go func() {
 		select {
 		case <-lifecycle.Done():
 		case <-vpnStack.Done():
-			cancel(fmt.Errorf("read aTrust packets: %w", vpnStack.Err()))
+			cause := context.Cause(control.Context())
+			if cause == nil {
+				cause = fmt.Errorf("read aTrust packets: %w", vpnStack.Err())
+			}
+			cancel(cause)
 		}
 		_ = c.Close()
 	}()
+	if err := c.Err(); err != nil {
+		_ = c.Close()
+		return nil, err
+	}
 	return c, nil
 }
 
 // DialContext applies the current gateway's resource and DNS policy.
 func (c *Connection) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	ctx = log.StartRouteTrace(ctx, "proxy", c.router.policy.generation)
+	return c.dialContext(ctx, network, address, false)
+}
+
+func (c *Connection) dialContext(ctx context.Context, network, address string, allowDeniedFallback bool) (net.Conn, error) {
 	if err := context.Cause(c.lifecycle); err != nil {
 		return nil, err
 	}
@@ -133,7 +149,7 @@ func (c *Connection) DialContext(ctx context.Context, network, address string) (
 	defer cancel()
 	stop := context.AfterFunc(c.lifecycle, cancel)
 	defer stop()
-	return c.router.DialContext(dialCtx, network, address)
+	return c.router.dialContext(dialCtx, network, address, allowDeniedFallback)
 }
 
 // Done is closed when the session, packet reader, or caller ends the connection.
@@ -150,8 +166,8 @@ func (c *Connection) Close() error {
 	c.closeOnce.Do(func() {
 		c.cancel(context.Canceled)
 		c.router.Close()
-		c.vpn.Close()
 		c.stack.Close()
+		c.control.Close()
 	})
 	return nil
 }

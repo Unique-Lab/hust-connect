@@ -8,9 +8,7 @@ require (
 )
 
 require (
-	github.com/boombuler/barcode v1.1.0 // indirect
 	github.com/google/btree v1.1.3 // indirect
-	github.com/pquerna/otp v1.5.0 // indirect
 	github.com/things-go/go-socks5 v0.1.4 // indirect
 	golang.org/x/exp v0.0.0-20260508232706-74f9aab9d74a // indirect
 	golang.org/x/mobile v0.0.0-20261202152028-1141fba19917 // indirect

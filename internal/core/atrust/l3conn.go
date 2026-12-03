@@ -6,38 +6,33 @@
 package atrust
 
 import (
+	"errors"
 	"io"
 	"net"
+	"slices"
 	"sync"
 )
 
 type L3Conn struct {
-	l3Tunnel    *L3Tunnel
-	writePacket func([]byte) error
-	recvLock    sync.Mutex
-	closeCh     chan struct{}
-	closeOnce   sync.Once
+	l3Tunnel      *DataPlane
+	lookupL3Route func(net.IP, string, int) (L3Route, bool)
+	writePacket   func([]byte) error
+	closeCh       chan struct{}
+	closeOnce     sync.Once
 }
 
-// try best to read, if return err!=nil, please panic
-func (c *L3Conn) Read(p []byte) (n int, err error) {
-	c.recvLock.Lock()
-	defer c.recvLock.Unlock()
+// ReadPacket transfers ownership of the next complete IP packet.
+func (c *L3Conn) ReadPacket() ([]byte, error) {
 	select {
-	case data := <-c.l3Tunnel.dataChan:
-		if len(p) < len(data) {
-			return 0, io.ErrShortBuffer
-		}
-		n = copy(p, data)
-		return n, nil
+	case packet := <-c.l3Tunnel.dataChan:
+		return packet, nil
 	case <-c.closeCh:
-		return 0, net.ErrClosed
+		return nil, net.ErrClosed
 	case <-c.l3Tunnel.closeCh:
-		return 0, io.EOF
+		return nil, io.EOF
 	}
 }
 
-// try best to write, if return err!=nil, please panic
 func (c *L3Conn) Write(p []byte) (n int, err error) {
 	select {
 	case <-c.closeCh:
@@ -50,7 +45,7 @@ func (c *L3Conn) Write(p []byte) (n int, err error) {
 	if c.writePacket != nil {
 		err = c.writePacket(p)
 	} else {
-		err = c.l3Tunnel.processIPV4(p)
+		err = c.processIPV4(p)
 	}
 	return n, err
 }
@@ -60,11 +55,31 @@ func (c *L3Conn) Close() error {
 	return nil
 }
 
-func (t *L3Tunnel) NewL3Conn() (io.ReadWriteCloser, error) {
-	conn := &L3Conn{
-		l3Tunnel: t,
-		closeCh:  make(chan struct{}),
+// AttachIPUpdates synchronizes the consumer with the active VIP and then
+// registers it for future updates, serialized with gateway VIP refreshes.
+func (c *L3Conn) AttachIPUpdates(handler func(net.IP) error) error {
+	tunnel := c.l3Tunnel
+	tunnel.vipMu.Lock()
+	defer tunnel.vipMu.Unlock()
+	select {
+	case <-tunnel.closeCh:
+		return net.ErrClosed
+	default:
 	}
+	if tunnel.vip == nil {
+		return errors.New("IP not available")
+	}
+	if err := handler(slices.Clone(tunnel.vip)); err != nil {
+		return err
+	}
+	tunnel.applyVIP = handler
+	return nil
+}
 
-	return conn, nil
+func (t *DataPlane) NewL3Conn(lookup func(net.IP, string, int) (L3Route, bool)) *L3Conn {
+	return &L3Conn{
+		l3Tunnel:      t,
+		lookupL3Route: lookup,
+		closeCh:       make(chan struct{}),
+	}
 }

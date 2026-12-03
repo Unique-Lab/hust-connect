@@ -11,6 +11,7 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"net/netip"
 	"strconv"
@@ -18,21 +19,18 @@ import (
 	"sync"
 	"time"
 
-	"github.com/HIkaede/hust-connect/internal/core/log"
-	"github.com/HIkaede/hust-connect/internal/core/ping"
+	"log"
 )
 
 const (
-	pingNum          = 3
-	nodeProbeTimeout = time.Second
+	nodeProbeAttempts = 3
+	nodeProbeTimeout  = time.Second
 )
 
 type NodeGroup struct {
 	WAN []string
 	LAN []string
 }
-
-type nodeGroupsProbeFunc func(map[string][]string) map[string]string
 
 // NodeProbeError summarizes unusable endpoints without exposing addresses or raw errors.
 type NodeProbeError struct {
@@ -58,7 +56,7 @@ func (e *NodeProbeError) record(err error) {
 	var name x509.HostnameError
 	var trust x509.UnknownAuthorityError
 	var invalid x509.CertificateInvalidError
-	var handshake *ping.TLSError
+	var handshake *tlsHandshakeError
 	switch {
 	case err == nil:
 	case errors.As(err, &name):
@@ -78,7 +76,7 @@ func (e *NodeProbeError) record(err error) {
 	}
 }
 
-func getBestNodes(ctx context.Context, nodeGroups map[string]NodeGroup, dialContext DialContextFunc, tlsConfig *tls.Config) (map[string]string, *NodeProbeError) {
+func getBestNodes(ctx context.Context, nodeGroups map[string]NodeGroup, dialContext UnderlayDialer, tlsConfig *tls.Config) (map[string]string, *NodeProbeError) {
 	var failures NodeProbeError
 	nodes := selectBestNodes(nodeGroups, func(nodeGroups map[string][]string) map[string]string {
 		return getBestReachableNodes(ctx, nodeGroups, dialContext, tlsConfig, &failures)
@@ -86,7 +84,7 @@ func getBestNodes(ctx context.Context, nodeGroups map[string]NodeGroup, dialCont
 	return nodes, &failures
 }
 
-func selectBestNodes(nodeGroups map[string]NodeGroup, probe nodeGroupsProbeFunc) map[string]string {
+func selectBestNodes(nodeGroups map[string]NodeGroup, probe func(map[string][]string) map[string]string) map[string]string {
 	wanNodeGroups := make(map[string][]string, len(nodeGroups))
 	for group, nodes := range nodeGroups {
 		wanNodeGroups[group] = nodes.WAN
@@ -109,7 +107,7 @@ func selectBestNodes(nodeGroups map[string]NodeGroup, probe nodeGroupsProbeFunc)
 	return bestNodes
 }
 
-func getBestReachableNodes(ctx context.Context, nodeGroups map[string][]string, dialContext DialContextFunc, tlsConfig *tls.Config, failures *NodeProbeError) map[string]string {
+func getBestReachableNodes(ctx context.Context, nodeGroups map[string][]string, dialContext UnderlayDialer, tlsConfig *tls.Config, failures *NodeProbeError) map[string]string {
 	type groupProbe struct {
 		group string
 		nodes []string
@@ -154,8 +152,8 @@ func getBestReachableNodes(ctx context.Context, nodeGroups map[string][]string, 
 	return bestNodes
 }
 
-func probeNodeGroup(ctx context.Context, nodes []string, dial DialContextFunc, tlsConfig *tls.Config) (string, time.Duration, NodeProbeError) {
-	results := make([]ping.Result, len(nodes))
+func probeNodeGroup(ctx context.Context, nodes []string, dial UnderlayDialer, tlsConfig *tls.Config) (string, time.Duration, NodeProbeError) {
+	results := make([]nodeProbeResult, len(nodes))
 	var workers sync.WaitGroup
 	for i, address := range nodes {
 		host, portText, err := net.SplitHostPort(address)
@@ -164,13 +162,7 @@ func probeNodeGroup(ctx context.Context, nodes []string, dial DialContextFunc, t
 			continue
 		}
 		workers.Go(func() {
-			results[i] = ping.Probe(ctx, ping.Target{
-				Host:     host,
-				Port:     int(port),
-				Count:    pingNum,
-				Interval: 500 * time.Millisecond,
-				Timeout:  nodeProbeTimeout,
-			}, dial, tlsConfig)
+			results[i] = probeNode(ctx, address, dial, tlsConfig)
 		})
 	}
 	workers.Wait()
@@ -210,7 +202,7 @@ func normalizeNodeAddress(address string) (string, bool) {
 	return net.JoinHostPort(host, strconv.FormatUint(portNumber, 10)), true
 }
 
-func nodeProbeScore(result ping.Result) (time.Duration, bool) {
+func nodeProbeScore(result nodeProbeResult) (time.Duration, bool) {
 	if result.SuccessCounter == 0 {
 		return 0, false
 	}
@@ -218,27 +210,46 @@ func nodeProbeScore(result ping.Result) (time.Duration, bool) {
 	return mean + time.Duration(result.Counter-result.SuccessCounter)*nodeProbeTimeout, true
 }
 
-func (c *Client) updateBestNodes(ctx context.Context, interval time.Duration) {
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
+type nodeSnapshot struct {
+	major     string
+	addresses map[string]string
+}
 
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-		}
-
-		bestNodes, _ := getBestNodes(ctx, c.NodeGroups, c.underlayDialer.DialContext, c.tunnelTLSConfig())
-		c.BestNodesRWMutex.Lock()
-		c.BestNodes = bestNodes
-		c.BestNodesRWMutex.Unlock()
-
-		c.l3TunnelMu.Lock()
-		tunnel := c.l3Tunnel
-		c.l3TunnelMu.Unlock()
-		if tunnel != nil {
-			tunnel.evictStaleConns(bestNodes, c.MajorNodeGroup)
-		}
+func (n nodeSnapshot) nodeForGroup(group string) string {
+	if addr := n.addresses[group]; addr != "" {
+		return addr
 	}
+	return n.addresses[n.major]
+}
+
+func (c *Control) publishNodes(nodes nodeSnapshot) {
+	nodes.addresses = maps.Clone(nodes.addresses)
+	c.snapshotMu.Lock()
+	c.current.nodes = nodes
+	c.snapshotMu.Unlock()
+	select {
+	case c.nodesChanged <- struct{}{}:
+	default:
+	}
+}
+
+func (c *Control) startNodeRefresh(catalog nodeCatalog, config *tls.Config, interval time.Duration) {
+	c.nodesDone = make(chan struct{})
+	go func() {
+		defer close(c.nodesDone)
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-c.Context().Done():
+				return
+			case <-ticker.C:
+			}
+			nodes, _ := getBestNodes(c.Context(), catalog.groups, c.underlayDialer, config)
+			if c.Context().Err() != nil {
+				return
+			}
+			c.publishNodes(nodeSnapshot{major: catalog.major, addresses: nodes})
+		}
+	}()
 }

@@ -8,63 +8,39 @@ package atrust
 import (
 	"context"
 	"crypto/tls"
-	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net"
 	"time"
 
-	"github.com/HIkaede/hust-connect/internal/core/atrust/auth"
-	"github.com/HIkaede/hust-connect/internal/core/log"
+	"log"
 )
 
-func parseIPAuthResponse(data []byte) error {
-	var response authResponseSID
-	if err := json.Unmarshal(data, &response); err != nil {
-		return fmt.Errorf("failed to parse IP tunnel auth response: %w", err)
-	}
-	if response.Code != 0 {
-		if response.Code == 10000004 || response.Code == 75500002 {
-			return fmt.Errorf("IP tunnel authentication (code %d): %w", response.Code, auth.ErrSessionInvalid)
-		}
-		return fmt.Errorf("IP tunnel authentication failed (code %d): %s", response.Code, response.Message)
-	}
-	return nil
-}
-
-func parseIPv4VIPResponse(data []byte) (net.IP, error) {
-	if len(data) != 6 {
-		return nil, fmt.Errorf("unexpected IPv4 VIP response length: %d", len(data))
-	}
-	if data[1] != 0x01 {
-		return nil, fmt.Errorf("unexpected IPv4 VIP response: %x", data)
-	}
-	return net.IPv4(data[2], data[3], data[4], data[5]), nil
-}
-
-func readIPTunnelResponses(reader io.Reader) (net.IP, error) {
-	method := make([]byte, 2)
-	if _, err := io.ReadFull(reader, method); err != nil {
+func readL3SessionReply(reader io.Reader, ipv4Only bool) ([]net.IP, error) {
+	var method [2]byte
+	if _, err := io.ReadFull(reader, method[:]); err != nil {
 		return nil, err
 	}
 	if method[0] != 0x05 || method[1] != 0xD0 {
-		return nil, fmt.Errorf("unexpected IP tunnel auth method response: %x", method)
+		return nil, fmt.Errorf("unexpected L3 tunnel auth method response: %x", method)
 	}
 
-	authHeader := make([]byte, 4)
-	if _, err := io.ReadFull(reader, authHeader); err != nil {
+	var authHeader [2]byte
+	if _, err := io.ReadFull(reader, authHeader[:]); err != nil {
 		return nil, err
 	}
 	if authHeader[0] != 0x53 {
-		return nil, fmt.Errorf("unexpected IP tunnel auth response version: 0x%02x", authHeader[0])
+		return nil, fmt.Errorf("unexpected L3 tunnel auth response version: 0x%02x", authHeader[0])
 	}
-	authLength := int(binary.BigEndian.Uint16(authHeader[2:4]))
-	authPayload := make([]byte, authLength)
-	if _, err := io.ReadFull(reader, authPayload); err != nil {
+	authPayload, err := readSizedPayload(reader)
+	if err != nil {
 		return nil, err
 	}
-	authErr := parseIPAuthResponse(authPayload)
+	var authErr error
+	if ipv4Only || len(authPayload) != 0 {
+		authErr = parseTunnelAuthResponse("IP", authPayload)
+	}
 	if authHeader[1] != 0 {
 		if authErr != nil {
 			return nil, fmt.Errorf("IP tunnel authentication status %d: %w", authHeader[1], authErr)
@@ -83,66 +59,65 @@ func readIPTunnelResponses(reader io.Reader) (net.IP, error) {
 	if err != nil {
 		return nil, err
 	}
-	if vipLength != 6 {
+	if ipv4Only && vipLength != 6 {
 		return nil, fmt.Errorf("unexpected non-IPv4 VIP response")
 	}
 	vipData := make([]byte, vipLength)
 	if _, err := io.ReadFull(reader, vipData); err != nil {
 		return nil, err
 	}
-	return net.IPv4(vipData[0], vipData[1], vipData[2], vipData[3]), nil
+	return parseVirtualIPData(vipData), nil
 }
 
-func (c *Client) getIP(parent context.Context) error {
-	addr := c.BestNodes[c.MajorNodeGroup]
+func initialVIP(parent context.Context, dialer UnderlayDialer, config *tls.Config, nodes nodeSnapshot, sid string) (net.IP, error) {
+	addr := nodes.nodeForGroup(nodes.major)
 	if addr == "" {
-		for _, node := range c.BestNodes {
+		for _, node := range nodes.addresses {
 			addr = node
 			break
 		}
 	}
 	if addr == "" {
-		return fmt.Errorf("no reachable node for ip request")
-	}
-
-	if parent == nil {
-		parent = context.Background()
+		return nil, fmt.Errorf("no reachable node for ip request")
 	}
 	ctx, cancel := context.WithTimeout(parent, 10*time.Second)
 	defer cancel()
-	conn, err := dialTLSContext(ctx, c.underlayDialer, "tcp", addr, c.tunnelTLSConfig())
+	conn, err := dialTLSContext(ctx, dialer, "tcp", addr, config)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	defer func(conn *tls.Conn) {
-		_ = conn.Close()
-	}(conn)
+	defer conn.Close()
 
-	stopCancel := context.AfterFunc(ctx, func() { _ = conn.Close() })
-	defer stopCancel()
+	var vip net.IP
+	err = withHandshakeDeadline(ctx, conn, func() error {
+		ips, err := exchangeL3Session(conn, conn, sid, true)
+		if err == nil {
+			vip = ips[0]
+		}
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	log.Printf("Received IP: %s", vip)
+	return vip, nil
+}
 
-	sid, err := c.sessionSID()
-	if err != nil {
-		return err
+func exchangeL3Session(writer io.Writer, reader io.Reader, sid string, ipv4Only bool) ([]net.IP, error) {
+	if err := writeL3SessionRequest(writer, sid); err != nil {
+		return nil, err
 	}
-	authPayload, err := json.Marshal(authRequestSID{Sid: sid.sid})
-	if err != nil {
-		return fmt.Errorf("failed to marshal IP tunnel auth request: %w", err)
-	}
-	msg := wrapAuthReqData(authPayload, 1)
-	if _, err := conn.Write(msg); err != nil {
-		return err
-	}
+	return readL3SessionReply(reader, ipv4Only)
+}
 
-	deadline, _ := ctx.Deadline()
-	if err := conn.SetReadDeadline(deadline); err != nil {
-		return err
-	}
-	ip, err := readIPTunnelResponses(conn)
+func writeL3SessionRequest(w io.Writer, sid string) error {
+	payload, err := json.Marshal(authRequestSID{Sid: sid})
 	if err != nil {
 		return err
 	}
-	c.setIP(ip)
-	log.Printf("Received IP: %s", ip.String())
-	return nil
+	message, err := appendSizedPayload([]byte{l3Version, 0x01, 0xD0, 0x53, 0x00}, payload)
+	if err != nil {
+		return err
+	}
+	return writeHandshake(w, append(message, 0x05, 0x04, 0x00, 0x01, 0, 0, 0, 0, 0, 0))
 }

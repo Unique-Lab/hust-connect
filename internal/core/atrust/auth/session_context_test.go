@@ -27,13 +27,9 @@ func TestNewSessionContextCancelsRequest(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	session := NewSessionContext(ctx, "vpn.example", nil, nil)
 	session.client.Transport = blockingRoundTripper{}
-	req, err := http.NewRequest(http.MethodGet, "https://example.invalid", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
 	done := make(chan error, 1)
 	go func() {
-		_, err := session.request(req)
+		_, err := session.ServerVersionInfo()
 		done <- err
 	}()
 	cancel()
@@ -60,19 +56,18 @@ func TestRequestKeepsBodyReadableAfterReturn(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = io.WriteString(w, head)
 		w.(http.Flusher).Flush()
-		<-release // the body is still in flight when request() returns
+		<-release // the body is still in flight when Do returns
 		_, _ = io.WriteString(w, tail)
 	}))
 	defer server.Close()
 
 	session := newTLSTestSession(server)
-	req, err := http.NewRequestWithContext(
-		context.Background(), http.MethodGet, session.baseURL+"/passport/v1/public/authConfig", nil)
+	req, err := session.controlRequest(session.ctx, http.MethodGet, "/passport/v1/public/authConfig", nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	resp, err := session.request(req)
+	resp, err := session.client.Do(req)
 	if err != nil {
 		t.Fatalf("request: %v", err)
 	}

@@ -17,7 +17,8 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"sort"
+	"maps"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -113,7 +114,7 @@ func sangforMITMSignature(data antiMITMAttackData) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return sangforHMAC(key, []byte(origin)), nil
+	return Signature(key, []byte(origin)), nil
 }
 
 func sangforSignatureKey(data antiMITMAttackData) []byte {
@@ -127,13 +128,14 @@ func sangforSignatureKey(data antiMITMAttackData) []byte {
 	return key
 }
 
-func sangforHMAC(key, message []byte) string {
+// Signature computes the uppercase digest used by the aTrust request and response signatures.
+func Signature(key, message []byte) string {
 	mac := hmac.New(sha256.New, key)
 	_, _ = mac.Write(message)
 	return strings.ToUpper(hex.EncodeToString(mac.Sum(nil)))
 }
 
-func sangforNonce() (string, error) {
+func sangforNonce() string {
 	sangforNonceGenerator.Lock()
 	defer sangforNonceGenerator.Unlock()
 
@@ -144,7 +146,7 @@ func sangforNonce() (string, error) {
 		}
 	}
 	nonce := sangforNonceBytes(&sangforNonceGenerator.state, 32)
-	return strings.ToUpper(hex.EncodeToString(nonce)), nil
+	return strings.ToUpper(hex.EncodeToString(nonce))
 }
 
 func sangforNonceBytes(state *uint64, size int) []byte {
@@ -175,11 +177,7 @@ func sangforOriginSignatureData(raw []byte) (string, error) {
 
 	fields := make(map[string]string)
 	collectSangforSignatureFields(value, fields)
-	keys := make([]string, 0, len(fields))
-	for key := range fields {
-		keys = append(keys, key)
-	}
-	sort.Strings(keys)
+	keys := slices.Sorted(maps.Keys(fields))
 	parts := make([]string, 0, len(keys))
 	for _, key := range keys {
 		parts = append(parts, key+":"+fields[key])

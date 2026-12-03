@@ -24,12 +24,12 @@ func TestAuthenticationTLSRequiresTrustedCertificate(t *testing.T) {
 	}))
 	defer server.Close()
 
-	untrusted := NewSession(strings.TrimPrefix(server.URL, "https://"), nil)
-	if _, err := untrusted.accessCheck(); err == nil {
+	untrusted := newDefaultTestSession(strings.TrimPrefix(server.URL, "https://"))
+	if _, err := untrusted.requestStep(authStep{Service: "auth/accessCheck"}, false); err == nil {
 		t.Fatal("authentication accepted an untrusted server")
 	}
 	session := newTLSTestSession(server)
-	if _, err := session.accessCheck(); err != nil {
+	if _, err := session.requestStep(authStep{Service: "auth/accessCheck"}, false); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -119,13 +119,13 @@ func TestPerformAntiMITMRequest(t *testing.T) {
 			t.Fatalf("unexpected anti-MITM body encoding: %q", requestBody)
 		}
 		body := []byte(fmt.Sprintf(`{"code":0,"data":{"nonce":%q,"antiMITMEnable":1}}`, request.Nonce))
-		w.Header().Set("X-Response-Sig", sangforHMAC(sangforSignatureKey(data), body))
+		w.Header().Set("X-Response-Sig", Signature(sangforSignatureKey(data), body))
 		_, _ = w.Write(body)
 	}))
 	defer server.Close()
 
 	session := newTLSTestSession(server)
-	if err := session.performAntiMITMRequest(data, "csrf-token"); err != nil {
+	if err := session.performAntiMITMRequestContext(t.Context(), data, "csrf-token"); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -149,7 +149,7 @@ func TestPerformAntiMITMRequestRejectsResponseSignature(t *testing.T) {
 	defer server.Close()
 
 	session := newTLSTestSession(server)
-	if err := session.performAntiMITMRequest(data, ""); err == nil || !strings.Contains(err.Error(), "response signature mismatch") {
+	if err := session.performAntiMITMRequestContext(t.Context(), data, ""); err == nil || !strings.Contains(err.Error(), "response signature mismatch") {
 		t.Fatalf("expected response signature mismatch, got %v", err)
 	}
 }
@@ -163,7 +163,7 @@ func TestAuthConfigAcceptsMatchingAntiMITMCertificate(t *testing.T) {
 	encodedCertificate = base64.StdEncoding.EncodeToString(server.Certificate().Raw)
 
 	session := newTLSTestSession(server)
-	if _, _, err := session.authConfig(false, true); err != nil {
+	if _, _, err := session.authConfig(session.ctx, authDiscovery); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -181,7 +181,7 @@ func TestAuthConfigReportsButDoesNotPropagateSecondStageFailure(t *testing.T) {
 	encodedCertificate = base64.StdEncoding.EncodeToString(server.Certificate().Raw)
 
 	session := newTLSTestSession(server)
-	if _, _, err := session.authConfig(false, true); err != nil {
+	if _, _, err := session.authConfig(session.ctx, authDiscovery); err != nil {
 		t.Fatalf("official authentication caller does not propagate the check result: %v", err)
 	}
 }
@@ -195,7 +195,7 @@ func TestAuthConfigReportsButDoesNotPropagateMismatchedAntiMITMCertificate(t *te
 	defer server.Close()
 
 	session := newTLSTestSession(server)
-	if _, _, err := session.authConfig(false, true); err != nil {
+	if _, _, err := session.authConfig(session.ctx, authDiscovery); err != nil {
 		t.Fatalf("official authentication caller does not propagate the check result: %v", err)
 	}
 }
@@ -209,7 +209,7 @@ func TestAuthConfigDoesNotParseAdvertisedSM2Certificate(t *testing.T) {
 	encodedCertificate = base64.StdEncoding.EncodeToString(server.Certificate().Raw)
 
 	session := newTLSTestSession(server)
-	if _, _, err := session.authConfig(false, true); err != nil {
+	if _, _, err := session.authConfig(session.ctx, authDiscovery); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -221,7 +221,7 @@ func TestAuthConfigIgnoresUnknownAntiMITMEnableValue(t *testing.T) {
 	defer server.Close()
 
 	session := newTLSTestSession(server)
-	if _, _, err := session.authConfig(false, true); err != nil {
+	if _, _, err := session.authConfig(session.ctx, authDiscovery); err != nil {
 		t.Fatal(err)
 	}
 }

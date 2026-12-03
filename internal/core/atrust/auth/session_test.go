@@ -37,7 +37,7 @@ func TestLoginReturnsRefreshedCookiesForExistingSession(t *testing.T) {
 
 	host := strings.TrimPrefix(server.URL, "https://")
 	session := newTLSTestSession(server)
-	result, err := session.Login(HTTPSOauth2Login{Domain: "mock"}, LoginOptions{
+	result, err := session.Login(func([]AuthInfo) (string, error) { return "mock", nil }, LoginOptions{
 		ChallengeHandler: authchallenge.HandlerFuncs{
 			ExternalLogin: func(authchallenge.ExternalLoginChallenge) (authchallenge.ExternalLoginResponse, error) {
 				t.Fatal("valid session prompted for browser login")
@@ -74,25 +74,26 @@ func TestLoginReturnsRefreshedCookiesForExistingSession(t *testing.T) {
 	}
 }
 
-func TestAuthInfoPreservesAuthIDAndSubType(t *testing.T) {
+func TestAuthConfigReadsOAuthMethodWithExtraFields(t *testing.T) {
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/passport/v1/public/authConfig" {
 			http.NotFound(w, r)
 			return
 		}
-		fmt.Fprint(w, `{"code":0,"data":{"isLogin":1,"authServerInfoList":[{"loginDomain":"local","authId":"1","authType":"auth/psw","subType":"default","authName":"Local Password Auth","loginUrl":""}]}}`)
+		fmt.Fprint(w, `{"code":0,"data":{"isLogin":1,"authServerInfoList":[{"loginDomain":"cas","authId":"1","authType":"auth/httpsOauth2","subType":"default","authName":"CAS","loginUrl":"https://idp.example/login"}]}}`)
 	}))
 	defer server.Close()
 
-	list, err := newTLSTestSession(server).GetAuthInfoList()
+	session := newTLSTestSession(server)
+	_, list, err := session.authConfig(session.ctx, authDiscovery)
 	if err != nil {
-		t.Fatalf("GetAuthInfoList() error = %v", err)
+		t.Fatalf("authConfig() error = %v", err)
 	}
 	if len(list) != 1 {
 		t.Fatalf("auth info entries = %d, want 1", len(list))
 	}
-	if list[0].AuthID != "1" || list[0].SubType != "default" {
-		t.Fatalf("auth info = %+v, want authId=1 subType=default", list[0])
+	if want := (AuthInfo{LoginDomain: "cas", AuthType: "auth/httpsOauth2", LoginURL: "https://idp.example/login"}); list[0] != want {
+		t.Fatalf("auth info = %+v, want %+v", list[0], want)
 	}
 }
 
@@ -115,7 +116,7 @@ func TestLoginRetriesExpiredSavedSessionWithoutCookies(t *testing.T) {
 	defer server.Close()
 	session := newTLSTestSession(server)
 	canceled := errors.New("mock user canceled")
-	_, err := session.Login(HTTPSOauth2Login{Domain: "mock"}, LoginOptions{
+	_, err := session.Login(func([]AuthInfo) (string, error) { return "mock", nil }, LoginOptions{
 		Cookies: []Cookie{{Host: session.baseHost, Scheme: "https", Name: "sid", Value: "expired-mock-sid"}},
 		ChallengeHandler: authchallenge.HandlerFuncs{
 			ExternalLogin: func(challenge authchallenge.ExternalLoginChallenge) (authchallenge.ExternalLoginResponse, error) {
@@ -171,7 +172,7 @@ func TestRestoreClassifiesOnlineInfoBeforePrompt(t *testing.T) {
 			defer server.Close()
 			s := newTLSTestSession(server)
 			promptErr := errors.New("end of mock login")
-			_, err := s.Login(HTTPSOauth2Login{Domain: "mock"}, LoginOptions{
+			_, err := s.Login(func([]AuthInfo) (string, error) { return "mock", nil }, LoginOptions{
 				Cookies: []Cookie{{Scheme: "https", Host: s.baseHost, Name: "sid", Value: "saved"}},
 				ChallengeHandler: authchallenge.HandlerFuncs{ExternalLogin: func(authchallenge.ExternalLoginChallenge) (authchallenge.ExternalLoginResponse, error) {
 					prompts++

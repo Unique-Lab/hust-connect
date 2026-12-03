@@ -13,7 +13,6 @@ require (
 	github.com/chromedp/cdproto v0.160.12
 	github.com/chromedp/chromedp v0.24.1
 	github.com/go-gl/glfw/v3.4/glfw v0.1.0-pre.1.0.20260707082822-2a407d02d01a
-	github.com/pquerna/otp v1.5.0
 	github.com/things-go/go-socks5 v0.1.4
 	golang.org/x/net v0.60.0
 	golang.org/x/sys v0.48.0

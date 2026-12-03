@@ -9,6 +9,7 @@ import (
 	"container/list"
 	"errors"
 	"net"
+	"net/netip"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -47,28 +48,21 @@ const (
 var errConntrackEvicted = errors.New("l3-tunnel conntrack evicted")
 var errPendingPacketCacheFull = errors.New("l3-tunnel pending packet cache full")
 
-type conntrackAuthJob struct {
-	conntrack *conntrack
-	meta      packetMeta
-}
-
 type conntrack struct {
-	key          string
+	key          packetMeta
 	authID       uint64
 	connectToken string
 	appID        string
-	nodeGroupID  string
-	authCh       chan struct{}
+	authDone     bool
 	authErr      error
-	authStarted  uint32
+	authStarted  bool
+	authCached   bool
 	authTimeouts int
-	authMeta     packetMeta
 	authDeadline time.Time
 	authRetryAt  time.Time
 	sendMu       sync.Mutex
 	pending      [][]byte
 	pendingSize  int64
-	lastSeen     time.Time
 	expiresAt    time.Time
 	tcpState     uint8
 	tcpSeq       uint32
@@ -79,11 +73,9 @@ type conntrack struct {
 type conntrackMgr struct {
 	mu           sync.Mutex
 	nextAuthID   uint64
-	byKey        map[string]*conntrack
+	byKey        map[packetMeta]*conntrack
 	byID         map[uint64]*conntrack
 	lru          list.List
-	ttl          time.Duration
-	maxEntries   int
 	pendingBytes *atomic.Int64
 	now          func() time.Time
 	closed       bool
@@ -91,18 +83,11 @@ type conntrackMgr struct {
 
 func newConntrackMgr() *conntrackMgr {
 	return &conntrackMgr{
-		byKey:        make(map[string]*conntrack),
+		byKey:        make(map[packetMeta]*conntrack),
 		byID:         make(map[uint64]*conntrack),
-		maxEntries:   defaultConntrackMaxEntries,
 		pendingBytes: new(atomic.Int64),
 		now:          time.Now,
 	}
-}
-
-func (m *conntrackMgr) getByKey(key string) *conntrack {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.byKey[key]
 }
 
 func (m *conntrackMgr) getByID(authID uint64) *conntrack {
@@ -112,39 +97,47 @@ func (m *conntrackMgr) getByID(authID uint64) *conntrack {
 }
 
 func (m *conntrackMgr) getByAuthResponseIP(ip authIP) *conntrack {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	src, dst := net.ParseIP(ip.SrcAddr), net.ParseIP(ip.DestAddr)
-	if src == nil || dst == nil {
+	if ip.Atype != l3IPv4AddressType {
 		return nil
 	}
+	src, srcErr := netip.ParseAddr(ip.SrcAddr)
+	dst, dstErr := netip.ParseAddr(ip.DestAddr)
+	if srcErr != nil || dstErr != nil || !src.Unmap().Is4() || !dst.Unmap().Is4() || src.Zone() != "" || dst.Zone() != "" {
+		return nil
+	}
+	key := packetMeta{srcIP: src.As4(), dstIP: dst.As4(), srcPort: ip.SrcPort, dstPort: ip.DestPort, proto: ip.Protocol}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if ip.Protocol != 0 {
+		if flow := m.byKey[key]; flow != nil && flow.authStarted {
+			return flow
+		}
+		return nil
+	}
+
 	var match *conntrack
-	for _, ct := range m.byKey {
-		meta := ct.authMeta
-		if ip.Protocol != 0 && meta.proto != ip.Protocol {
+	for tuple, flow := range m.byKey {
+		tuple.proto = 0
+		if tuple != key || !flow.authCached {
 			continue
 		}
-		if authIPType(meta.atype) == ip.Atype && meta.srcPort == ip.SrcPort && meta.dstPort == ip.DestPort &&
-			meta.srcIP.Equal(src) && meta.dstIP.Equal(dst) {
-			if match != nil {
-				return nil
-			}
-			match = ct
+		if match != nil {
+			return nil
 		}
+		match = flow
 	}
-	if match != nil && match.authStarted != 0 {
+	if match != nil && match.authStarted {
 		return match
 	}
 	return nil
 }
 
-func (m *conntrackMgr) getOrCreate(key, appID, nodeGroupID string) *conntrack {
+func (m *conntrackMgr) getOrCreate(key packetMeta, appID string) *conntrack {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	now := m.now()
 	if ct := m.byKey[key]; ct != nil {
-		if !m.expired(ct, now) && ct.appID == appID && ct.nodeGroupID == nodeGroupID {
-			ct.lastSeen = now
+		if now.Before(ct.expiresAt) && ct.appID == appID {
 			m.lru.MoveToBack(ct.lruElement)
 			return ct
 		}
@@ -152,20 +145,17 @@ func (m *conntrackMgr) getOrCreate(key, appID, nodeGroupID string) *conntrack {
 	}
 	m.nextAuthID++
 	ct := &conntrack{
-		key:         key,
-		authID:      m.nextAuthID,
-		appID:       appID,
-		nodeGroupID: nodeGroupID,
-		authCh:      make(chan struct{}),
-		lastSeen:    now,
-		expiresAt:   now.Add(defaultConntrackTTL),
+		key:       key,
+		authID:    m.nextAuthID,
+		appID:     appID,
+		expiresAt: now.Add(defaultConntrackTTL),
 	}
 	if m.closed {
 		ct.authErr = net.ErrClosed
-		close(ct.authCh)
+		ct.authDone = true
 		return ct
 	}
-	if len(m.byKey) >= m.maxEntries {
+	if len(m.byKey) >= defaultConntrackMaxEntries {
 		m.removeOldestLocked()
 	}
 	ct.lruElement = m.lru.PushBack(ct)
@@ -174,7 +164,7 @@ func (m *conntrackMgr) getOrCreate(key, appID, nodeGroupID string) *conntrack {
 	return ct
 }
 
-func (m *conntrackMgr) observePacket(key string, packet []byte, incoming bool) bool {
+func (m *conntrackMgr) observePacket(key packetMeta, packet []byte, incoming bool) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	ct := m.byKey[key]
@@ -182,7 +172,6 @@ func (m *conntrackMgr) observePacket(key string, packet []byte, incoming bool) b
 		return false
 	}
 	now := m.now()
-	ct.lastSeen = now
 	m.lru.MoveToBack(ct.lruElement)
 	ipPacket := header.IPv4(packet)
 	if !ipPacket.IsValid(len(ipPacket)) {
@@ -292,17 +281,12 @@ func (ct *conntrack) observeTCPFin(flags header.TCPFlags, direction int) {
 	}
 }
 
-func (m *conntrackMgr) completeAuth(authID uint64, token string, err error) (*conntrack, [][]byte) {
+func (m *conntrackMgr) completeAuth(authID uint64, token string, err error) [][]byte {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	ct := m.byID[authID]
-	if ct == nil {
-		return nil, nil
-	}
-	select {
-	case <-ct.authCh:
-		return nil, nil
-	default:
+	if ct == nil || ct.authDone {
+		return nil
 	}
 	packets := ct.pending
 	m.clearPendingLocked(ct)
@@ -311,139 +295,105 @@ func (m *conntrackMgr) completeAuth(authID uint64, token string, err error) (*co
 		ct.connectToken = token
 	}
 	ct.authErr = err
-	close(ct.authCh)
+	ct.authDone = true
 	if err != nil {
 		m.removeIndexesLocked(ct)
-		return ct, nil
+		return nil
 	}
-	return ct, packets
+	return packets
 }
 
-func (m *conntrackMgr) cachePacket(ct *conntrack, meta packetMeta, packet []byte) (bool, error) {
+func (m *conntrackMgr) cachePacket(ct *conntrack, packet []byte) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.byKey[ct.key] != ct {
-		select {
-		case <-ct.authCh:
-			return false, ct.authErr
-		default:
-			return false, errConntrackEvicted
-		}
+	if ct.authDone {
+		return ct.authErr
 	}
-	select {
-	case <-ct.authCh:
-		return false, ct.authErr
-	default:
+	if m.byKey[ct.key] != ct {
+		return errConntrackEvicted
 	}
 	if len(ct.pending) >= defaultPendingPacketLimit {
-		return false, errPendingPacketCacheFull
+		return errPendingPacketCacheFull
 	}
 	size := int64(len(packet))
 	if m.pendingBytes.Add(size) > maxPendingBytes {
 		m.pendingBytes.Add(-size)
-		return false, errPendingPacketCacheFull
+		return errPendingPacketCacheFull
 	}
 	ct.pendingSize += size
-	if len(ct.pending) == 0 {
-		meta.srcIP = append(net.IP(nil), meta.srcIP...)
-		meta.dstIP = append(net.IP(nil), meta.dstIP...)
-		ct.authMeta = meta
-	}
+	ct.authCached = true
 	copyOfPacket := append([]byte(nil), packet...)
 	ct.pending = append(ct.pending, copyOfPacket)
-	return true, nil
+	return nil
 }
 
 func (m *conntrackMgr) authResult(ct *conntrack) (string, error, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	select {
-	case <-ct.authCh:
-		return ct.connectToken, ct.authErr, true
-	default:
-		return "", nil, false
-	}
+	return ct.connectToken, ct.authErr, ct.authDone
 }
 
-func (m *conntrackMgr) nextAuthBatch(limit int) ([]conntrackAuthJob, bool) {
+func (m *conntrackMgr) nextAuthBatch(limit int) ([]*conntrack, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	jobs := make([]conntrackAuthJob, 0, limit)
-	more := false
+	var jobs []*conntrack
+	now := m.now()
 	for element := m.lru.Front(); element != nil; element = element.Next() {
 		ct := element.Value.(*conntrack)
-		if ct.authStarted != 0 || len(ct.pending) == 0 || m.now().Before(ct.authRetryAt) {
+		if ct.authStarted || len(ct.pending) == 0 || now.Before(ct.authRetryAt) {
 			continue
 		}
 		if len(jobs) >= limit {
-			more = true
-			break
+			return jobs, true
 		}
-		ct.authStarted = 1
-		jobs = append(jobs, conntrackAuthJob{conntrack: ct, meta: ct.authMeta})
+		ct.authStarted = true
+		if jobs == nil {
+			jobs = make([]*conntrack, 0, limit)
+		}
+		jobs = append(jobs, ct)
 	}
-	return jobs, more
+	return jobs, false
 }
 
 func (m *conntrackMgr) markAuthSent(authID uint64, deadline time.Time) {
 	m.mu.Lock()
-	if ct := m.byID[authID]; ct != nil {
-		select {
-		case <-ct.authCh:
-		default:
-			ct.authDeadline = deadline
-		}
+	if ct := m.byID[authID]; ct != nil && ct.authStarted && !ct.authDone {
+		ct.authDeadline = deadline
 	}
 	m.mu.Unlock()
 }
 
-func (m *conntrackMgr) expireAuth(now time.Time, err error) int {
+func (m *conntrackMgr) expireAuth(now time.Time, err error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	expired := 0
 	for element := m.lru.Front(); element != nil; {
 		next := element.Next()
 		ct := element.Value.(*conntrack)
 		if !ct.authDeadline.IsZero() && !now.Before(ct.authDeadline) {
 			ct.authTimeouts++
 			if ct.authTimeouts < defaultAuthMaxAttempts {
-				ct.authStarted = 0
+				ct.authStarted = false
 				ct.authDeadline = time.Time{}
 				ct.authRetryAt = now
 			} else {
 				m.removeLocked(ct, err)
-				expired++
 			}
 		}
 		element = next
 	}
-	return expired
 }
 
 func (m *conntrackMgr) retryAuth(authID uint64, delay time.Duration) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	ct := m.byID[authID]
-	if ct == nil {
+	if ct == nil || ct.authDone {
 		return false
 	}
-	select {
-	case <-ct.authCh:
-		return false
-	default:
-	}
-	ct.authStarted = 0
+	ct.authStarted = false
 	ct.authDeadline = time.Time{}
 	ct.authRetryAt = m.now().Add(delay)
 	return true
-}
-
-func (m *conntrackMgr) remove(key string) {
-	m.mu.Lock()
-	if ct := m.byKey[key]; ct != nil {
-		m.removeLocked(ct, errConntrackEvicted)
-	}
-	m.mu.Unlock()
 }
 
 func (m *conntrackMgr) removeExpired() {
@@ -456,18 +406,11 @@ func (m *conntrackMgr) removeExpiredLocked(now time.Time) {
 	for element := m.lru.Front(); element != nil; {
 		next := element.Next()
 		ct := element.Value.(*conntrack)
-		if m.expired(ct, now) {
+		if !now.Before(ct.expiresAt) {
 			m.removeLocked(ct, errConntrackEvicted)
 		}
 		element = next
 	}
-}
-
-func (m *conntrackMgr) expired(ct *conntrack, now time.Time) bool {
-	if m.ttl > 0 {
-		return !now.Before(ct.lastSeen.Add(m.ttl))
-	}
-	return !now.Before(ct.expiresAt)
 }
 
 func (m *conntrackMgr) clearPendingLocked(ct *conntrack) {
@@ -485,11 +428,9 @@ func (m *conntrackMgr) removeOldestLocked() {
 func (m *conntrackMgr) removeLocked(ct *conntrack, err error) {
 	m.removeIndexesLocked(ct)
 	m.clearPendingLocked(ct)
-	select {
-	case <-ct.authCh:
-	default:
+	if !ct.authDone {
 		ct.authErr = err
-		close(ct.authCh)
+		ct.authDone = true
 	}
 }
 

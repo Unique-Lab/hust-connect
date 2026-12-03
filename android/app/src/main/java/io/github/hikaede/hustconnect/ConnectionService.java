@@ -22,6 +22,7 @@ import android.os.IBinder;
 import android.os.Looper;
 import android.os.ParcelFileDescriptor;
 import android.os.SystemClock;
+import android.util.Log;
 import android.webkit.CookieManager;
 import android.webkit.WebStorage;
 
@@ -190,6 +191,10 @@ public final class ConnectionService extends VpnService {
     @Override
     public void onCreate() {
         super.onCreate();
+        String traceTag = "HustConnectRoute";
+        Mobile.setRouteLogger(Log.isLoggable(traceTag, Log.DEBUG)
+                ? line -> Log.d(traceTag, line)
+                : null);
         client = Mobile.newClient(new File(getNoBackupFilesDir(), "client-data.json").getPath());
         connectivity = getSystemService(ConnectivityManager.class);
         logEvent("Ready");

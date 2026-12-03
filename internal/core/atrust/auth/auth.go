@@ -13,7 +13,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	mathrand "math/rand"
 	"net"
 	"net/http"
@@ -22,7 +21,7 @@ import (
 	"time"
 
 	"github.com/HIkaede/hust-connect/internal/core/authchallenge"
-	"github.com/HIkaede/hust-connect/internal/core/log"
+	"log"
 )
 
 const (
@@ -30,26 +29,8 @@ const (
 	maxAuthSteps = 8
 )
 
-var sharedParams = url.Values{
-	"clientType": {"SDPClient"},
-	"platform":   {"Linux"},
-	"lang":       {"en-US"},
-}
-
-func WithSharedParams(extra url.Values) url.Values {
-	combined := make(url.Values, len(sharedParams)+len(extra))
-	for k, v := range sharedParams {
-		combined[k] = append([]string(nil), v...)
-	}
-
-	for k, v := range extra {
-		for _, val := range v {
-			// notice: not Add()
-			combined.Set(k, val)
-		}
-	}
-
-	return combined
+func sharedParams() url.Values {
+	return url.Values{"clientType": {"SDPClient"}, "platform": {"Linux"}, "lang": {"en-US"}}
 }
 
 type Cookie struct {
@@ -104,38 +85,20 @@ type Session struct {
 	macAddresses []string
 	signKey      []byte
 	username     string
-	totpSecret   string
 
 	baseHost string
 	baseURL  string
 
-	rid            string
-	env            string
-	csrfToken      string
-	pubKey         string
-	pubKeyExp      string
-	antiReplayRand string
-	ticket         string
-	nextService    string
+	rid       string
+	env       string
+	csrfToken string
+	ticket    string
 
-	response         map[string]json.RawMessage
 	challengeHandler authchallenge.Handler
 }
 
-func NewSession(server string, tlsKeyLogWriter io.Writer, dialContext ...func(context.Context, string, string) (net.Conn, error)) *Session {
-	return NewSessionContext(context.Background(), server, nil, tlsKeyLogWriter, dialContext...)
-}
-
-func NewSessionContext(ctx context.Context, server string, roots *x509.CertPool, tlsKeyLogWriter io.Writer, dialContext ...func(context.Context, string, string) (net.Conn, error)) *Session {
-	tr := &http.Transport{
-		TLSClientConfig: &tls.Config{
-			RootCAs:      roots,
-			KeyLogWriter: tlsKeyLogWriter,
-		},
-	}
-	if len(dialContext) > 0 && dialContext[0] != nil {
-		tr.DialContext = dialContext[0]
-	}
+func NewSessionContext(ctx context.Context, server string, roots *x509.CertPool, dial func(context.Context, string, string) (net.Conn, error)) *Session {
+	tr := &http.Transport{TLSClientConfig: &tls.Config{RootCAs: roots}, DialContext: dial}
 	jar, _ := cookiejar.New(nil)
 	httpClient := &http.Client{Transport: tr, Jar: jar, Timeout: 20 * time.Second,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
@@ -155,42 +118,12 @@ func NewSessionContext(ctx context.Context, server string, roots *x509.CertPool,
 		baseHost: server,
 		baseURL:  "https://" + server,
 		rid:      base64.StdEncoding.EncodeToString([]byte(server)),
-		response: make(map[string]json.RawMessage),
 	}
-}
-
-func (s *Session) request(req *http.Request) (*http.Response, error) {
-	ctx, cancel := context.WithCancel(req.Context())
-	stop := context.AfterFunc(s.ctx, cancel)
-
-	resp, err := s.client.Do(req.WithContext(ctx))
-	if err != nil {
-		stop()
-		cancel()
-		return nil, err
-	}
-
-	resp.Body = &releaseOnClose{ReadCloser: resp.Body, release: func() { stop(); cancel() }}
-	return resp, nil
-}
-
-type releaseOnClose struct {
-	io.ReadCloser
-	release func()
-}
-
-func (b *releaseOnClose) Close() error {
-	err := b.ReadCloser.Close()
-	b.release()
-	return err
 }
 
 type AuthInfo struct {
 	LoginDomain string `json:"loginDomain"`
-	AuthID      string `json:"authId"`
 	AuthType    string `json:"authType"`
-	AuthName    string `json:"authName"`
-	SubType     string `json:"subType"`
 	LoginURL    string `json:"loginUrl"`
 }
 
@@ -198,7 +131,6 @@ type LoginOptions struct {
 	DeviceID         string
 	MACAddresses     []string
 	Cookies          []Cookie
-	TOTPSecret       string
 	ChallengeHandler authchallenge.Handler
 }
 
@@ -209,57 +141,30 @@ type LoginResult struct {
 	Cookies  []Cookie
 }
 
-type LoginMethod interface {
-	AuthType() string
-	selectAuthInfo([]AuthInfo) (AuthInfo, error)
-	login(*Session, AuthInfo) error
-}
+// LoginMethod selects the domain for the HUST OAuth2 login.
+type LoginMethod func([]AuthInfo) (string, error)
 
-func (s *Session) randSdpId(n ...int) string {
-	length := 8
-	if len(n) > 0 {
-		length = n[0]
-	}
-	hexes := make([]byte, length)
-	for i := 0; i < length; i++ {
+func traceID() string {
+	var hexes [8]byte
+	for i := range hexes {
 		hexes[i] = "0123456789abcdef"[mathrand.Intn(16)]
 	}
-	return string(hexes)
-}
-
-func (s *Session) GetAuthInfoList() ([]AuthInfo, error) {
-	_, list, err := s.authConfig(false, true)
-	return list, err
+	return string(hexes[:])
 }
 
 func (s *Session) continueAuth(step authStep) error {
 	for attempt := 0; attempt < maxAuthSteps; attempt++ {
-		log.DebugPrintf("Continue authentication: service=%s smsMode=%d", step.Service, step.SMSMode)
 
 		var err error
 		switch step.Service {
 		case "":
 			return nil
-		case "auth/authCheck":
-			step, err = s.authCheck()
-		case "auth/sms":
-			step, err = s.completeSMS(step)
-		case "auth/customSms":
-			step, err = s.completeCustomSMS()
-		case "auth/totp":
-			step, err = s.completeTOTP()
-		case "auth/radius":
-			step, err = s.completeRadius("auth/token")
-		case "auth/challenge":
-			step, err = s.completeRadius("auth/challenge")
-		case "auth/accessCheck":
-			step, err = s.accessCheck()
+		case "auth/authCheck", "auth/accessCheck":
+			step, err = s.requestStep(step, false)
 		case "auth/preEnhancedAuth", "auth/enhancedConfirm", "auth/enhancedDone":
-			step, err = s.completeEnhancedAuth(step)
+			step, err = s.requestStep(step, true)
 		case "auth/bindAuthDevice":
 			step, err = s.bindAuthDevice()
-		case "auth/token":
-			return fmt.Errorf("token authentication type is missing")
 		default:
 			return fmt.Errorf("unsupported next authentication service: %s", step.Service)
 		}
@@ -269,37 +174,6 @@ func (s *Session) continueAuth(step authStep) error {
 	}
 
 	return fmt.Errorf("authentication chain exceeded %d steps", maxAuthSteps)
-}
-
-func (s *Session) completeSMS(step authStep) (authStep, error) {
-	switch step.SMSMode {
-	case smsWithAuthID:
-		// HITSZ-style gateways refresh the ticket-bearing auth config before
-		// querying the phone number and sending the SMS.
-		if _, _, err := s.authConfig(true, true); err != nil {
-			return authStep{}, err
-		}
-	case smsWithoutAuthID:
-		// SARI-style gateways refresh auth config after sending the SMS.
-	default:
-		return authStep{}, fmt.Errorf("unknown SMS authentication mode")
-	}
-
-	if _, err := s.phoneNumber(step.AuthID); err != nil {
-		log.Println("Could not obtain aTrust phone number")
-	}
-
-	if err := s.authSms(step); err != nil {
-		return authStep{}, err
-	}
-
-	if step.SMSMode == smsWithoutAuthID {
-		if _, _, err := s.authConfig(true, true); err != nil {
-			return authStep{}, err
-		}
-	}
-
-	return s.smsCheckCode(step)
 }
 
 func (s *Session) Login(method LoginMethod, opts LoginOptions) (LoginResult, error) {
@@ -315,7 +189,6 @@ func (s *Session) Login(method LoginMethod, opts LoginOptions) (LoginResult, err
 
 	s.deviceID = opts.DeviceID
 	s.macAddresses = opts.MACAddresses
-	s.totpSecret = opts.TOTPSecret
 	s.challengeHandler = opts.ChallengeHandler
 	if s.challengeHandler == nil {
 		s.challengeHandler = authchallenge.UnsupportedHandler{}
@@ -339,12 +212,12 @@ func (s *Session) Login(method LoginMethod, opts LoginOptions) (LoginResult, err
 	if method == nil {
 		return LoginResult{}, fmt.Errorf("login method is nil, but user is not logged in")
 	}
-	authInfo, err := method.selectAuthInfo(authInfoList)
+	authInfo, err := selectOAuth2Info(authInfoList, method)
 	if err != nil {
 		return LoginResult{}, err
 	}
-	log.Printf("Starting login with auth type: %s, login domain: %q", method.AuthType(), authInfo.LoginDomain)
-	err = method.login(s, authInfo)
+	log.Printf("Starting aTrust OAuth2 login in domain %q", authInfo.LoginDomain)
+	err = s.loginOAuth2(authInfo)
 	if err != nil {
 		return LoginResult{}, err
 	}
@@ -354,11 +227,7 @@ func (s *Session) Login(method LoginMethod, opts LoginOptions) (LoginResult, err
 		return LoginResult{}, err
 	}
 
-	nextService := s.nextService
-	if nextService == "" {
-		nextService = "auth/authCheck"
-	}
-	err = s.continueAuth(authStep{Service: nextService})
+	err = s.continueAuth(authStep{Service: "auth/authCheck"})
 	if err != nil {
 		return LoginResult{}, err
 	}
@@ -377,7 +246,7 @@ func (s *Session) Login(method LoginMethod, opts LoginOptions) (LoginResult, err
 }
 
 func (s *Session) loginState(resuming bool) (*LoginResult, []AuthInfo, error) {
-	isLogin, methods, err := s.authConfig(false, true)
+	isLogin, methods, err := s.authConfig(s.ctx, authDiscovery)
 	if err != nil {
 		return nil, nil, err
 	}

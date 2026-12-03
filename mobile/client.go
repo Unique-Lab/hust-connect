@@ -16,6 +16,7 @@ import (
 	"github.com/HIkaede/hust-connect/internal/controller"
 	"github.com/HIkaede/hust-connect/internal/core/atrust"
 	"github.com/HIkaede/hust-connect/internal/core/atrust/auth"
+	"github.com/HIkaede/hust-connect/internal/core/log"
 )
 
 // Client owns one Go connection and its Android-private session file.
@@ -26,6 +27,19 @@ type Client struct {
 	loginMu   sync.Mutex
 	nextID    int64
 	pending   *loginAttempt
+}
+
+// RouteLogger receives only opt-in, redacted route diagnostics.
+type RouteLogger interface {
+	LogRoute(line string)
+}
+
+func SetRouteLogger(logger RouteLogger) {
+	if logger == nil {
+		log.SetRouteDebugSink(nil)
+		return
+	}
+	log.SetRouteDebugSink(logger.LogRoute)
 }
 
 func NewClient(statePath string) *Client {

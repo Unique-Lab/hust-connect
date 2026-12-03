@@ -20,7 +20,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/HIkaede/hust-connect/internal/core/policy"
+	"github.com/HIkaede/hust-connect/internal/core/atrust/auth"
 )
 
 func TestTCPTunnelReadDecodesDownstreamFramesAcrossBufferSizes(t *testing.T) {
@@ -161,7 +161,7 @@ func TestTCPTunnelWriteEncodesUpstreamFrame(t *testing.T) {
 		serverResult <- got
 	}()
 
-	conn := &tcpTunnelConn{tlsConn: client}
+	conn := &tcpTunnelConn{Conn: client}
 	n, err := conn.Write(payload)
 	if err != nil {
 		t.Fatalf("Write() error = %v", err)
@@ -177,7 +177,7 @@ func TestTCPTunnelWriteEncodesUpstreamFrame(t *testing.T) {
 
 func TestTCPTunnelWriteEmptyDoesNotSendFrame(t *testing.T) {
 	underlying := &recordingConn{}
-	conn := &tcpTunnelConn{tlsConn: underlying}
+	conn := &tcpTunnelConn{Conn: underlying}
 
 	n, err := conn.Write(nil)
 	if err != nil {
@@ -194,7 +194,7 @@ func TestTCPTunnelWriteEmptyDoesNotSendFrame(t *testing.T) {
 func TestTCPTunnelWriteSplitsOversizedPayload(t *testing.T) {
 	payload := bytes.Repeat([]byte{0x5A}, 0x10000)
 	underlying := &recordingConn{}
-	conn := &tcpTunnelConn{tlsConn: underlying}
+	conn := &tcpTunnelConn{Conn: underlying}
 
 	n, err := conn.Write(payload)
 	if err != nil {
@@ -224,7 +224,7 @@ func TestTCPTunnelWriteSplitsOversizedPayload(t *testing.T) {
 
 func TestTCPTunnelConcurrentWritesPreserveFrameBoundaries(t *testing.T) {
 	underlying := &recordingConn{}
-	conn := &tcpTunnelConn{tlsConn: underlying}
+	conn := &tcpTunnelConn{Conn: underlying}
 	payloads := [][]byte{
 		bytes.Repeat([]byte{'a'}, 0x10000),
 		bytes.Repeat([]byte{'b'}, 0x10000),
@@ -266,7 +266,6 @@ func TestTCPTunnelConcurrentWritesPreserveFrameBoundaries(t *testing.T) {
 type recordingConn struct {
 	bytes.Buffer
 	closed      bool
-	readClosed  bool
 	writeClosed bool
 }
 
@@ -277,12 +276,11 @@ func (c *recordingConn) RemoteAddr() net.Addr             { return nil }
 func (c *recordingConn) SetDeadline(time.Time) error      { return nil }
 func (c *recordingConn) SetReadDeadline(time.Time) error  { return nil }
 func (c *recordingConn) SetWriteDeadline(time.Time) error { return nil }
-func (c *recordingConn) CloseRead() error                 { c.readClosed = true; return nil }
 func (c *recordingConn) CloseWrite() error                { c.writeClosed = true; return nil }
 
 func TestTCPTunnelCloseClosesTransport(t *testing.T) {
 	underlying := &recordingConn{}
-	conn := &tcpTunnelConn{tlsConn: underlying, reuse: true}
+	conn := &tcpTunnelConn{Conn: underlying, reuse: true}
 
 	if err := conn.Close(); err != nil {
 		t.Fatalf("Close() error = %v", err)
@@ -297,16 +295,13 @@ func TestTCPTunnelCloseClosesTransport(t *testing.T) {
 
 func TestTCPTunnelHalfCloseUsesProtocolFrame(t *testing.T) {
 	underlying := &recordingConn{}
-	conn := &tcpTunnelConn{tlsConn: underlying, reuse: true}
+	conn := &tcpTunnelConn{Conn: underlying, reuse: true}
 
-	if err := conn.CloseRead(); err != nil {
-		t.Fatalf("CloseRead() error = %v", err)
-	}
 	if err := conn.CloseWrite(); err != nil {
 		t.Fatalf("CloseWrite() error = %v", err)
 	}
-	if !underlying.readClosed || underlying.writeClosed {
-		t.Fatalf("unexpected underlying half-close: read=%v write=%v", underlying.readClosed, underlying.writeClosed)
+	if underlying.writeClosed {
+		t.Fatal("reusable tunnel half-closed the underlying transport")
 	}
 	if got, want := underlying.Bytes(), []byte{0x01, 0x01, 0x00, 0x00}; !bytes.Equal(got, want) {
 		t.Fatalf("CloseWrite() wrote % X, want % X", got, want)
@@ -321,7 +316,7 @@ func TestTCPTunnelHalfCloseUsesProtocolFrame(t *testing.T) {
 
 func TestTCPTunnelNonReuseHalfCloseUsesTransport(t *testing.T) {
 	underlying := &recordingConn{}
-	conn := &tcpTunnelConn{tlsConn: underlying}
+	conn := &tcpTunnelConn{Conn: underlying}
 
 	if err := conn.CloseWrite(); err != nil {
 		t.Fatalf("CloseWrite() error = %v", err)
@@ -364,7 +359,7 @@ func TestParseTCPTunnelAuthResponse(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			err := parseTCPTunnelAuthResponse(test.response)
+			err := parseTunnelAuthResponse("TCP", []byte(test.response))
 			if test.wantErrMsg == "" {
 				if err != nil {
 					t.Fatalf("parseTCPTunnelAuthResponse() error = %v", err)
@@ -408,7 +403,7 @@ func TestMarshalTCPTunnelAuthRequestEscapesFieldsAndSignsUnsignedJSON(t *testing
 	if err != nil {
 		t.Fatalf("json.Marshal() error = %v", err)
 	}
-	if want := calcXRequestSig(signKey, unsigned); signature != want {
+	if want := auth.Signature(signKey, unsigned); signature != want {
 		t.Fatalf("signature = %q, want %q", signature, want)
 	}
 }
@@ -455,14 +450,14 @@ func TestTCPTunnelAuthRequestOmitsEmptyDestIP(t *testing.T) {
 }
 
 func TestEncodeTCPTunnelAuthLengthRejectsOverflow(t *testing.T) {
-	encoded, err := encodeTCPTunnelAuthLength(0xFFFF)
+	encoded, err := appendSizedPayload(nil, make([]byte, 0xFFFF))
 	if err != nil {
 		t.Fatalf("encodeTCPTunnelAuthLength() error = %v", err)
 	}
 	if got := binary.BigEndian.Uint16(encoded[:]); got != 0xFFFF {
 		t.Fatalf("encoded length = %d, want %d", got, 0xFFFF)
 	}
-	if _, err := encodeTCPTunnelAuthLength(0x10000); err == nil {
+	if _, err := appendSizedPayload(nil, make([]byte, 0x10000)); err == nil {
 		t.Fatal("encodeTCPTunnelAuthLength() accepted an overflowing length")
 	}
 }
@@ -474,9 +469,9 @@ func (shortWriter) Write(data []byte) (int, error) {
 }
 
 func TestWriteTCPTunnelHandshakeMessageRejectsShortWrite(t *testing.T) {
-	err := writeTCPTunnelHandshakeMessage(shortWriter{}, []byte{1, 2, 3})
+	err := writeHandshake(shortWriter{}, []byte{1, 2, 3})
 	if !errors.Is(err, io.ErrShortWrite) {
-		t.Fatalf("writeTCPTunnelHandshakeMessage() error = %v, want io.ErrShortWrite", err)
+		t.Fatalf("writeHandshake() error = %v, want io.ErrShortWrite", err)
 	}
 }
 
@@ -536,20 +531,19 @@ func TestEncodeTCPTunnelDestinationDetectsHostType(t *testing.T) {
 	}
 }
 
-func TestEncodeTCPTunnelDestinationTruncatesDomainLengthByte(t *testing.T) {
-	host := strings.Repeat("a", 300)
+func TestEncodeTCPTunnelDestinationValidatesDomainLength(t *testing.T) {
+	host := strings.Repeat("a", 255)
 	got, err := encodeTCPTunnelDestination(host, 80, false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got[3] != 0x03 || got[4] != byte(len(host)) {
-		t.Fatalf("domain header = % x, want ATYP 03 and truncated length %02x", got[3:5], byte(len(host)))
+	if got[3] != 0x03 || got[4] != 255 || string(got[5:260]) != host || binary.BigEndian.Uint16(got[260:]) != 80 {
+		t.Fatal("maximum-length domain did not encode correctly")
 	}
-	if !bytes.Equal(got[5:5+len(host)], []byte(host)) {
-		t.Fatal("domain payload was truncated")
-	}
-	if !bytes.Equal(got[len(got)-2:], []byte{0x00, 0x50}) {
-		t.Fatalf("port = % x, want 00 50", got[len(got)-2:])
+	for _, invalid := range []string{"", host + "a"} {
+		if _, err := encodeTCPTunnelDestination(invalid, 80, false); err == nil {
+			t.Fatalf("accepted unencodable hostname length %d", len(invalid))
+		}
 	}
 }
 
@@ -623,14 +617,14 @@ func TestConnectReplyParserPreservesFollowingPayload(t *testing.T) {
 	}()
 
 	reader := bufio.NewReader(client)
-	reuse, err := readTCPConnectReply(reader)
+	reuse, err := readTCPConnectReply(t.Context(), reader)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if reuse {
 		t.Fatal("captured SOCKS5 reply unexpectedly enabled reuse")
 	}
-	tunnelConn := &tcpTunnelConn{tlsConn: client, reader: reader, raw: true}
+	tunnelConn := &tcpTunnelConn{Conn: client, reader: reader, raw: true}
 	got := make([]byte, len(payload))
 	if _, err := io.ReadFull(tunnelConn, got); err != nil {
 		t.Fatal(err)
@@ -660,9 +654,9 @@ func TestResolveServerVersionInfoUsesValidatedSource(t *testing.T) {
 func TestTCPTunnelRawDataPath(t *testing.T) {
 	underlying := &recordingConn{}
 	conn := &tcpTunnelConn{
-		tlsConn: underlying,
-		reader:  bufio.NewReader(bytes.NewReader([]byte("response"))),
-		raw:     true,
+		Conn:   underlying,
+		reader: bufio.NewReader(bytes.NewReader([]byte("response"))),
+		raw:    true,
 	}
 
 	buf := make([]byte, 3)
@@ -730,7 +724,7 @@ func runTCPConnectExchange(t *testing.T, status byte) error {
 
 func waitForTCPConnect(ctx context.Context, conn net.Conn, reader *bufio.Reader) error {
 	return withHandshakeDeadline(ctx, conn, func() error {
-		_, err := readTCPConnectReply(reader)
+		_, err := readTCPConnectReply(ctx, reader)
 		return err
 	})
 }
@@ -820,14 +814,14 @@ func TestWaitForTCPConnectRejectsMalformedResponse(t *testing.T) {
 
 func TestDialTCPUsesSelectedRoute(t *testing.T) {
 	ip := net.IPv4(10, 0, 0, 1)
-	atrustClient := &Client{resourceIndex: policy.NewIPIndex([]policy.IPResource{{IPMin: ip, IPMax: ip, Protocol: "tcp", PortMin: 443, PortMax: 443, AppID: "other", NodeGroupID: "other-node"}})}
+	atrustClient := &DataPlane{setup: TransportSetup{snapshot: func() gatewaySnapshot { return gatewaySnapshot{} }}}
 	addr := &net.TCPAddr{IP: ip, Port: 443}
-	_, err := atrustClient.DialTCP(context.Background(), addr, policy.Route{AppID: "selected", NodeGroupID: "selected-node"})
+	_, err := atrustClient.DialTCP(context.Background(), addr, TCPRoute{AppID: "selected", NodeGroupID: "selected-node"})
 	if err == nil || !strings.Contains(err.Error(), "selected-node") {
 		t.Fatalf("selected node error = %v", err)
 	}
-	_, err = atrustClient.DialTCP(context.Background(), addr, policy.Route{})
-	if !errors.Is(err, policy.ErrResourceNotFound) {
+	_, err = atrustClient.DialTCP(context.Background(), addr, TCPRoute{})
+	if !errors.Is(err, ErrResourceNotFound) {
 		t.Fatalf("empty route error = %v", err)
 	}
 }
@@ -846,7 +840,7 @@ func TestTCPTunnelFullCloseInterruptsWrite(t *testing.T) {
 	local, peer := net.Pipe()
 	defer peer.Close()
 	underlying := &writeSignalConn{Conn: local, writing: make(chan struct{})}
-	conn := &tcpTunnelConn{tlsConn: underlying, reuse: true}
+	conn := &tcpTunnelConn{Conn: underlying, reuse: true}
 	wrote := make(chan error, 1)
 	go func() {
 		_, err := conn.Write([]byte{1})

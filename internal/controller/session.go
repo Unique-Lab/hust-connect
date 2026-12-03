@@ -9,14 +9,15 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"io"
 	"net/netip"
 
 	"github.com/HIkaede/hust-connect/internal/core"
 	"github.com/HIkaede/hust-connect/internal/core/atrust"
 	"github.com/HIkaede/hust-connect/internal/core/atrust/auth"
 	"github.com/HIkaede/hust-connect/internal/core/authchallenge"
-	"github.com/HIkaede/hust-connect/internal/linuxtun"
 	"github.com/HIkaede/hust-connect/internal/localproxy"
+	"github.com/HIkaede/hust-connect/internal/platform"
 	"github.com/HIkaede/hust-connect/internal/state"
 	"github.com/HIkaede/hust-connect/internal/systemproxy"
 )
@@ -25,7 +26,7 @@ const (
 	DefaultGateway      = "vpn1.hust.edu.cn:443"
 	DefaultSOCKSAddr    = "127.0.0.1:1080"
 	DefaultHTTPAddr     = "127.0.0.1:1081"
-	DesktopTUNAvailable = linuxtun.Supported
+	DesktopTUNAvailable = platform.Supported
 )
 
 type Options struct {
@@ -64,7 +65,7 @@ var (
 	ErrSystemProxyActive      = systemproxy.ErrActive
 	ErrSystemProxyConflict    = systemproxy.ErrConflict
 	ErrSystemProxyApply       = errors.New("could not enable the system proxy")
-	ErrDesktopTUN             = linuxtun.ErrDesktopTUN
+	ErrDesktopTUN             = platform.ErrDesktopTUN
 )
 
 func RecoverSystemProxy(ctx context.Context) error { return systemproxy.Recover(ctx) }
@@ -174,17 +175,17 @@ func connectionOptions(opts Options) (core.Options, error) {
 
 func runTUN(ctx context.Context, opts Options, ready func()) (runErr error) {
 	config := opts.TUN
-	var platform linuxtun.Platform
+	var desktop platform.Platform
 	if config == nil {
 		var err error
-		platform, err = linuxtun.Prepare(ctx)
+		desktop, err = platform.Prepare(ctx)
 		if err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
 			return fmt.Errorf("%w: %w", ErrDesktopTUN, err)
 		}
-		config = &TUNConfig{UnderlayDialer: platform.Dialer, PublicDNS: platform.PublicDNS}
+		config = &TUNConfig{UnderlayDialer: desktop.Dialer, PublicDNS: desktop.PublicDNS}
 	} else if config.Device == nil && config.Open == nil {
 		return errors.New("TUN mode requires a packet device")
 	}
@@ -225,7 +226,12 @@ func runTUN(ctx context.Context, opts Options, ready func()) (runErr error) {
 				return err
 			}
 		} else {
-			device, network, err = platform.Open(ctx, prefixes, domains)
+			var attachment platform.Attachment
+			attachment, err = desktop.Open(ctx, prefixes, domains)
+			if err == nil {
+				device = desktopPacketDevice{ReadWriteCloser: attachment.Packets, mtu: attachment.MTU}
+				network = core.TUNOptions{DNS: attachment.DNS, DomainPrefix: attachment.DomainPrefix}
+			}
 		}
 		if err != nil {
 			if err == context.Canceled || err == context.DeadlineExceeded {
@@ -238,3 +244,12 @@ func runTUN(ctx context.Context, opts Options, ready func()) (runErr error) {
 	device = nil
 	return conn.RunTUN(ctx, ownedDevice, network, ready)
 }
+
+type desktopPacketDevice struct {
+	io.ReadWriteCloser
+	mtu uint32
+}
+
+func (d desktopPacketDevice) ReadPacket(p []byte) (int, error)  { return d.Read(p) }
+func (d desktopPacketDevice) WritePacket(p []byte) (int, error) { return d.Write(p) }
+func (d desktopPacketDevice) MTU() uint32                       { return d.mtu }

@@ -11,13 +11,13 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/HIkaede/hust-connect/internal/core/atrust"
-	"github.com/HIkaede/hust-connect/internal/core/policy"
-	"github.com/HIkaede/hust-connect/internal/core/routing"
+	"github.com/HIkaede/hust-connect/internal/core/log"
 	"golang.org/x/net/dns/dnsmessage"
 	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/tcpip"
@@ -33,6 +33,15 @@ import (
 func TestRunTUNPacketFlows(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
 	defer cancel()
+	events := make(chan string, 256)
+	log.SetRouteDebugSink(func(line string) {
+		select {
+		case events <- line:
+		default:
+		}
+	})
+	t.Cleanup(func() { log.SetRouteDebugSink(nil) })
+
 	hostIP := netip.MustParseAddr("198.51.100.8")
 	campusIP := netip.MustParseAddr("192.0.2.20")
 	publicCampusIP := netip.MustParseAddr("210.42.108.232")
@@ -58,9 +67,9 @@ func TestRunTUNPacketFlows(t *testing.T) {
 	publicDNS := &net.Resolver{PreferGo: true, Dial: func(context.Context, string, string) (net.Conn, error) {
 		return tunTestDNS(hostIP), nil
 	}}
-	router := routing.NewWithUnderlay(vpn, nil, policy.DomainResources{
+	router := newRouterWithUnderlay(vpn, nil, DomainResources{
 		"private.example": {{Protocol: "tcp", PortMin: port, PortMax: port, AppID: "private", Addresses: []net.IP{hostIP.AsSlice()}}},
-	}, policy.NewIPIndex([]policy.IPResource{
+	}, NewIPIndex([]IPResource{
 		{IPMin: campusDNS, IPMax: campusDNS, PortMin: 53, PortMax: 53, Protocol: "udp", AppID: "campus-dns"},
 		{IPMin: publicCampusIP.AsSlice(), IPMax: publicCampusIP.AsSlice(), PortMin: httpsPort, PortMax: httpsPort, Protocol: "tcp", AppID: "denied-tcp"},
 		{IPMin: privateCampusIP.AsSlice(), IPMax: privateCampusIP.AsSlice(), PortMin: httpsPort, PortMax: httpsPort, Protocol: "tcp", AppID: "denied-tcp"},
@@ -177,6 +186,8 @@ func TestRunTUNPacketFlows(t *testing.T) {
 		t.Fatalf("denied private connection read: %v, want EOF", err)
 	}
 
+	assertTUNFallbackTrace(t, ctx, events, publicCampusIP.String())
+
 	// Leave a TCP handshake half open as well as established TCP and UDP
 	// flows. RunTUN must abort it without waiting for SYN retransmissions.
 	handshakeCtx, stopHandshake := context.WithCancel(ctx)
@@ -207,10 +218,32 @@ func TestRunTUNPacketFlows(t *testing.T) {
 	}
 }
 
+func assertTUNFallbackTrace(t *testing.T, ctx context.Context, events <-chan string, rawTarget string) {
+	t.Helper()
+	var fallbackFlow string
+	for {
+		select {
+		case line := <-events:
+			if strings.Contains(line, rawTarget) || strings.Contains(line, "private.example") {
+				t.Fatalf("route trace leaked a raw target: %q", line)
+			}
+			flow, event, _ := strings.Cut(line, " stage=")
+			if strings.HasPrefix(event, "fallback initial=tcp-tunnel status=0x02") {
+				fallbackFlow = flow
+			}
+			if fallbackFlow != "" && flow == fallbackFlow && event == "final exit=direct fallback=true" {
+				return
+			}
+		case <-ctx.Done():
+			t.Fatal("missing correlated TUN fallback and final direct exit")
+		}
+	}
+}
+
 func TestRunTUNPreservesDeviceErrors(t *testing.T) {
 	readErr := errors.New("device read failed")
 	closeErr := errors.New("device close failed")
-	router := routing.New(nil, nil, nil, nil)
+	router := newRouter(nil, nil, nil, nil)
 	defer router.Close()
 	connection := &Connection{lifecycle: t.Context(), router: router, tunReady: true}
 	device := &failedTUNDevice{readErr: readErr, closeErr: closeErr}
@@ -228,9 +261,30 @@ func TestTUNDNSCampusFailureStaysInCampusView(t *testing.T) {
 		t.Error("campus DNS query reached the public resolver")
 		return nil, errors.New("unexpected public DNS query")
 	}}
-	router := routing.NewWithUnderlay(nil, nil, nil, nil, nil, publicDNS)
+	router := newRouterWithUnderlay(nil, nil, nil, nil, nil, publicDNS)
 	defer router.Close()
-	dns := newTUNDNS(netip.MustParsePrefix("198.18.0.0/24"), router.LookupTUNHost)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	connection := &Connection{lifecycle: ctx, router: router, tunReady: true}
+	device, appLink := net.Pipe()
+	defer appLink.Close()
+	dnsIP := netip.MustParseAddr("192.0.2.53")
+	ready := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		done <- connection.RunTUN(ctx, tunTestDevice{device}, TUNOptions{
+			DNS: dnsIP, DomainPrefix: netip.MustParsePrefix("198.18.0.0/24"),
+		}, func() { close(ready) })
+	}()
+	select {
+	case <-ready:
+	case err := <-done:
+		t.Fatalf("TUN stopped before readiness: %v", err)
+	case <-ctx.Done():
+		t.Fatal("TUN did not start")
+	}
+	app := tunTestNetwork(t, ctx, appLink, nil)
+	client := tunTestDial(t, ctx, app, false, dnsIP, 53)
 	query := dnsmessage.Message{Questions: []dnsmessage.Question{{
 		Name: dnsmessage.MustNewName("service.hust.edu.cn."), Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET,
 	}}}
@@ -238,8 +292,16 @@ func TestTUNDNSCampusFailureStaysInCampusView(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if _, err := client.Write(packet); err != nil {
+		t.Fatal(err)
+	}
+	var response [512]byte
+	n, err := client.Read(response[:])
+	if err != nil {
+		t.Fatal(err)
+	}
 	var reply dnsmessage.Message
-	if err := reply.Unpack(dns.answer(t.Context(), packet, true)); err != nil {
+	if err := reply.Unpack(response[:n]); err != nil {
 		t.Fatal(err)
 	}
 	if reply.RCode != dnsmessage.RCodeServerFailure || len(reply.Answers) != 0 {
@@ -347,7 +409,11 @@ type tunTestVPN struct {
 	campusIP, hostIP netip.Addr
 }
 
-func (v tunTestVPN) DialTCP(_ context.Context, dest *net.TCPAddr, route policy.Route) (net.Conn, error) {
+func (v tunTestVPN) DialL3TCP(ctx context.Context, dest *net.TCPAddr, route Route) (net.Conn, error) {
+	return v.DialTCPTunnel(ctx, dest, route)
+}
+
+func (v tunTestVPN) DialTCPTunnel(_ context.Context, dest *net.TCPAddr, route Route) (net.Conn, error) {
 	if route.AppID == "denied-tcp" {
 		return nil, atrust.ErrTCPTunnelConnectionNotAllowed
 	}
@@ -358,7 +424,7 @@ func (v tunTestVPN) DialTCP(_ context.Context, dest *net.TCPAddr, route policy.R
 	return tunTestEcho("tunnel"), nil
 }
 
-func (v tunTestVPN) DialUDP(_ context.Context, dest *net.UDPAddr, route policy.Route) (net.Conn, error) {
+func (v tunTestVPN) DialUDP(_ context.Context, dest *net.UDPAddr, route Route) (net.Conn, error) {
 	if route.AppID != "campus-dns" || dest.String() != "202.114.0.131:53" {
 		v.t.Errorf("unexpected tunnel UDP dial to %s via %+v", dest, route)
 		return nil, errors.New("unexpected tunnel UDP dial")

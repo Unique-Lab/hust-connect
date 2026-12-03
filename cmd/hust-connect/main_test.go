@@ -57,7 +57,8 @@ func TestRunWithSavedSession(t *testing.T) {
 		"appInfo":[{"apps":[{"id":"campus-app","nodeGroupID":"test-group","accessModel":"L3VPN",
 		"addressList":[{"protocol":"tcp","port":"80","host":"campus.test","ip":["192.0.2.10"]}]}]}],
 		"config":{"nodeGroupConf":{"majorNodeGroup":{"id":"test-group"},"nodeGroupList":[{
-		"id":"test-group","addressInfo":[{"type":"wan","address":%q}]}]}}}}}}`
+		"id":"test-group","addressInfo":[{"type":"wan","address":%q}]}]}}}},
+		"sdpPolicy":{"data":{"clientOption":{"tun0rtt":{"enable":true}}}}}}`
 	gateway := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/public/manifest":
@@ -243,6 +244,9 @@ func serveTestNode(conn net.Conn, sid string) error {
 		var destination [4]byte
 		if _, err := io.ReadFull(reader, destination[:]); err != nil {
 			return err
+		}
+		if destination[2] != 0 {
+			return fmt.Errorf("TCP tunnel mode followed resource policy instead of manifest")
 		}
 		length := 4
 		if destination[3] == 3 {

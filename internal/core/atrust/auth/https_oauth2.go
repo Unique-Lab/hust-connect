@@ -10,34 +10,21 @@ import (
 	"net/http"
 
 	"github.com/HIkaede/hust-connect/internal/core/authchallenge"
-	"github.com/HIkaede/hust-connect/internal/core/log"
+	"log"
 )
 
 const httpsOauth2Path = "/passport/v1/auth/httpsOauth2"
 
-type HTTPSOauth2Login struct {
-	Domain       string
-	SelectDomain func([]AuthInfo) (string, error)
-}
-
-func (m HTTPSOauth2Login) AuthType() string {
-	return "auth/httpsOauth2"
-}
-
-func (m HTTPSOauth2Login) selectAuthInfo(available []AuthInfo) (AuthInfo, error) {
-	domain := m.Domain
-	if m.SelectDomain != nil {
-		selected, err := m.SelectDomain(available)
-		if err != nil {
-			return AuthInfo{}, err
-		}
-		domain = selected
+func selectOAuth2Info(available []AuthInfo, selectDomain LoginMethod) (AuthInfo, error) {
+	domain, err := selectDomain(available)
+	if err != nil {
+		return AuthInfo{}, err
 	}
 
 	var selected AuthInfo
 	matches := 0
 	for _, candidate := range available {
-		if candidate.AuthType == m.AuthType() && candidate.LoginDomain == domain {
+		if candidate.AuthType == "auth/httpsOauth2" && candidate.LoginDomain == domain {
 			selected = candidate
 			matches++
 		}
@@ -48,7 +35,7 @@ func (m HTTPSOauth2Login) selectAuthInfo(available []AuthInfo) (AuthInfo, error)
 	return selected, nil
 }
 
-func (m HTTPSOauth2Login) login(s *Session, authInfo AuthInfo) error {
+func (s *Session) loginOAuth2(authInfo AuthInfo) error {
 	callback, err := s.interactiveHttpsOauth2(authInfo.LoginURL)
 	if err != nil {
 		return err
@@ -58,7 +45,7 @@ func (m HTTPSOauth2Login) login(s *Session, authInfo AuthInfo) error {
 		return err
 	}
 
-	_, _, err = s.authConfig(true, false)
+	_, _, err = s.authConfig(s.ctx, authAfterOAuth)
 	return err
 }
 
@@ -82,13 +69,11 @@ func (s *Session) httpsOauth2(callback string) error {
 	}
 	log.Println("Perform GET /passport/v1/auth/httpsOauth2")
 
-	req, err := http.NewRequest("GET", callback, nil)
+	req, err := http.NewRequestWithContext(s.ctx, http.MethodGet, callback, nil)
 	if err != nil {
 		return fmt.Errorf("invalid OAuth2 callback request")
 	}
-	req.Header.Set("User-Agent", UserAgent)
-	req.Header.Set("x-csrf-token", s.csrfToken)
-	req.Header.Set("x-sdp-traceid", s.randSdpId())
+	s.setControlHeaders(req)
 
 	prevCheckRedirect := s.client.CheckRedirect
 	s.client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
@@ -96,7 +81,7 @@ func (s *Session) httpsOauth2(callback string) error {
 	}
 	defer func() { s.client.CheckRedirect = prevCheckRedirect }()
 
-	resp, err := s.request(req)
+	resp, err := s.client.Do(req)
 	if err != nil {
 		return fmt.Errorf("OAuth2 callback request failed. Restart login to obtain a new authorization code")
 	}

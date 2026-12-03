@@ -45,7 +45,7 @@ func TestHandshakeCancellationInterruptsInitialWrite(t *testing.T) {
 }
 
 func TestTunnelTLSConfigUsesUpstreamDefaults(t *testing.T) {
-	config := (&Client{}).tunnelTLSConfig()
+	config := (&Control{}).tunnelTLSConfig()
 
 	if !config.InsecureSkipVerify {
 		t.Fatal("default tunnel TLS should match upstream compatibility behavior")
@@ -58,14 +58,6 @@ func TestTunnelTLSConfigUsesUpstreamDefaults(t *testing.T) {
 	}
 	if config.MinVersion != 0 || config.MaxVersion != 0 {
 		t.Fatal("official tunnel transport does not override Go's TLS version defaults")
-	}
-}
-
-func TestTunnelTLSConfigUsesKeyLogWriter(t *testing.T) {
-	var writer bytes.Buffer
-	config := (&Client{tlsKeyLogWriter: &writer}).tunnelTLSConfig()
-	if config.KeyLogWriter != &writer {
-		t.Fatal("tunnel TLS config did not receive the client key-log writer")
 	}
 }
 
@@ -115,7 +107,7 @@ func TestTunnelTLSWithDefaultAndExplicitTrust(t *testing.T) {
 		{"wrong DNS name", "wrong.invalid", roots, false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			c := NewClient(ClientOptions{RootCAs: tt.roots, TunnelServerName: tt.identity})
+			c := NewControl(ControlOptions{RootCAs: tt.roots, TunnelServerName: tt.identity})
 			defer c.Close()
 			conn, err := dialTLSContext(t.Context(), &net.Dialer{}, "tcp", server.Listener.Addr().String(), c.tunnelTLSConfig())
 			if conn != nil {

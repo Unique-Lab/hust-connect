@@ -13,7 +13,7 @@ import (
 	"time"
 
 	"github.com/HIkaede/hust-connect/internal/core/atrust/auth"
-	"github.com/HIkaede/hust-connect/internal/core/log"
+	"log"
 )
 
 type sessionTicket struct {
@@ -21,38 +21,48 @@ type sessionTicket struct {
 	generation uint64
 }
 
-func (c *Client) sessionSID() (sessionTicket, error) {
-	c.sessionMu.RLock()
-	defer c.sessionMu.RUnlock()
-	return c.ticket, c.sessionErr
+// A snapshot is handed to transport by value. Node maps are copied on publish
+// and remain immutable for readers holding older snapshots.
+type gatewaySnapshot struct {
+	ticket     sessionTicket
+	sessionErr error
+	nodes      nodeSnapshot
 }
 
-func (c *Client) setSessionSID(sid string, err error) {
-	c.sessionMu.Lock()
-	c.ticket = sessionTicket{sid, c.ticket.generation + 1}
-	c.sessionErr = err
-	c.sessionMu.Unlock()
+func (c *Control) snapshot() gatewaySnapshot {
+	c.snapshotMu.RLock()
+	defer c.snapshotMu.RUnlock()
+	return c.current
 }
 
-func (c *Client) invalidateSession(generation uint64, err error) {
+func (s gatewaySnapshot) sessionSID() (sessionTicket, error) { return s.ticket, s.sessionErr }
+
+func (c *Control) setSessionSID(sid string, err error) {
+	c.snapshotMu.Lock()
+	defer c.snapshotMu.Unlock()
+	c.current.ticket = sessionTicket{sid, c.current.ticket.generation + 1}
+	c.current.sessionErr = err
+}
+
+func (c *Control) invalidateSession(generation uint64, err error) {
 	c.updateSession(generation, "", err)
 }
 
-func (c *Client) updateSession(generation uint64, sid string, err error) bool {
-	c.sessionMu.Lock()
-	defer c.sessionMu.Unlock()
-	if c.ticket.generation != generation {
+func (c *Control) updateSession(generation uint64, sid string, err error) bool {
+	c.snapshotMu.Lock()
+	defer c.snapshotMu.Unlock()
+	if c.current.ticket.generation != generation {
 		return false
 	}
-	c.ticket = sessionTicket{sid, generation + 1}
-	c.sessionErr = err
+	c.current.ticket = sessionTicket{sid, generation + 1}
+	c.current.sessionErr = err
 	if err != nil {
 		c.lifecycleCancel(err)
 	}
 	return true
 }
 
-func (c *Client) startSessionRefresh(refresh func(context.Context) (auth.LoginResult, error), data auth.ClientAuthData, save func([]byte) error, interval time.Duration) {
+func (c *Control) startSessionRefresh(refresh func(context.Context) (auth.LoginResult, error), data auth.ClientAuthData, save func([]byte) error, interval time.Duration) {
 	c.refreshDone = make(chan struct{})
 	go func() {
 		defer close(c.refreshDone)
@@ -64,7 +74,7 @@ func (c *Client) startSessionRefresh(refresh func(context.Context) (auth.LoginRe
 				return
 			case <-timer.C:
 			}
-			ticket, _ := c.sessionSID()
+			ticket := c.snapshot().ticket
 			snapshot, err := refresh(c.lifecycleCtx)
 			if c.lifecycleCtx.Err() != nil {
 				return

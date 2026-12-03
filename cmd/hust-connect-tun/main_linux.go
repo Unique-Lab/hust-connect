@@ -10,14 +10,14 @@ import (
 	"log"
 	"os"
 
-	"github.com/HIkaede/hust-connect/internal/linuxtun"
+	"github.com/HIkaede/hust-connect/internal/platform"
 )
 
 func main() {
 	if len(os.Args) != 2 {
 		log.Fatal("expected one TUN control socket")
 	}
-	if err := linuxtun.RunHelper(os.Args[1]); err != nil {
+	if err := platform.RunHelper(os.Args[1]); err != nil {
 		log.Fatal(err)
 	}
 }

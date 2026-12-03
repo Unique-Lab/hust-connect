@@ -18,10 +18,8 @@ import (
 const DefaultDomain = "customOAuth39725"
 
 func LoginMethod(domain string) auth.LoginMethod {
-	return auth.HTTPSOauth2Login{
-		SelectDomain: func(available []auth.AuthInfo) (string, error) {
-			return selectDomain(available, domain)
-		},
+	return func(available []auth.AuthInfo) (string, error) {
+		return selectDomain(available, domain)
 	}
 }
 
