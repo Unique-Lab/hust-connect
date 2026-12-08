@@ -11,6 +11,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -271,5 +272,23 @@ func serveTestNode(conn net.Conn, sid string) error {
 		return err
 	default:
 		return fmt.Errorf("unexpected tunnel type: %x", header[2])
+	}
+}
+
+func TestOnlyCanceledDoesNotHideCleanupFailure(t *testing.T) {
+	cleanup := errors.New("close TUN device")
+	for _, tc := range []struct {
+		err  error
+		want bool
+	}{
+		{nil, false}, {context.Canceled, true},
+		{fmt.Errorf("stop: %w", context.Canceled), true},
+		{errors.Join(context.Canceled, fmt.Errorf("stop: %w", context.Canceled)), true},
+		{fmt.Errorf("stop: %w", errors.Join(context.Canceled, cleanup)), false},
+		{cleanup, false}, {context.DeadlineExceeded, false},
+	} {
+		if got := isOnlyCanceled(tc.err); got != tc.want {
+			t.Errorf("isOnlyCanceled(%v) = %v, want %v", tc.err, got, tc.want)
+		}
 	}
 }

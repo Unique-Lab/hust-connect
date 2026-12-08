@@ -25,9 +25,24 @@ type Client struct {
 	session   controller.Controller
 	lifecycle sync.Mutex
 	loginMu   sync.Mutex
-	nextID    int64
+	attemptID int64
+	nextLogin int64
 	pending   *loginAttempt
 }
+
+// ClientSnapshot is one immutable view of an accepted VPN attempt. The attempt
+// ID stays the same through cleanup and changes only when a new start is accepted.
+type ClientSnapshot struct {
+	attemptID int64
+	status    string
+	errorCode string
+	login     *LoginRequest
+}
+
+func (s *ClientSnapshot) AttemptID() int64            { return s.attemptID }
+func (s *ClientSnapshot) Status() string              { return s.status }
+func (s *ClientSnapshot) ErrorCode() string           { return s.errorCode }
+func (s *ClientSnapshot) PendingLogin() *LoginRequest { return s.login }
 
 // RouteLogger receives only opt-in, redacted route diagnostics.
 type RouteLogger interface {
@@ -55,8 +70,38 @@ func (c *Client) Stop() bool {
 	return c.session.Stop(ctx) == nil
 }
 
-func (c *Client) Status() string {
-	switch c.session.State().Status {
+// Snapshot keeps state, error code and pending login from the same attempt.
+func (c *Client) Snapshot() *ClientSnapshot {
+	c.loginMu.Lock()
+	defer c.loginMu.Unlock()
+	state := c.session.State()
+	view := &ClientSnapshot{
+		attemptID: c.attemptID,
+		status:    statusName(state.Status),
+		errorCode: errorCode(state.Err),
+	}
+	if state.Status == controller.Connecting {
+		view.login = c.pendingLoginLocked()
+	}
+	return view
+}
+
+// startSession is called with lifecycle held. Keep the accepted start and its
+// ID under the same lock used by Snapshot and by the login handler.
+func (c *Client) startSession(ctx context.Context, opts controller.Options) bool {
+	c.loginMu.Lock()
+	defer c.loginMu.Unlock()
+	if err := c.session.Start(ctx, opts); err != nil {
+		return false
+	}
+	c.attemptID++
+	return true
+}
+
+func (c *Client) Status() string { return statusName(c.session.State().Status) }
+
+func statusName(status controller.Status) string {
+	switch status {
 	case controller.Connecting:
 		return "connecting"
 	case controller.Connected:
@@ -70,7 +115,10 @@ func (c *Client) Status() string {
 
 // LastError returns a stable code without remote error text.
 func (c *Client) LastError() string {
-	err := c.session.State().Err
+	return errorCode(c.session.State().Err)
+}
+
+func errorCode(err error) string {
 	var certErr *tls.CertificateVerificationError
 	var setupErr *atrust.SetupError
 	switch {

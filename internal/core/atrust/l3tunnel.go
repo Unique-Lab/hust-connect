@@ -9,6 +9,7 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"net"
 	"slices"
 	"sync"
@@ -25,15 +26,17 @@ type tunnelIdentity struct {
 
 // TransportSetup is the read-only gateway feed and initial transport settings.
 type TransportSetup struct {
-	ctx           context.Context
-	snapshot      func() gatewaySnapshot
-	rejectSession func(uint64, error)
-	nodesChanged  <-chan struct{}
-	vip           net.IP
-	identity      tunnelIdentity
-	zeroRTT       bool
-	dialer        UnderlayDialer
-	tunnelTLS     *tls.Config
+	ctx             context.Context
+	snapshot        func() gatewaySnapshot
+	withSnapshot    func(func(gatewaySnapshot) bool) bool
+	rejectSession   func(uint64, error)
+	rejectHandshake func(generation uint64, group, addr string, err error)
+	nodesChanged    <-chan struct{}
+	vip             net.IP
+	identity        tunnelIdentity
+	zeroRTT         bool
+	dialer          UnderlayDialer
+	tunnelTLS       *tls.Config
 }
 
 // DataPlane owns TCP tunnel dialing, L3 connections, VIP and flow state.
@@ -48,6 +51,7 @@ type DataPlane struct {
 	groups            map[string]*l3Group
 	connsMu           sync.Mutex
 	pendingBytes      atomic.Int64
+	packetDrops       l3PacketDropCounters
 	connect           func(context.Context, string, *conntrackMgr) (*l3TunnelConn, error)
 	reconnectInterval time.Duration
 
@@ -63,7 +67,7 @@ type DataPlane struct {
 }
 
 type l3Group struct {
-	conn       *l3TunnelConn
+	conn       *l3TunnelConn // active, not merely the currently preferred node
 	connecting *l3TunnelConnectCall
 	manager    *conntrackMgr
 }
@@ -107,26 +111,27 @@ func (t *DataPlane) IP() (net.IP, error) {
 	return slices.Clone(t.vip), nil
 }
 
-func (t *DataPlane) updateVIPLocked(ips []net.IP) {
+func (t *DataPlane) updateVIPLocked(ips []net.IP) error {
 	for _, ip := range ips {
 		ipv4 := ip.To4()
 		if ipv4 == nil {
 			continue
 		}
 		if t.vip.Equal(ipv4) {
-			return
+			return nil
 		}
 		if t.applyVIP == nil {
-			return
+			return errors.New("no consumer for updated L3 virtual IP")
 		}
 		if err := t.applyVIP(slices.Clone(ipv4)); err != nil {
-			log.Printf("Failed to apply updated l3-tunnel virtual IP %s: %v", ipv4, err)
-			return
+			return fmt.Errorf("apply updated L3 virtual IP: %w", err)
 		}
 		t.vip = slices.Clone(ipv4)
 		log.Printf("Updated l3-tunnel virtual IP: %s", ipv4)
-		return
+		return nil
 	}
+	// An IPv6-only notification leaves the running IPv4 address unchanged.
+	return nil
 }
 
 func (t *DataPlane) watchNodes() {
@@ -138,7 +143,7 @@ func (t *DataPlane) watchNodes() {
 		case <-t.closeCh:
 			return
 		case <-t.setup.nodesChanged:
-			t.evictStaleConns()
+			t.prepareNodeChanges()
 		}
 	}
 }
@@ -244,23 +249,62 @@ func (t *DataPlane) evictConn(nodeGroupID string, conn *l3TunnelConn) {
 	}
 }
 
-func (t *DataPlane) evictStaleConns() {
+// prepareNodeChanges starts at most one candidate per group. The incumbent
+// continues forwarding until publication succeeds, not merely until a probe
+// reports another address.
+func (t *DataPlane) prepareNodeChanges() {
 	t.vipMu.Lock()
-	t.connsMu.Lock()
+	defer t.vipMu.Unlock()
+	if t.setup.ctx.Err() != nil {
+		return
+	}
 	nodes := t.setup.snapshot().nodes
-	var stale []*l3TunnelConn
+	t.connsMu.Lock()
+	defer t.connsMu.Unlock()
+	if t.connect == nil {
+		return
+	}
 	for id, group := range t.groups {
-		addr := nodes.nodeForGroup(id)
-		if group.conn != nil && addr != "" && group.conn.addr != addr {
-			stale = append(stale, group.conn)
-			group.conn = nil
+		if addr := nodes.nodeForGroup(id); addr != "" && group.conn != nil &&
+			group.conn.addr != addr && group.connecting == nil {
+			t.startConnectLocked(id, group, true)
 		}
 	}
-	t.connsMu.Unlock()
-	t.vipMu.Unlock()
-	for _, conn := range stale {
-		_ = conn.Close()
+}
+
+// Serialize selection with notification handling so retiring a superseded
+// candidate cannot lose a concurrent requested switch.
+func (t *DataPlane) nextConnectAddress(id string, call *l3TunnelConnectCall) (string, bool) {
+	t.vipMu.Lock()
+	defer t.vipMu.Unlock()
+	addr := t.setup.snapshot().nodes.nodeForGroup(id)
+	t.connsMu.Lock()
+	defer t.connsMu.Unlock()
+	group := t.groups[id]
+	if group == nil || group.connecting != call {
+		return "", false
 	}
+	if group.conn != nil && group.conn.addr == addr && isOpenL3Conn(group.conn) {
+		group.connecting = nil
+		return "", false
+	}
+	return addr, true
+}
+
+func isOpenL3Conn(conn *l3TunnelConn) bool {
+	select {
+	case <-conn.closeCh:
+		return false
+	default:
+		return true
+	}
+}
+
+func (t *DataPlane) hasOtherActiveConn(id, addr string) bool {
+	t.connsMu.Lock()
+	defer t.connsMu.Unlock()
+	g := t.groups[id]
+	return g != nil && g.conn != nil && g.conn.addr != addr && isOpenL3Conn(g.conn)
 }
 
 func (t *DataPlane) forwardFromConn(nodeGroupID string, conn *l3TunnelConn) {
@@ -326,7 +370,10 @@ func (t *DataPlane) connectWithRetry(nodeGroupID string, call *l3TunnelConnectCa
 			return
 		default:
 		}
-		addr := t.setup.snapshot().nodes.nodeForGroup(nodeGroupID)
+		addr, proceed := t.nextConnectAddress(nodeGroupID, call)
+		if !proceed {
+			return
+		}
 		if addr == "" {
 			continue
 		}
@@ -335,9 +382,12 @@ func (t *DataPlane) connectWithRetry(nodeGroupID string, call *l3TunnelConnectCa
 		cancel()
 		if err != nil {
 			var rejected *l3HandshakeRejection
-			if errors.As(err, &rejected) && t.setup.rejectSession != nil && t.setup.ctx.Err() == nil &&
-				t.setup.snapshot().nodes.nodeForGroup(nodeGroupID) == addr {
-				t.setup.rejectSession(rejected.generation, err)
+			if errors.As(err, &rejected) && t.setup.rejectHandshake != nil {
+				t.vipMu.Lock()
+				if t.setup.ctx.Err() == nil && !t.hasOtherActiveConn(nodeGroupID, addr) {
+					t.setup.rejectHandshake(rejected.generation, nodeGroupID, addr, err)
+				}
+				t.vipMu.Unlock()
 			}
 			continue
 		}
@@ -352,56 +402,73 @@ func (t *DataPlane) connectWithRetry(nodeGroupID string, call *l3TunnelConnectCa
 
 func (t *DataPlane) publishConn(nodeGroupID string, call *l3TunnelConnectCall, conn *l3TunnelConn) bool {
 	t.vipMu.Lock()
-	defer t.vipMu.Unlock()
-	if t.setup.ctx.Err() != nil || t.setup.snapshot().nodes.nodeForGroup(nodeGroupID) != conn.addr {
-		return false
-	}
-	t.connsMu.Lock()
-	group := t.groups[nodeGroupID]
-	t.connsMu.Unlock()
-	if group == nil {
-		return false
-	}
-
-	// Packets and subsequent VIP notifications may arrive as soon as the
-	// connection starts. Apply the accepted handshake's VIP before exposing it.
-	t.updateVIPLocked(conn.initialVIP)
-	conn.initialVIP = nil
-	t.connsMu.Lock()
-	group.connecting, group.conn = nil, conn
-	call.conn = conn
-	if conn.ready != nil {
-		conn.onVIP = func(ips []net.IP) { t.updateConnVIP(nodeGroupID, conn, ips) }
-		conn.info.onSessionInvalid = func(generation uint64, err error) {
-			if t.setup.rejectSession != nil && t.activeConn(nodeGroupID, conn) {
-				t.setup.rejectSession(generation, err)
-			}
+	var previous *l3TunnelConn
+	defer func() {
+		t.vipMu.Unlock()
+		if previous != nil && previous != conn {
+			_ = previous.Close()
 		}
-		close(conn.ready)
+	}()
+	publish := func(snapshot gatewaySnapshot) bool {
+		if t.setup.ctx.Err() != nil || snapshot.nodes.nodeForGroup(nodeGroupID) != conn.addr ||
+			(conn.sessionGeneration != 0 && snapshot.ticket.generation != conn.sessionGeneration) {
+			return false
+		}
+		t.connsMu.Lock()
+		group := t.groups[nodeGroupID]
+		current := group != nil && group.connecting == call
+		t.connsMu.Unlock()
+		if !current {
+			return false
+		}
+
+		// A connection remains unpublished until the stack accepted its
+		// handshake VIP. The callback must not run under connsMu.
+		if err := t.updateVIPLocked(conn.initialVIP); err != nil {
+			log.Printf("L3 tunnel not activated: %v", err)
+			return false
+		}
+		if t.setup.ctx.Err() != nil {
+			return false
+		}
+		conn.initialVIP = nil
+		t.connsMu.Lock()
+		defer t.connsMu.Unlock()
+		previous = group.conn
+		group.connecting, group.conn = nil, conn
+		call.conn = conn
+		if conn.ready != nil {
+			conn.onVIP = func(ips []net.IP) { t.updateConnVIP(nodeGroupID, conn, ips) }
+			conn.info.onSessionInvalid = func(generation uint64, err error) {
+				t.vipMu.Lock()
+				defer t.vipMu.Unlock()
+				if t.setup.rejectSession != nil && t.activeConn(nodeGroupID, conn) {
+					t.setup.rejectSession(generation, err)
+				}
+			}
+			close(conn.ready)
+		}
+		close(call.done)
+		return true
 	}
-	close(call.done)
-	t.connsMu.Unlock()
-	return true
+	if t.setup.withSnapshot != nil {
+		return t.setup.withSnapshot(publish)
+	}
+	return publish(t.setup.snapshot())
 }
 
 func (t *DataPlane) updateConnVIP(nodeGroupID string, conn *l3TunnelConn, ips []net.IP) {
 	t.vipMu.Lock()
 	defer t.vipMu.Unlock()
 	if t.activeConn(nodeGroupID, conn) {
-		t.updateVIPLocked(ips)
+		if err := t.updateVIPLocked(ips); err != nil {
+			log.Printf("L3 tunnel virtual IP update rejected: %v", err)
+		}
 	}
 }
 
 func (t *DataPlane) activeConn(nodeGroupID string, conn *l3TunnelConn) bool {
-	if t.setup.ctx.Err() != nil {
-		return false
-	}
-	select {
-	case <-conn.closeCh:
-		return false
-	default:
-	}
-	if addr := t.setup.snapshot().nodes.nodeForGroup(nodeGroupID); addr != "" && addr != conn.addr {
+	if t.setup.ctx.Err() != nil || !isOpenL3Conn(conn) {
 		return false
 	}
 	t.connsMu.Lock()

@@ -1,6 +1,6 @@
 # hust-connect
 
-华中科技大学 aTrust VPN 客户端，提供桌面 CLI、GUI 和 Android 系统 VPN。
+华中科技大学 aTrust VPN 的非官方客户端，提供桌面 CLI、GUI 和 Android 系统 VPN。若遇到联网或登录问题，可以暂时停用本客户端，回到[学校指引中的官方 aTrust 客户端](https://ncc.hust.edu.cn/wlyjsfw/fwlb/xbVPN.htm)。
 
 ## 下载
 
@@ -25,13 +25,15 @@ GUI 点击 **Connect**。CLI 运行 `hust-connect`（Windows 使用 `hust-connec
 sudo install -D -o root -g root -m 0755 hust-connect-tun /usr/libexec/hust-connect-tun
 ```
 
+升级 Linux 版时请同时替换安装在 `/usr/libexec` 的 TUN helper。真机检查见[回归清单](docs/device-regression.md)。
+
 aTrust 数据隧道默认跳过节点证书校验。用 `--tunnel-server-name` 启用校验，CLI 还可用 `--ca-file` 加载管理员提供的 CA。登录网关始终校验证书。
 
 ## Android 使用
 
 安装调试 APK，打开 **HUST Connect**，点 **Connect** 并授权系统 VPN。在学校页面登录后，通过手机浏览器或其他应用访问校园资源，例如 `http://gcxl.hust.edu.cn/`。Android 专用 DNS 和浏览器安全 DNS 可能绕过校内解析。
 
-**Disconnect** 会保留登录会话。需要清除时，先断开，再进入 **Settings → Account → Clear saved session**。**Logs** 可查看和复制近期连接事件。
+**Disconnect** 会保留登录会话。需要清除时，先断开，再进入 **Settings → Account → Clear saved session**。**Logs** 可查看和复制近期连接事件。反馈前请检查日志，不要发送账号、会话文件、登录二维码、完整认证 URL 或校园资源清单。普通问题请注明版本、平台和接入方式；涉及账号或安全的细节请私下联系维护者，不要贴到公开 issue。
 
 ## 从源码构建
 

@@ -54,7 +54,7 @@ func (c *Client) StartVPN(platform VPNPlatform, publicDNS, localPrefixes string)
 
 	upstream := netip.AddrPortFrom(server, 53)
 	dialer := protectedDialer(platform, upstream)
-	return c.session.Start(context.Background(), controller.Options{
+	return c.startSession(context.Background(), controller.Options{
 		Mode:             controller.ModeTUN,
 		Gateway:          controller.DefaultGateway,
 		StateFile:        c.statePath,
@@ -67,7 +67,7 @@ func (c *Client) StartVPN(platform VPNPlatform, publicDNS, localPrefixes string)
 				return openTUN(ctx, platform, prefixes, local)
 			},
 		},
-	}) == nil
+	})
 }
 
 func protectedDialer(platform VPNPlatform, upstream netip.AddrPort) *net.Dialer {
@@ -115,6 +115,14 @@ func openTUN(ctx context.Context, platform VPNPlatform, campus, local []netip.Pr
 	file := os.NewFile(uintptr(fd), "Android TUN")
 	if file == nil {
 		return nil, core.TUNOptions{}, errTUN
+	}
+	// EstablishTUN crosses into Android and may finish after Stop canceled us.
+	// It has already transferred the descriptor, so this path must close it.
+	if err := ctx.Err(); err != nil {
+		if closeErr := file.Close(); closeErr != nil {
+			err = errors.Join(err, fmt.Errorf("close canceled Android TUN: %w", closeErr))
+		}
+		return nil, core.TUNOptions{}, err
 	}
 	// A pollable file lets Close wake both packet loops on cancellation.
 	if err := file.SetReadDeadline(time.Time{}); err != nil {

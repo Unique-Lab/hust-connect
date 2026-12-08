@@ -20,9 +20,11 @@ const (
 )
 
 type Snapshot struct {
-	Status Status
-	Mode   Mode
-	Err    error
+	Status        Status
+	Mode          Mode  // requested mode
+	EffectiveMode Mode  // actual mode once connected
+	ProxyIssue    error // nonfatal setup or rollback warning
+	Err           error
 }
 
 // Controller manages one asynchronous session. Its zero value is ready to use.
@@ -73,12 +75,12 @@ func (c *Controller) Start(ctx context.Context, opts Options) error {
 		config := *opts.TUN
 		opts.TUN = &config
 	}
-	return c.startMode(ctx, opts.Mode, func(ctx context.Context, ready func()) error {
-		return run(ctx, opts, ready)
+	return c.startMode(ctx, opts.Mode, func(ctx context.Context, ready func(SessionStatus)) error {
+		return RunWithStatus(ctx, opts, ready)
 	})
 }
 
-func (c *Controller) startMode(ctx context.Context, mode Mode, run func(context.Context, func()) error) error {
+func (c *Controller) startMode(ctx context.Context, mode Mode, run func(context.Context, func(SessionStatus)) error) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.active != nil {
@@ -93,11 +95,11 @@ func (c *Controller) startMode(ctx context.Context, mode Mode, run func(context.
 	c.active = active
 	c.setStateLocked(Snapshot{Status: Connecting, Mode: mode})
 	go func() {
-		err := run(ctx, func() {
+		err := run(ctx, func(result SessionStatus) {
 			c.mu.Lock()
 			defer c.mu.Unlock()
 			if c.state.Status == Connecting && ctx.Err() == nil {
-				c.setStateLocked(Snapshot{Status: Connected, Mode: mode})
+				c.setStateLocked(Snapshot{Status: Connected, Mode: mode, EffectiveMode: result.EffectiveMode, ProxyIssue: result.ProxyIssue})
 			}
 		})
 
@@ -114,7 +116,7 @@ func (c *Controller) startMode(ctx context.Context, mode Mode, run func(context.
 			if ctx.Err() != nil {
 				active.cleanupErr = err
 			}
-		} else if ctx.Err() != nil && errors.Is(err, context.Canceled) {
+		} else if ctx.Err() != nil && errors.Is(err, context.Canceled) && proxyCleanup == nil {
 			err = nil
 		}
 		cancel()
@@ -131,7 +133,9 @@ func (c *Controller) Stop(ctx context.Context) error {
 	active := c.active
 	if active != nil && c.state.Status != Disconnecting {
 		active.cancel()
-		c.setStateLocked(Snapshot{Status: Disconnecting, Mode: c.state.Mode})
+		state := c.state
+		state.Status = Disconnecting
+		c.setStateLocked(state)
 	}
 	c.mu.Unlock()
 	if active == nil {

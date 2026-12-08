@@ -10,10 +10,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"time"
 
 	"github.com/HIkaede/hust-connect/internal/core/atrust/auth"
-	"log"
 )
 
 type sessionTicket struct {
@@ -35,9 +35,21 @@ func (c *Control) snapshot() gatewaySnapshot {
 	return c.current
 }
 
+// withSnapshot serializes a local transport publication with gateway changes.
+// The publication gate excludes writers without holding snapshotMu over local
+// VIP application. The callback may read snapshots but must not mutate Control
+// or perform network I/O.
+func (c *Control) withSnapshot(publish func(gatewaySnapshot) bool) bool {
+	c.publicationMu.Lock()
+	defer c.publicationMu.Unlock()
+	return publish(c.snapshot())
+}
+
 func (s gatewaySnapshot) sessionSID() (sessionTicket, error) { return s.ticket, s.sessionErr }
 
 func (c *Control) setSessionSID(sid string, err error) {
+	c.publicationMu.Lock()
+	defer c.publicationMu.Unlock()
 	c.snapshotMu.Lock()
 	defer c.snapshotMu.Unlock()
 	c.current.ticket = sessionTicket{sid, c.current.ticket.generation + 1}
@@ -48,10 +60,24 @@ func (c *Control) invalidateSession(generation uint64, err error) {
 	c.updateSession(generation, "", err)
 }
 
+// A handshake failure can invalidate Control only if the target node is still
+// desired. Active-tunnel auth failures do not need that check: the old node
+// remains authoritative until a replacement is actually published.
+func (c *Control) invalidateTunnelSession(generation uint64, group, addr string, err error) {
+	c.updateSessionForNode(generation, "", group, addr, err)
+}
+
 func (c *Control) updateSession(generation uint64, sid string, err error) bool {
+	return c.updateSessionForNode(generation, sid, "", "", err)
+}
+
+func (c *Control) updateSessionForNode(generation uint64, sid, group, addr string, err error) bool {
+	c.publicationMu.Lock()
+	defer c.publicationMu.Unlock()
 	c.snapshotMu.Lock()
 	defer c.snapshotMu.Unlock()
-	if c.current.ticket.generation != generation {
+	if c.current.ticket.generation != generation ||
+		(addr != "" && c.current.nodes.nodeForGroup(group) != addr) {
 		return false
 	}
 	c.current.ticket = sessionTicket{sid, generation + 1}

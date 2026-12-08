@@ -5,6 +5,7 @@
 package localproxy
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
@@ -65,11 +66,21 @@ func (l *Listeners) Serve(ctx context.Context, dial DialContext) error {
 			http.Error(w, "upstream request failed", http.StatusBadGateway)
 		},
 	}
+	var handlers sync.WaitGroup
+	var admission sync.Mutex
 	web := &http.Server{
 		BaseContext:       func(net.Listener) context.Context { return ctx },
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       90 * time.Second,
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			admission.Lock()
+			if ctx.Err() != nil {
+				admission.Unlock()
+				return
+			}
+			handlers.Add(1)
+			admission.Unlock()
+			defer handlers.Done()
 			if r.Method == http.MethodConnect {
 				serveConnect(w, r, dial)
 				return
@@ -78,7 +89,17 @@ func (l *Listeners) Serve(ctx context.Context, dial DialContext) error {
 				http.Error(w, "absolute proxy URL required", http.StatusBadRequest)
 				return
 			}
-			forward.ServeHTTP(w, r)
+			if r.Header.Get("Upgrade") == "" {
+				forward.ServeHTTP(w, r)
+				return
+			}
+			upgrade := &upgradeResponse{ResponseWriter: w, ctx: ctx}
+			defer func() {
+				if upgrade.stop != nil {
+					upgrade.stop()
+				}
+			}()
+			forward.ServeHTTP(upgrade, r)
 		}),
 	}
 
@@ -101,10 +122,33 @@ func (l *Listeners) Serve(ctx context.Context, dial DialContext) error {
 	l.Close()
 	_ = web.Close()
 	<-results
+	// HTTP Close does not wait for hijacked handlers. Synchronize
+	// admission after cancellation before waiting for active handlers to drain.
+	admission.Lock()
+	admission.Unlock()
+	handlers.Wait()
 	if cancelled && (errors.Is(err, net.ErrClosed) || errors.Is(err, http.ErrServerClosed)) {
 		return nil
 	}
 	return err
+}
+
+type upgradeResponse struct {
+	http.ResponseWriter
+	ctx  context.Context
+	stop func() bool
+}
+
+func (w *upgradeResponse) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+func (w *upgradeResponse) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	conn, buffered, err := http.NewResponseController(w.ResponseWriter).Hijack()
+	if err == nil {
+		// ReverseProxy closes the upstream on cancellation. Close the hijacked
+		// client too, since an upgrade can be blocked writing to it.
+		w.stop = context.AfterFunc(w.ctx, func() { _ = conn.Close() })
+	}
+	return conn, buffered, err
 }
 
 // The core resolves SOCKS5 domain names using the gateway's resource policy.

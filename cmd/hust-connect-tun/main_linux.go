@@ -7,6 +7,7 @@
 package main
 
 import (
+	"fmt"
 	"log"
 	"os"
 
@@ -14,6 +15,10 @@ import (
 )
 
 func main() {
+	if len(os.Args) == 2 && os.Args[1] == "--protocol-version" {
+		fmt.Println(platform.HelperProtocolVersion)
+		return
+	}
 	if len(os.Args) != 2 {
 		log.Fatal("expected one TUN control socket")
 	}

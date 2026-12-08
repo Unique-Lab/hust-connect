@@ -355,11 +355,7 @@ func (c *l3TunnelConn) WritePacket(meta packetMeta, appID string, pkt []byte) er
 		return c.writeAuthenticatedPacket(token, pkt)
 	}
 
-	err := c.conntrackMgr.cachePacket(ct, pkt)
-	if errors.Is(err, errPendingPacketCacheFull) {
-		return nil
-	}
-	if err != nil {
+	if err := c.conntrackMgr.cachePacket(ct, pkt); err != nil {
 		return err
 	}
 	c.notifyAuth()

@@ -30,12 +30,6 @@ var (
 )
 
 type windowsBackend struct{}
-type winOptions struct {
-	Flags   uint32 `json:"flags"`
-	Server  string `json:"server"`
-	Bypass  string `json:"bypass"`
-	AutoURL string `json:"auto_url"`
-}
 type winOption struct {
 	Option uint32
 	Value  uintptr
@@ -54,6 +48,14 @@ func (windowsBackend) Plan(host, port string) []setting {
 	address := net.JoinHostPort(host, port)
 	b, _ := json.Marshal(winOptions{Flags: 3, Server: "http=" + address + ";https=" + address})
 	return []setting{{Key: windowsKey, Value: value{Present: true, Text: string(b)}}}
+}
+
+func (windowsBackend) superseded(current, after value) bool {
+	return winINETSuperseded(current, after)
+}
+
+func (windowsBackend) validateSnapshot(current, desired value) error {
+	return validateWinINETSnapshot(current, desired)
 }
 
 // WinINet's NULL connection only changes LAN, so refuse active RAS connections

@@ -14,6 +14,7 @@ import (
 	"maps"
 	"net"
 	"net/netip"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -77,9 +78,13 @@ func (e *NodeProbeError) record(err error) {
 }
 
 func getBestNodes(ctx context.Context, nodeGroups map[string]NodeGroup, dialContext UnderlayDialer, tlsConfig *tls.Config) (map[string]string, *NodeProbeError) {
+	return getPreferredNodes(ctx, nodeGroups, dialContext, tlsConfig, nil)
+}
+
+func getPreferredNodes(ctx context.Context, nodeGroups map[string]NodeGroup, dialContext UnderlayDialer, tlsConfig *tls.Config, incumbent map[string]string) (map[string]string, *NodeProbeError) {
 	var failures NodeProbeError
 	nodes := selectBestNodes(nodeGroups, func(nodeGroups map[string][]string) map[string]string {
-		return getBestReachableNodes(ctx, nodeGroups, dialContext, tlsConfig, &failures)
+		return getBestReachableNodes(ctx, nodeGroups, dialContext, tlsConfig, &failures, incumbent)
 	})
 	return nodes, &failures
 }
@@ -107,7 +112,7 @@ func selectBestNodes(nodeGroups map[string]NodeGroup, probe func(map[string][]st
 	return bestNodes
 }
 
-func getBestReachableNodes(ctx context.Context, nodeGroups map[string][]string, dialContext UnderlayDialer, tlsConfig *tls.Config, failures *NodeProbeError) map[string]string {
+func getBestReachableNodes(ctx context.Context, nodeGroups map[string][]string, dialContext UnderlayDialer, tlsConfig *tls.Config, failures *NodeProbeError, incumbent map[string]string) map[string]string {
 	type groupProbe struct {
 		group string
 		nodes []string
@@ -129,7 +134,7 @@ func getBestReachableNodes(ctx context.Context, nodeGroups map[string][]string, 
 				if ctx.Err() != nil {
 					return
 				}
-				node, score, failed := probeNodeGroup(ctx, group.nodes, dialContext, tlsConfig)
+				node, score, failed := probeNodeGroup(ctx, group.nodes, dialContext, tlsConfig, incumbent[group.group])
 				resultMu.Lock()
 				failures.dns += failed.dns
 				failures.tcp += failed.tcp
@@ -152,7 +157,7 @@ func getBestReachableNodes(ctx context.Context, nodeGroups map[string][]string, 
 	return bestNodes
 }
 
-func probeNodeGroup(ctx context.Context, nodes []string, dial UnderlayDialer, tlsConfig *tls.Config) (string, time.Duration, NodeProbeError) {
+func probeNodeGroup(ctx context.Context, nodes []string, dial UnderlayDialer, tlsConfig *tls.Config, incumbent string) (string, time.Duration, NodeProbeError) {
 	results := make([]nodeProbeResult, len(nodes))
 	var workers sync.WaitGroup
 	for i, address := range nodes {
@@ -166,17 +171,31 @@ func probeNodeGroup(ctx context.Context, nodes []string, dial UnderlayDialer, tl
 		})
 	}
 	workers.Wait()
+	return pickProbedNode(nodes, results, incumbent)
+}
+
+func pickProbedNode(nodes []string, results []nodeProbeResult, incumbent string) (string, time.Duration, NodeProbeError) {
 	var bestNode string
-	var bestScore time.Duration
+	var bestScore, incumbentScore time.Duration
+	var incumbentReachable bool
 	var failures NodeProbeError
 	for i, result := range results {
 		score, reachable := nodeProbeScore(result)
 		if !reachable {
 			failures.record(result.LastError)
+			continue
 		}
-		if reachable && (bestNode == "" || score < bestScore) {
+		if incumbent == nodes[i] {
+			incumbentScore, incumbentReachable = score, true
+		}
+		if bestNode == "" || score < bestScore {
 			bestNode, bestScore = nodes[i], score
 		}
+	}
+	// Within the selected WAN or LAN class, switch only for a meaningful gain.
+	// This avoids a full tunnel handshake on ordinary probe jitter.
+	if incumbentReachable && incumbentScore-bestScore < max(20*time.Millisecond, incumbentScore/5) {
+		return incumbent, incumbentScore, failures
 	}
 	return bestNode, bestScore, failures
 }
@@ -224,9 +243,11 @@ func (n nodeSnapshot) nodeForGroup(group string) string {
 
 func (c *Control) publishNodes(nodes nodeSnapshot) {
 	nodes.addresses = maps.Clone(nodes.addresses)
+	c.publicationMu.Lock()
 	c.snapshotMu.Lock()
 	c.current.nodes = nodes
 	c.snapshotMu.Unlock()
+	c.publicationMu.Unlock()
 	select {
 	case c.nodesChanged <- struct{}{}:
 	default:
@@ -245,11 +266,29 @@ func (c *Control) startNodeRefresh(catalog nodeCatalog, config *tls.Config, inte
 				return
 			case <-ticker.C:
 			}
-			nodes, _ := getBestNodes(c.Context(), catalog.groups, c.underlayDialer, config)
+			previous := c.snapshot().nodes
+			nodes, _ := getPreferredNodes(c.Context(), catalog.groups, c.underlayDialer, config, previous.addresses)
 			if c.Context().Err() != nil {
 				return
 			}
-			c.publishNodes(nodeSnapshot{major: catalog.major, addresses: nodes})
+			next := retainNodeSelections(catalog, previous, nodes)
+			if next.major != previous.major || !maps.Equal(next.addresses, previous.addresses) {
+				c.publishNodes(next)
+			}
 		}
 	}()
+}
+
+// A probe round can fail transiently. Keep each last-known address as long as
+// it is still present in the gateway's catalog; never retain removed nodes.
+func retainNodeSelections(catalog nodeCatalog, previous nodeSnapshot, probed map[string]string) nodeSnapshot {
+	next := make(map[string]string, len(catalog.groups))
+	for id, group := range catalog.groups {
+		if addr := probed[id]; addr != "" {
+			next[id] = addr
+		} else if addr := previous.addresses[id]; addr != "" && (slices.Contains(group.WAN, addr) || slices.Contains(group.LAN, addr)) {
+			next[id] = addr
+		}
+	}
+	return nodeSnapshot{major: catalog.major, addresses: next}
 }

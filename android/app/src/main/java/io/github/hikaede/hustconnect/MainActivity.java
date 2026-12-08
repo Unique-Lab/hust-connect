@@ -358,7 +358,7 @@ public final class MainActivity extends Activity {
         if (service.wantsConnection()) {
             service.disconnect();
             render();
-        } else if (!requestingVPN && !service.busy() && service.status().equals("disconnected")) {
+        } else if (!requestingVPN && !service.busy() && service.view().status().equals("disconnected")) {
             permissionMessage = "";
             Intent consent = VpnService.prepare(this);
             if (consent == null) {
@@ -409,11 +409,12 @@ public final class MainActivity extends Activity {
 
     private void render() {
         Client client = service == null ? null : service.client();
-        String state = service == null ? "" : service.status();
+        ConnectionService.View view = service == null ? null : service.view();
+        String state = view == null ? "" : view.status();
         boolean connected = state.equals("connected");
         boolean disconnected = state.equals("disconnected");
 
-        LoginRequest request = state.equals("connecting") ? client.pendingLogin() : null;
+        LoginRequest request = view == null ? null : view.login();
         if (login != null && (request == null || request.attemptID() != login.attemptID())) {
             closeLogin();
         }
@@ -440,7 +441,7 @@ public final class MainActivity extends Activity {
         String actionMessage = service == null ? "" : service.message();
         boolean connectionError = actionMessage.isEmpty() && disconnected;
         if (connectionError) {
-            actionMessage = permissionMessage.isEmpty() ? service.connectionError() : permissionMessage;
+            actionMessage = permissionMessage.isEmpty() ? view.error() : permissionMessage;
         }
         if (!actionMessage.contentEquals(detail.getText())) {
             detail.setText(actionMessage);

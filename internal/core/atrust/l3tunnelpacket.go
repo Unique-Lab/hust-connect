@@ -10,12 +10,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"gvisor.dev/gvisor/pkg/tcpip/header"
-	"log"
 )
 
 var errInvalidPacketLength = errors.New("invalid packet length")
@@ -114,27 +115,65 @@ func (t *DataPlane) rememberFragment(packet header.IPv4, route fragmentRoute) bo
 	return true
 }
 
+type l3PacketDropReason uint8
+
+const (
+	l3DropConnectWait l3PacketDropReason = iota
+	l3DropClosed
+	l3DropAuthTimeout
+	l3DropAuthQueueFull
+	l3PacketDropReasonCount
+)
+
+type l3PacketDropCounters struct {
+	totals      [l3PacketDropReasonCount]atomic.Uint64
+	nextLogUnix atomic.Int64
+}
+
+func (d *l3PacketDropCounters) record(reason l3PacketDropReason) {
+	d.totals[reason].Add(1)
+	now := time.Now()
+	next := d.nextLogUnix.Load()
+	if now.UnixNano() < next || !d.nextLogUnix.CompareAndSwap(next, now.Add(30*time.Second).UnixNano()) {
+		return
+	}
+	log.Printf("L3 packet drops (session totals): connect_wait=%d closed=%d auth_timeout=%d auth_queue_full=%d",
+		d.totals[l3DropConnectWait].Load(), d.totals[l3DropClosed].Load(),
+		d.totals[l3DropAuthTimeout].Load(), d.totals[l3DropAuthQueueFull].Load())
+}
+
 func (t *DataPlane) writePacket(packet header.IPv4, meta packetMeta, appID, nodeGroupID string) error {
-	// Retry a failed write once after evicting the closed connection.
+	// Retry a failed write once after evicting the closed connection. A
+	// transient loss is not a fatal link error to the stack (TCP can retry),
+	// but every discarded outgoing packet here is explicitly accounted for.
 	for range 2 {
 		conn, err := t.getConn(nodeGroupID)
-		if err != nil {
-			if errors.Is(err, context.DeadlineExceeded) || isClosedConnErr(err) {
-				return nil // The group reconnects in the background.
-			}
+		switch {
+		case errors.Is(err, context.DeadlineExceeded):
+			t.packetDrops.record(l3DropConnectWait)
+			return nil // The group reconnects in the background.
+		case isClosedConnErr(err):
+			t.packetDrops.record(l3DropClosed)
+			return nil
+		case err != nil:
 			return err
 		}
 		err = conn.WritePacket(meta, appID, packet)
-		if !isClosedConnErr(err) {
-			if isAuthTimeoutErr(err) {
-				log.Printf("Drop packet after conntrack authentication timed out: %v", err)
-				return nil
-			}
+		switch {
+		case isClosedConnErr(err):
+			t.evictConn(nodeGroupID, conn)
+			t.startReconnect(nodeGroupID)
+		case isAuthTimeoutErr(err):
+			t.packetDrops.record(l3DropAuthTimeout)
+			return nil
+		case errors.Is(err, errPendingPacketCacheFull):
+			t.packetDrops.record(l3DropAuthQueueFull)
+			return nil
+		default:
 			return err
 		}
-		t.evictConn(nodeGroupID, conn)
-		t.startReconnect(nodeGroupID)
 	}
+	t.packetDrops.record(l3DropClosed)
 	return nil
 }
 

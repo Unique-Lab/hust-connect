@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -173,5 +174,144 @@ func assertBody(t *testing.T, response *http.Response, want string) {
 	data, err := io.ReadAll(response.Body)
 	if err != nil || response.StatusCode != http.StatusOK || string(data) != want {
 		t.Fatalf("response = %d %q, %v", response.StatusCode, data, err)
+	}
+}
+
+type delayedCloseConn struct {
+	net.Conn
+	entered, release chan struct{}
+	once             sync.Once
+}
+
+func (c *delayedCloseConn) Close() error {
+	c.once.Do(func() { close(c.entered) })
+	<-c.release
+	return c.Conn.Close()
+}
+
+func TestServeWaitsForHTTPConnectCleanup(t *testing.T) {
+	listeners, err := Listen("127.0.0.1:0", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listeners.Close()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	left, right := net.Pipe()
+	defer right.Close()
+	upstream := &delayedCloseConn{Conn: left, entered: make(chan struct{}), release: make(chan struct{})}
+	release := sync.OnceFunc(func() { close(upstream.release) })
+	defer release()
+	done := make(chan error, 1)
+	go func() {
+		done <- listeners.Serve(ctx, func(context.Context, string, string) (net.Conn, error) {
+			return upstream, nil
+		})
+	}()
+	conn, err := net.DialTimeout("tcp", listeners.http.Addr().String(), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+	_, err = fmt.Fprint(conn, "CONNECT campus.test:443 HTTP/1.1\r\nHost: campus.test:443\r\n\r\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := http.ReadResponse(bufio.NewReader(conn), &http.Request{Method: http.MethodConnect})
+	if err != nil || res.StatusCode != http.StatusOK {
+		t.Fatalf("CONNECT response %v, err %v", res, err)
+	}
+	cancel()
+	select {
+	case <-upstream.entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("CONNECT did not receive cancellation")
+	}
+	select {
+	case err := <-done:
+		t.Fatalf("Serve returned before CONNECT closed: %v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	release()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Serve did not return after CONNECT closed")
+	}
+}
+
+type firstConnListener struct {
+	net.Listener
+	first net.Conn
+}
+
+func (l *firstConnListener) Accept() (net.Conn, error) {
+	if l.first != nil {
+		conn := l.first
+		l.first = nil
+		return conn, nil
+	}
+	return l.Listener.Accept()
+}
+
+func TestServeStopsBackpressuredHTTPUpgrade(t *testing.T) {
+	listeners, err := Listen("127.0.0.1:0", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listeners.Close()
+	client, downstream := net.Pipe()
+	defer client.Close()
+	defer downstream.Close()
+	listeners.http = &firstConnListener{Listener: listeners.http, first: downstream}
+	upstream, origin := net.Pipe()
+	defer origin.Close()
+	defer upstream.Close()
+	deadline := time.Now().Add(3 * time.Second)
+	_ = origin.SetDeadline(deadline)
+	_ = client.SetDeadline(deadline)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- listeners.Serve(ctx, func(context.Context, string, string) (net.Conn, error) {
+			return upstream, nil
+		})
+	}()
+	originResult := make(chan error, 1)
+	go func() {
+		_, err := http.ReadRequest(bufio.NewReader(origin))
+		if err == nil {
+			_, err = fmt.Fprint(origin, "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n")
+		}
+		originResult <- err
+	}()
+	if _, err := fmt.Fprint(client, "GET http://campus.test/ws HTTP/1.1\r\nHost: campus.test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	res, err := http.ReadResponse(bufio.NewReader(client), &http.Request{Method: http.MethodGet})
+	if err != nil || res.StatusCode != http.StatusSwitchingProtocols {
+		t.Fatalf("Upgrade response %v, err %v", res, err)
+	}
+	if err := <-originResult; err != nil {
+		t.Fatal(err)
+	}
+	// The unbuffered downstream cannot accept the payload until the client reads.
+	if _, err := fmt.Fprint(origin, "upgraded payload"); err != nil {
+		t.Fatal(err)
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Serve did not stop while the upgraded client was backpressured")
 	}
 }

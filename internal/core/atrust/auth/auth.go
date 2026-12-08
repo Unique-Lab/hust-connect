@@ -41,6 +41,7 @@ type Cookie struct {
 }
 
 type ClientAuthData struct {
+	Gateway           string          `json:"gateway,omitempty"`
 	Cookies           []Cookie        `json:"cookies"`
 	DeviceID          string          `json:"device_id"`
 	MACAddresses      []string        `json:"mac_addresses,omitempty"`

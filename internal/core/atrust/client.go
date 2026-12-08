@@ -64,9 +64,10 @@ func (e *SetupError) Unwrap() error { return e.Err }
 
 // Control owns authentication, saved state and immutable transport snapshots.
 type Control struct {
-	snapshotMu   sync.RWMutex
-	current      gatewaySnapshot
-	nodesChanged chan struct{}
+	publicationMu sync.Mutex // serializes gateway snapshot writers with local transport publication
+	snapshotMu    sync.RWMutex
+	current       gatewaySnapshot
+	nodesChanged  chan struct{}
 
 	lifecycleCtx     context.Context
 	lifecycleCancel  context.CancelCauseFunc
@@ -147,6 +148,7 @@ func (c *Control) SetupContext(ctx context.Context, options SetupOptions) (*Clie
 	} else {
 		authServerHost = net.JoinHostPort(options.ServerAddress, strconv.Itoa(options.ServerPort))
 	}
+	clientAuthData = scopeClientAuthData(clientAuthData, authServerHost)
 	sess := auth.NewSessionContext(setupCtx, authServerHost, c.rootCAs, c.underlayDialer.DialContext)
 	serverVersionInfo, manifestErr := sess.ServerVersionInfo()
 	serverVersionInfo, err := resolveServerVersionInfo(clientAuthData.ServerVersionInfo, serverVersionInfo, manifestErr)
@@ -208,7 +210,8 @@ func (c *Control) SetupContext(ctx context.Context, options SetupOptions) (*Clie
 	}
 	c.ready = true
 	return prepared.resources, &TransportSetup{
-		ctx: c.Context(), snapshot: c.snapshot, rejectSession: c.invalidateSession, nodesChanged: c.nodesChanged,
+		ctx: c.Context(), snapshot: c.snapshot, withSnapshot: c.withSnapshot, nodesChanged: c.nodesChanged,
+		rejectSession: c.invalidateSession, rejectHandshake: c.invalidateTunnelSession,
 		vip: prepared.vip, identity: prepared.identity, zeroRTT: zeroRTT, dialer: c.underlayDialer, tunnelTLS: tls,
 	}, nil
 }

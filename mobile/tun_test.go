@@ -7,6 +7,7 @@
 package mobile
 
 import (
+	"context"
 	"errors"
 	"net/netip"
 	"os"
@@ -23,10 +24,14 @@ type testVPNPlatform struct {
 
 	address, dns, routes string
 	protectCalls         chan int32
+	onEstablish          func()
 }
 
 func (p *testVPNPlatform) EstablishTUN(address, dns, routes string, mtu int32) (int32, error) {
 	p.address, p.dns, p.routes, p.mtu = address, dns, routes, mtu
+	if p.onEstablish != nil {
+		p.onEstablish()
+	}
 	return int32(p.fd), nil
 }
 
@@ -86,6 +91,27 @@ func TestTUNDeviceClosesPendingRead(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("Close did not wake pending TUN read")
+	}
+}
+
+func TestTUNClosesDescriptorWhenCanceledDuringEstablish(t *testing.T) {
+	var fds [2]int
+	if err := unix.Pipe2(fds[:], unix.O_NONBLOCK|unix.O_CLOEXEC); err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(fds[1])
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	device, _, err := openTUN(ctx, &testVPNPlatform{fd: fds[0], onEstablish: cancel}, nil, nil)
+	if device != nil {
+		_ = device.Close()
+		t.Fatal("establishment returned a device after cancellation")
+	}
+	if err != context.Canceled {
+		t.Fatalf("establishment after cancellation returned %v", err)
+	}
+	if _, err := unix.FcntlInt(uintptr(fds[0]), unix.F_GETFD, 0); !errors.Is(err, unix.EBADF) {
+		t.Fatalf("descriptor was not closed: %v", err)
 	}
 }
 

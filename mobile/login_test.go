@@ -122,6 +122,74 @@ func TestClearSessionRequiresDisconnect(t *testing.T) {
 	}
 }
 
+func TestSnapshotKeepsStateAndLoginWithinAttempt(t *testing.T) {
+	client := NewClient(t.TempDir() + "/state")
+	defer client.Stop()
+	initial := client.Snapshot()
+	if initial.AttemptID() != 0 || initial.Status() != "disconnected" || initial.ErrorCode() != "" || initial.PendingLogin() != nil {
+		t.Fatalf("unexpected initial view: %+v", initial)
+	}
+
+	start := func(ctx context.Context, opts controller.Options) bool {
+		client.lifecycle.Lock()
+		defer client.lifecycle.Unlock()
+		return client.startSession(ctx, opts)
+	}
+	if !start(t.Context(), controller.Options{StateFile: t.TempDir()}) { // reading a directory fails locally
+		t.Fatal("first start not accepted")
+	}
+	deadline := time.After(time.Second)
+	tick := time.NewTicker(time.Millisecond)
+	defer tick.Stop()
+	var failed *ClientSnapshot
+	for {
+		failed = client.Snapshot()
+		if failed.AttemptID() == 1 && failed.Status() == "disconnected" {
+			break
+		}
+		select {
+		case <-deadline:
+			t.Fatal("terminal view was not published")
+		case <-tick.C:
+		}
+	}
+	if failed.ErrorCode() != "connection" || failed.PendingLogin() != nil {
+		t.Fatalf("unexpected failure view: %+v", failed)
+	}
+
+	server := httptest.NewTLSServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		<-r.Context().Done()
+	}))
+	defer server.Close()
+	opts := controller.Options{
+		Gateway: strings.TrimPrefix(server.URL, "https://"), StateFile: client.statePath,
+		HTTPAddr: "127.0.0.1:0", SOCKSAddr: "127.0.0.1:0",
+		RootCAs: server.Client().Transport.(*http.Transport).TLSClientConfig.RootCAs,
+	}
+	if !start(t.Context(), opts) || start(t.Context(), opts) {
+		t.Fatal("first start must succeed and duplicate start must be rejected")
+	}
+	loginCtx, cancelLogin := context.WithCancel(t.Context())
+	defer cancelLogin()
+	request, result := beginLogin(t, client, loginCtx, "https://vpn.test/callback")
+	connecting := client.Snapshot()
+	if connecting.AttemptID() != 2 || connecting.Status() != "connecting" || connecting.ErrorCode() != "" || connecting.PendingLogin() != request {
+		t.Fatalf("unexpected connecting view: %+v", connecting)
+	}
+	if !client.Stop() {
+		t.Fatal("could not stop second attempt")
+	}
+	stopped := client.Snapshot()
+	if stopped.AttemptID() != 2 || stopped.Status() != "disconnected" || stopped.ErrorCode() != "" || stopped.PendingLogin() != nil {
+		t.Fatalf("unexpected stopped view: %+v", stopped)
+	}
+	cancelLogin()
+	<-result
+	if connecting.Status() != "connecting" || connecting.PendingLogin() != request || failed.ErrorCode() != "connection" {
+		t.Fatal("previous snapshots changed after publication")
+	}
+}
+
 func beginLogin(t *testing.T, client *Client, ctx context.Context, callback string) (*LoginRequest, <-chan loginResult) {
 	t.Helper()
 	result := make(chan loginResult, 1)

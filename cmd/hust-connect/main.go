@@ -123,7 +123,7 @@ func run(ctx context.Context, cfg options) error {
 	if err != nil {
 		return err
 	}
-	return controller.Run(ctx, controller.Options{
+	return controller.RunWithStatus(ctx, controller.Options{
 		Mode:             controller.Mode(cfg.mode),
 		Gateway:          cfg.gateway,
 		RootCAs:          roots,
@@ -133,7 +133,40 @@ func run(ctx context.Context, cfg options) error {
 		HTTPAddr:         cfg.httpAddr,
 		LoginMethod:      hustauth.LoginMethod(cfg.domain),
 		ChallengeHandler: handler,
+	}, func(status controller.SessionStatus) {
+		switch {
+		case errors.Is(status.ProxyIssue, controller.ErrSystemProxyRestore):
+			log.Printf("system proxy setup failed and cleanup is pending; local proxy is still available")
+		case errors.Is(status.ProxyIssue, controller.ErrSystemProxyApply):
+			log.Printf("could not enable the system proxy; effective mode: %s", status.EffectiveMode)
+		case errors.Is(status.ProxyIssue, controller.ErrSystemProxyPrepare):
+			log.Printf("could not prepare the system proxy; effective mode: %s", status.EffectiveMode)
+		}
 	})
+}
+
+// isOnlyCanceled preserves cleanup errors joined with a normal interrupt.
+func isOnlyCanceled(err error) bool {
+	if err == context.Canceled {
+		return true
+	}
+	switch err := err.(type) {
+	case interface{ Unwrap() []error }:
+		causes := err.Unwrap()
+		if len(causes) == 0 {
+			return false
+		}
+		for _, cause := range causes {
+			if !isOnlyCanceled(cause) {
+				return false
+			}
+		}
+		return true
+	case interface{ Unwrap() error }:
+		return isOnlyCanceled(err.Unwrap())
+	default:
+		return errors.Is(err, context.Canceled)
+	}
 }
 
 func main() {
@@ -157,7 +190,7 @@ func main() {
 		err = run(ctx, cfg)
 	}
 	stop()
-	if err != nil && !errors.Is(err, context.Canceled) {
+	if err != nil && !isOnlyCanceled(err) {
 		log.Print(err)
 		os.Exit(1)
 	}

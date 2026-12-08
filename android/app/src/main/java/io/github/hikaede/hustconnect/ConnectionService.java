@@ -35,11 +35,13 @@ import java.time.format.DateTimeFormatter;
 import java.util.ArrayDeque;
 import java.util.Locale;
 import java.util.Objects;
-import java.util.StringJoiner;
+import java.util.TreeSet;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 import mobile.Client;
+import mobile.ClientSnapshot;
+import mobile.LoginRequest;
 import mobile.Mobile;
 import mobile.VPNPlatform;
 
@@ -70,6 +72,9 @@ public final class ConnectionService extends VpnService {
     private boolean recovering;
     private int retries;
     private long startAt;
+    private long startedAttemptID;
+    // Written on the main thread and checked by queued starts and Go callbacks.
+    private volatile long generation;
     private String message = "";
     private String notificationStatus;
 
@@ -78,10 +83,14 @@ public final class ConnectionService extends VpnService {
     }
 
     private record Uplink(Network network, String dns, String localPrefixes) {}
+    record View(String status, String error, LoginRequest login) {}
 
     private final ConnectivityManager.NetworkCallback networks = new ConnectivityManager.NetworkCallback() {
         @Override
         public void onAvailable(Network available) {
+            if (!watchingNetwork || destroyed || available.equals(availableNetwork)) {
+                return;
+            }
             availableNetwork = available;
             changeNetwork(null);
         }
@@ -91,7 +100,7 @@ public final class ConnectionService extends VpnService {
             if (!changed.equals(availableNetwork)) {
                 return;
             }
-            StringJoiner localPrefixes = new StringJoiner("\n");
+            TreeSet<String> localPrefixes = new TreeSet<>();
             for (LinkAddress address : properties.getLinkAddresses()) {
                 if (address.getAddress() instanceof Inet4Address) {
                     localPrefixes.add(address.toString());
@@ -108,7 +117,7 @@ public final class ConnectionService extends VpnService {
                 }
             }
             changeNetwork(dns == null ? null :
-                    new Uplink(changed, dns.getHostAddress(), localPrefixes.toString()));
+                    new Uplink(changed, dns.getHostAddress(), String.join("\n", localPrefixes)));
         }
 
         @Override
@@ -132,24 +141,24 @@ public final class ConnectionService extends VpnService {
 
     private void unwatchNetwork() {
         if (watchingNetwork) {
-            connectivity.unregisterNetworkCallback(networks);
             watchingNetwork = false;
+            connectivity.unregisterNetworkCallback(networks);
         }
         availableNetwork = null;
         uplink = null;
     }
 
-    private VPNPlatform platform(Network network) {
+    private VPNPlatform platform(Network network, long owner) {
         return new VPNPlatform() {
             @Override
             public boolean protectSocket(int fd) {
-                if (!protect(fd)) {
+                if (owner != generation || !protect(fd)) {
                     return false;
                 }
                 // The duplicate shares the socket; Java closes only the duplicate.
                 try (ParcelFileDescriptor socket = ParcelFileDescriptor.fromFd(fd)) {
                     network.bindSocket(socket.getFileDescriptor());
-                    return true;
+                    return owner == generation;
                 } catch (IOException | RuntimeException failure) {
                     return false;
                 }
@@ -157,6 +166,9 @@ public final class ConnectionService extends VpnService {
 
             @Override
             public int establishTUN(String address, String dns, String routes, int mtu) throws IOException {
+                if (owner != generation) {
+                    throw new IOException("The selected VPN network changed.");
+                }
                 Builder builder = new Builder()
                         .setSession("HUST Connect")
                         .setMtu(mtu)
@@ -170,6 +182,9 @@ public final class ConnectionService extends VpnService {
                 try (ParcelFileDescriptor tun = builder.establish()) {
                     if (tun == null) {
                         throw new IOException("VPN permission was revoked");
+                    }
+                    if (owner != generation) {
+                        throw new IOException("The selected VPN network changed.");
                     }
                     return tun.detachFd();
                 }
@@ -211,13 +226,16 @@ public final class ConnectionService extends VpnService {
     public int onStartCommand(Intent intent, int flags, int startId) {
         String action = intent == null ? "" : intent.getAction();
         if (CONNECT.equals(action)) {
-            if (!foreground) {
-                if (prepare(this) != null) {
-                    message = "VPN permission is required.";
-                    logEvent(message);
+            if (prepare(this) != null) {
+                disconnect();
+                message = "VPN permission is required.";
+                logEvent(message);
+                if (!foreground) {
                     stopSelf(startId);
-                    return START_NOT_STICKY;
                 }
+                return START_NOT_STICKY;
+            }
+            if (!foreground) {
                 notificationStatus = "Connecting";
                 try {
                     startForeground(NOTIFICATION_ID, notification(notificationStatus));
@@ -233,13 +251,15 @@ public final class ConnectionService extends VpnService {
                     return START_NOT_STICKY;
                 }
             }
-            if (!wanted && !busy && client.status().equals("disconnected")) {
+            if (!wanted && !busy && client.snapshot().status().equals("disconnected")) {
+                generation++;
                 wanted = true;
                 startPending = true;
                 resetConnection = false;
                 recovering = false;
                 retries = 0;
                 startAt = 0;
+                startedAttemptID = 0;
                 message = "";
             }
             wake();
@@ -268,8 +288,8 @@ public final class ConnectionService extends VpnService {
         events.addLast(LocalTime.now().format(LOG_TIME) + "  " + event);
     }
 
-    String connectionError() {
-        return switch (client.lastError()) {
+    private static String connectionError(String errorCode) {
+        return switch (errorCode) {
             case "" -> "";
             case "login-canceled" -> "Sign-in canceled.";
             case "login-timeout" -> "Sign-in timed out. Connect to try again.";
@@ -287,8 +307,17 @@ public final class ConnectionService extends VpnService {
         };
     }
 
-    String status() {
-        String state = client.status();
+    View view() {
+        return view(client.snapshot());
+    }
+
+    private View view(ClientSnapshot snapshot) {
+        String state = status(snapshot.status());
+        return new View(state, connectionError(snapshot.errorCode()),
+                state.equals("connecting") ? snapshot.pendingLogin() : null);
+    }
+
+    private String status(String state) {
         if (wanted && uplink == null) {
             return "waiting-network";
         }
@@ -305,6 +334,7 @@ public final class ConnectionService extends VpnService {
     }
 
     void disconnect() {
+        generation++;
         wanted = false;
         startPending = false;
         message = "";
@@ -312,7 +342,7 @@ public final class ConnectionService extends VpnService {
     }
 
     void forget() {
-        if (busy || wanted || !client.status().equals("disconnected")) {
+        if (busy || wanted || !client.snapshot().status().equals("disconnected")) {
             return;
         }
         busy = true;
@@ -344,10 +374,12 @@ public final class ConnectionService extends VpnService {
         if (!watchingNetwork || destroyed || Objects.equals(uplink, replacement)) {
             return;
         }
+        generation++;
         uplink = replacement;
         if (wanted) {
-            resetConnection = true;
-            recovering = true;
+            // The initial network is normal startup, not a recovery attempt.
+            resetConnection = startedAttemptID != 0 || busy;
+            recovering |= resetConnection;
             startPending = true;
             startAt = SystemClock.elapsedRealtime() + RETRY_DELAYS_MS[0];
             wake();
@@ -374,14 +406,47 @@ public final class ConnectionService extends VpnService {
         });
     }
 
-    private void updateConnection() {
-        String state = client.status();
+    private void finishStart(long owner, long attemptID) {
+        main.post(() -> {
+            if (destroyed) {
+                return;
+            }
+            busy = false;
+            if (owner == generation) {
+                if (attemptID == 0) {
+                    wanted = false;
+                    message = "Could not start the VPN.";
+                    logEvent(message);
+                } else {
+                    startedAttemptID = attemptID;
+                    message = "";
+                }
+            }
+            wake();
+        });
+    }
+
+    private void updateConnection(ClientSnapshot snapshot) {
+        String state = snapshot.status();
         boolean disconnected = state.equals("disconnected");
         if (!wanted || resetConnection || uplink == null) {
             if (!disconnected) {
                 if (!busy && !state.equals("disconnecting")) {
                     busy = true;
-                    worker.execute(() -> finishAction(client.stop() ? null : "Connection cleanup is still in progress."));
+                    long owner = generation;
+                    worker.execute(() -> {
+                        boolean stopped = client.stop();
+                        main.post(() -> {
+                            if (!destroyed) {
+                                if (!stopped && owner == generation) {
+                                    message = "Connection cleanup did not finish cleanly.";
+                                    logEvent(message);
+                                }
+                                busy = false;
+                                wake();
+                            }
+                        });
+                    });
                 }
                 return;
             }
@@ -400,10 +465,15 @@ public final class ConnectionService extends VpnService {
             startPending = false;
             busy = true;
             Uplink selected = uplink;
-            worker.execute(() -> finishAction(client.startVPN(platform(selected.network()),
-                    selected.dns(), selected.localPrefixes()) ? "" : "Could not start the VPN."));
+            long owner = generation;
+            worker.execute(() -> {
+                boolean started = owner == generation && client.startVPN(platform(selected.network(), owner),
+                        selected.dns(), selected.localPrefixes());
+                finishStart(owner, started ? client.snapshot().attemptID() : 0);
+            });
         } else if (disconnected && !startPending) {
-            if (recovering && retries < RETRY_DELAYS_MS.length && isRetryable(client.lastError())) {
+            if (recovering && startedAttemptID != 0 && snapshot.attemptID() == startedAttemptID
+                    && retries < RETRY_DELAYS_MS.length && isRetryable(snapshot.errorCode())) {
                 startAt = SystemClock.elapsedRealtime() + RETRY_DELAYS_MS[retries++];
                 startPending = true;
             } else {
@@ -425,11 +495,13 @@ public final class ConnectionService extends VpnService {
             if (!foreground) {
                 return;
             }
-            updateConnection();
-            String state = status();
+            ClientSnapshot snapshot = client.snapshot();
+            updateConnection(snapshot);
+            View view = view(snapshot);
+            String state = view.status();
             if (state.equals("disconnected") && !busy) {
                 logEvent("Disconnected");
-                logEvent(connectionError());
+                logEvent(view.error());
                 foreground = false;
                 unwatchNetwork();
                 stopForeground(STOP_FOREGROUND_REMOVE);
@@ -441,7 +513,7 @@ public final class ConnectionService extends VpnService {
                 case "disconnecting" -> "Disconnecting";
                 case "waiting-network" -> "Waiting for network";
                 case "reconnecting" -> "Reconnecting";
-                default -> client.pendingLogin() == null ? "Connecting" : "HUST sign-in required";
+                default -> view.login() == null ? "Connecting" : "HUST sign-in required";
             };
             if (!text.equals(notificationStatus)) {
                 notificationStatus = text;
@@ -483,6 +555,7 @@ public final class ConnectionService extends VpnService {
     @Override
     public void onDestroy() {
         destroyed = true;
+        generation++;
         unwatchNetwork();
         main.removeCallbacksAndMessages(null);
         worker.execute(client::stop);

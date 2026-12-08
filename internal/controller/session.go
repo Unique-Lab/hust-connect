@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/netip"
 
 	"github.com/HIkaede/hust-connect/internal/core"
@@ -64,43 +65,95 @@ var (
 	ErrSystemProxyUnavailable = systemproxy.ErrUnavailable
 	ErrSystemProxyActive      = systemproxy.ErrActive
 	ErrSystemProxyConflict    = systemproxy.ErrConflict
+	ErrSystemProxyPrepare     = errors.New("could not prepare the system proxy")
 	ErrSystemProxyApply       = errors.New("could not enable the system proxy")
+	ErrSystemProxyRestore     = errors.New("could not restore the system proxy")
+	ErrProxyRecoveryBlocked   = systemproxy.ErrRecoveryBlocked
 	ErrDesktopTUN             = platform.ErrDesktopTUN
 )
 
 func RecoverSystemProxy(ctx context.Context) error { return systemproxy.Recover(ctx) }
 
+func RecoverSystemProxyOnStartup(ctx context.Context) error { return systemproxy.RecoverOnStartup(ctx) }
+
 type proxyRestoreError struct{ err error }
 
-func (e *proxyRestoreError) Error() string { return "restore system proxy: " + e.err.Error() }
-func (e *proxyRestoreError) Unwrap() error { return e.err }
+func (e *proxyRestoreError) Error() string   { return "restore system proxy: " + e.err.Error() }
+func (e *proxyRestoreError) Unwrap() []error { return []error{ErrSystemProxyRestore, e.err} }
+
+// SessionStatus is the actual ingress ready to serve and any nonfatal proxy
+// issue. The requested mode remains in Options and Snapshot.
+type SessionStatus struct {
+	EffectiveMode Mode
+	ProxyIssue    error
+}
 
 // Run serves one session synchronously until it ends or ctx is canceled.
 // In TUN mode it owns the supplied packet device.
 func Run(ctx context.Context, opts Options) error {
-	return run(ctx, opts, nil)
+	return RunWithStatus(ctx, opts, nil)
 }
 
-func run(ctx context.Context, opts Options, ready func()) (runErr error) {
+// RunWithStatus is Run with a notification when the effective connection mode
+// is ready, including a manual proxy fallback when system proxy setup fails.
+func RunWithStatus(ctx context.Context, opts Options, ready func(SessionStatus)) error {
 	if opts.Mode == ModeTUN {
-		return runTUN(ctx, opts, ready)
+		return runTUN(ctx, opts, func() {
+			if ready != nil {
+				ready(SessionStatus{EffectiveMode: ModeTUN})
+			}
+		})
 	}
-	var proxy *systemproxy.Transaction
+	return runProxySession(ctx, opts, ready,
+		func(ctx context.Context) (proxyTransaction, error) { return systemproxy.Prepare(ctx) },
+		func(ctx context.Context, options core.Options) (proxyConnection, error) {
+			return core.Connect(ctx, options)
+		})
+}
+
+type proxyTransaction interface {
+	Apply(context.Context, netip.AddrPort) error
+	Rollback() error
+	Close() error
+}
+
+type proxyConnection interface {
+	DialContext(context.Context, string, string) (net.Conn, error)
+	Done() <-chan struct{}
+	Err() error
+	Close() error
+}
+
+func runProxySession(ctx context.Context, opts Options, ready func(SessionStatus), prepare func(context.Context) (proxyTransaction, error), connect func(context.Context, core.Options) (proxyConnection, error)) (runErr error) {
+	status := SessionStatus{EffectiveMode: ModeManual}
+	var proxy proxyTransaction
+	var endpoint netip.AddrPort
 	if opts.Mode == ModeSystemProxy {
 		if _, err := systemproxy.ValidateEndpoint(opts.SOCKSAddr); err != nil {
 			return err
 		}
-		if _, err := systemproxy.ValidateEndpoint(opts.HTTPAddr); err != nil {
-			return err
-		}
 		var err error
-		proxy, err = systemproxy.Prepare(ctx)
+		endpoint, err = systemproxy.ValidateEndpoint(opts.HTTPAddr)
 		if err != nil {
 			return err
 		}
+		proxy, err = prepare(ctx)
+		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			status.ProxyIssue = fmt.Errorf("%w: %w", ErrSystemProxyPrepare, err)
+			if errors.Is(err, ErrProxyRecoveryBlocked) {
+				return status.ProxyIssue
+			}
+			proxy = nil
+		}
 		defer func() {
+			if proxy == nil {
+				return
+			}
 			if err := proxy.Close(); err != nil {
-				if ctx.Err() != nil && errors.Is(runErr, context.Canceled) {
+				if ctx.Err() != nil && runErr == context.Canceled {
 					runErr = nil
 				}
 				runErr = errors.Join(runErr, &proxyRestoreError{err: err})
@@ -119,7 +172,7 @@ func run(ctx context.Context, opts Options, ready func()) (runErr error) {
 	}
 	defer listeners.Close()
 
-	conn, err := core.Connect(ctx, connection)
+	conn, err := connect(ctx, connection)
 	if err != nil {
 		return fmt.Errorf("connect to aTrust gateway: %w", err)
 	}
@@ -138,16 +191,30 @@ func run(ctx context.Context, opts Options, ready func()) (runErr error) {
 		return err
 	}
 	if proxy != nil {
-		endpoint, _ := systemproxy.ValidateEndpoint(opts.HTTPAddr)
 		if err := proxy.Apply(proxyCtx, endpoint); err != nil {
-			return fmt.Errorf("%w: %w", ErrSystemProxyApply, err)
+			status.ProxyIssue = fmt.Errorf("%w: %w", ErrSystemProxyApply, err)
+			if err := proxy.Rollback(); err != nil {
+				// Keep serving any local endpoint that still points here.
+				// Retain the journal and retry cleanup on session stop.
+				status.ProxyIssue = errors.Join(status.ProxyIssue, &proxyRestoreError{err: err})
+			} else {
+				if err := proxy.Close(); err != nil {
+					status.ProxyIssue = errors.Join(status.ProxyIssue, &proxyRestoreError{err: err})
+				}
+				proxy = nil
+			}
+		} else {
+			status.EffectiveMode = ModeSystemProxy
 		}
 		if err := conn.Err(); err != nil {
 			return err
 		}
 	}
+	if err := proxyCtx.Err(); err != nil {
+		return err
+	}
 	if ready != nil {
-		ready()
+		ready(status)
 	}
 	if err := listeners.Serve(proxyCtx, conn.DialContext); err != nil {
 		return err

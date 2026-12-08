@@ -212,3 +212,25 @@ func TestHelperTransfersDescriptor(t *testing.T) {
 		t.Fatalf("closing a second time: %v", err)
 	}
 }
+
+func TestCheckHelperProtocol(t *testing.T) {
+	for _, tc := range []struct {
+		name, script string
+		wantErr      bool
+	}{
+		{"matching", "echo " + HelperProtocolVersion, false},
+		{"mismatch", "echo incompatible", true},
+		{"legacy helper", "exit 1", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "hust-connect-tun")
+			if err := os.WriteFile(path, []byte("#!/bin/sh\n"+tc.script+"\n"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			err := checkHelperProtocol(t.Context(), path)
+			if (err != nil) != tc.wantErr || err != nil && !strings.Contains(err.Error(), "same release") {
+				t.Fatalf("checkHelperProtocol: %v, want error %t", err, tc.wantErr)
+			}
+		})
+	}
+}

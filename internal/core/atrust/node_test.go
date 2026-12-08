@@ -157,3 +157,53 @@ func TestSelectBestNodesOmitsGroupWhenNoNodeReachable(t *testing.T) {
 		t.Fatalf("selected unreachable node %q", got["group"])
 	}
 }
+
+func TestRetainNodeSelectionsAfterPartialOrFailedProbe(t *testing.T) {
+	catalog := nodeCatalog{
+		major: "major",
+		groups: map[string]NodeGroup{
+			"major":   {WAN: []string{"major:443"}},
+			"updated": {WAN: []string{"old:443", "new:443"}},
+			"removed": {WAN: []string{"replacement:443"}},
+		},
+	}
+	old := nodeSnapshot{major: "major", addresses: map[string]string{
+		"major": "major:443", "updated": "old:443", "removed": "revoked:443", "deleted-group": "deleted:443",
+	}}
+	for _, tt := range []struct{ probed, want map[string]string }{
+		{nil, map[string]string{"major": "major:443", "updated": "old:443"}},
+		{map[string]string{"updated": "new:443"}, map[string]string{"major": "major:443", "updated": "new:443"}},
+	} {
+		next := retainNodeSelections(catalog, old, tt.probed)
+		if !reflect.DeepEqual(next.addresses, tt.want) || next.nodeForGroup("unknown") != "major:443" {
+			t.Fatalf("addresses after refresh = %v, want %v", next.addresses, tt.want)
+		}
+	}
+	if old.addresses["updated"] != "old:443" {
+		t.Fatal("node refresh modified a published snapshot")
+	}
+}
+
+func TestPickProbedNodeHasIncumbentHysteresis(t *testing.T) {
+	nodes := []string{"incumbent", "candidate"}
+	result := func(score time.Duration) nodeProbeResult {
+		if score == 0 {
+			return nodeProbeResult{Counter: 3}
+		}
+		return nodeProbeResult{Counter: 3, SuccessCounter: 3, TotalDuration: 3 * score}
+	}
+	for _, tt := range []struct {
+		incumbent, candidate time.Duration
+		want                 string
+	}{
+		{30 * time.Millisecond, 25 * time.Millisecond, "incumbent"},
+		{200 * time.Millisecond, 175 * time.Millisecond, "incumbent"},
+		{50 * time.Millisecond, 20 * time.Millisecond, "candidate"},
+		{0, 25 * time.Millisecond, "candidate"},
+	} {
+		got, _, _ := pickProbedNode(nodes, []nodeProbeResult{result(tt.incumbent), result(tt.candidate)}, nodes[0])
+		if got != tt.want {
+			t.Fatalf("selecting from %v/%v: got %s, want %s", tt.incumbent, tt.candidate, got, tt.want)
+		}
+	}
+}

@@ -29,7 +29,17 @@ import (
 
 const Supported = true
 const helperPath = "/usr/libexec/hust-connect-tun"
-const socketPrefix = "@hust-connect-tun-v2-"
+const HelperProtocolVersion = "hust-connect-tun-v2"
+const socketPrefix = "@" + HelperProtocolVersion + "-"
+
+// Check the fixed installation before involving pkexec or touching networking.
+func checkHelperProtocol(ctx context.Context, path string) error {
+	version, err := runTool(ctx, path, "--protocol-version")
+	if err != nil || strings.TrimSpace(string(version)) != HelperProtocolVersion {
+		return fmt.Errorf("the TUN helper at %s does not report protocol %s; install the helper from the same release", path, HelperProtocolVersion)
+	}
+	return nil
+}
 
 func Prepare(ctx context.Context) (Platform, error) {
 	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
@@ -39,6 +49,9 @@ func Prepare(ctx context.Context) (Platform, error) {
 	}
 	if _, err := os.Stat(helperPath); err != nil {
 		return Platform{}, fmt.Errorf("install the TUN helper at %s: %w", helperPath, err)
+	}
+	if err := checkHelperProtocol(ctx, helperPath); err != nil {
+		return Platform{}, err
 	}
 	if _, err := os.Stat("/usr/bin/pkexec"); err != nil {
 		return Platform{}, fmt.Errorf("TUN requires polkit and pkexec: %w", err)

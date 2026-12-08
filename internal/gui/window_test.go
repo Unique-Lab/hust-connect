@@ -251,6 +251,21 @@ func TestStartupProxyRecovery(t *testing.T) {
 	}
 }
 
+func TestWindowShowsEffectiveProxyModeAndSanitizedWarning(t *testing.T) {
+	ui, session, events := fakeWindow(t)
+	session.publish(controller.Snapshot{
+		Status: controller.Connected, Mode: controller.ModeSystemProxy, EffectiveMode: controller.ModeManual,
+		ProxyIssue: errors.Join(controller.ErrSystemProxyApply, errors.New("private proxy settings")),
+	})
+	waitFor(t, events, func() bool { return strings.Contains(ui.issue.Text, "Local proxy is available") })
+	if ui.status.Text != "Connected" || ui.mode.Text != manualMode || !strings.Contains(ui.session.Text, controller.DefaultHTTPAddr) ||
+		strings.Contains(ui.issue.Text+strings.Join(ui.logs, "\n"), "private proxy settings") {
+		t.Fatalf("unexpected fallback UI: %s %s %s %s", ui.status.Text, ui.mode.Text, ui.session.Text, ui.issue.Text)
+	}
+	session.publish(controller.Snapshot{Status: controller.Disconnected, Mode: controller.ModeSystemProxy})
+	waitFor(t, events, func() bool { return !ui.issue.Visible() })
+}
+
 func TestQuitReportsProxyRestoreFailure(t *testing.T) {
 	ui, session, events := fakeWindow(t)
 	session.stopErr = controller.ErrSystemProxyConflict

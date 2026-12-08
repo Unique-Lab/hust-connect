@@ -22,6 +22,9 @@ var (
 	ErrUnavailable = errors.New("system proxy is unavailable on this desktop")
 	ErrActive      = errors.New("another hust-connect process owns the system proxy")
 	ErrConflict    = errors.New("system proxy settings changed outside hust-connect")
+	// ErrRecoveryBlocked means an interrupted transaction might still affect
+	// system traffic. Do not launch browser login through an unknown proxy.
+	ErrRecoveryBlocked = errors.New("previous system proxy settings could not be safely recovered")
 )
 
 type value struct {
@@ -55,9 +58,10 @@ type journal struct {
 
 // Transaction holds exclusive ownership across authentication and proxy cleanup.
 type Transaction struct {
-	backend backend
-	path    string
-	unlock  func()
+	backend          backend
+	path             string
+	unlock           func()
+	externalTakeover bool
 }
 
 func journalPath() (string, error) {
@@ -80,30 +84,51 @@ func ValidateEndpoint(addr string) (netip.AddrPort, error) {
 // Prepare claims the per-user proxy and restores an interrupted transaction
 // before a browser can start authentication through stale settings.
 func Prepare(ctx context.Context) (*Transaction, error) {
+	return prepare(ctx, false)
+}
+
+func prepare(ctx context.Context, keepSupersededJournal bool) (*Transaction, error) {
 	path, err := journalPath()
 	if err != nil {
 		return nil, err
 	}
 	b, err := platformBackend()
 	if err != nil {
-		return nil, err
+		return nil, possibleRecoveryError(path, err)
 	}
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
-		return nil, err
+		return nil, possibleRecoveryError(path, err)
 	}
 	unlock, err := lock(path + ".lock")
 	if err != nil {
-		return nil, err
+		return nil, possibleRecoveryError(path, err)
 	}
 	t := &Transaction{backend: b, path: path, unlock: unlock}
-	if err := t.restore(ctx); err != nil {
+	if err := t.restoreJournal(ctx, keepSupersededJournal); err != nil {
 		unlock()
-		return nil, err
+		return nil, fmt.Errorf("%w: %w", ErrRecoveryBlocked, err)
 	}
 	return t, nil
 }
 
+func possibleRecoveryError(path string, err error) error {
+	if _, statErr := os.Stat(path); !errors.Is(statErr, os.ErrNotExist) {
+		return fmt.Errorf("%w: %w", ErrRecoveryBlocked, err)
+	}
+	return err
+}
+
 func Recover(ctx context.Context) error {
+	return recoverProxy(ctx, false)
+}
+
+// RecoverOnStartup restores stale settings while retaining evidence of an
+// external takeover for the next automatic proxy setup.
+func RecoverOnStartup(ctx context.Context) error {
+	return recoverProxy(ctx, true)
+}
+
+func recoverProxy(ctx context.Context, keepSupersededJournal bool) error {
 	path, err := journalPath()
 	if err != nil {
 		return err
@@ -113,7 +138,7 @@ func Recover(ctx context.Context) error {
 	} else if err != nil {
 		return err
 	}
-	t, err := Prepare(ctx)
+	t, err := prepare(ctx, keepSupersededJournal)
 	if err != nil {
 		return err
 	}
@@ -132,6 +157,11 @@ func (t *Transaction) Apply(ctx context.Context, endpoint netip.AddrPort) error 
 		before, err := t.backend.Read(ctx, desired.Key)
 		if err != nil {
 			return fmt.Errorf("read system proxy setting %s: %w", desired.Key, err)
+		}
+		if guard, ok := t.backend.(interface{ validateSnapshot(value, value) error }); ok && t.externalTakeover {
+			if err := guard.validateSnapshot(before, desired.Value); err != nil {
+				return err
+			}
 		}
 		record.Changes = append(record.Changes, change{Key: desired.Key, Before: before, After: desired.Value})
 	}
@@ -161,12 +191,22 @@ func (t *Transaction) Close() error {
 	unlock := t.unlock
 	t.unlock = nil
 	defer unlock()
+	return t.Rollback()
+}
+
+// Rollback undoes a partial apply without releasing the transaction lock.
+// No writes are made when another application has clearly taken over.
+func (t *Transaction) Rollback() error {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	return t.restore(ctx)
 }
 
 func (t *Transaction) restore(ctx context.Context) error {
+	return t.restoreJournal(ctx, false)
+}
+
+func (t *Transaction) restoreJournal(ctx context.Context, keepSupersededJournal bool) error {
 	data, err := state.Load(t.path)
 	if err != nil || data == nil {
 		return err
@@ -212,6 +252,15 @@ func (t *Transaction) restore(ctx context.Context) error {
 		default:
 			if rules, ok := b.(interface{ preserveExternalChange(string) bool }); ok && rules.preserveExternalChange(entry.Key) {
 				continue
+			}
+			// A single independently replaced snapshot (WinINet) can be
+			// retired, but never consider a partially owned group superseded.
+			if rules, ok := b.(interface{ superseded(value, value) bool }); ok && len(record.Changes) == 1 && rules.superseded(current, entry.After) {
+				t.externalTakeover = true
+				if keepSupersededJournal {
+					return nil
+				}
+				return os.Remove(t.path)
 			}
 			return ErrConflict
 		}

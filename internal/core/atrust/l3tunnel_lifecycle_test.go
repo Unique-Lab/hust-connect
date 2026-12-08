@@ -573,6 +573,9 @@ func TestTunnelRecoversFromDataWriteFailure(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("packet was not retried on a replacement tunnel")
 	}
+	if dropped := tunnel.packetDrops.totals[l3DropClosed].Load(); dropped != 0 {
+		t.Fatalf("successfully retried packet was counted as dropped: %d", dropped)
+	}
 	tunnel.Close()
 }
 
@@ -1019,31 +1022,85 @@ func TestEvictConnClosesRemovedTunnel(t *testing.T) {
 	}
 }
 
-func TestBestNodeChangeEvictsStaleTunnelConnection(t *testing.T) {
-	transport := &trackingNetConn{closed: make(chan struct{})}
-	conn := &l3TunnelConn{
-		addr:         "old.example:443",
-		tlsConn:      tls.Client(transport, &tls.Config{InsecureSkipVerify: true}),
-		closeCh:      make(chan struct{}),
-		conntrackMgr: newConntrackMgr(),
+func TestNodeReplacementRequiresVIPBeforePublishing(t *testing.T) {
+	for _, failVIP := range []bool{true, false} {
+		t.Run(fmt.Sprintf("reject_VIP=%t", failVIP), func(t *testing.T) {
+			control := newSessionTestClient()
+			defer control.Close()
+			oldVIP, newVIP := net.IPv4(192, 0, 2, 1), net.IPv4(192, 0, 2, 2)
+			control.publishNodes(nodeSnapshot{addresses: map[string]string{"group": "new.example:443"}})
+			makeConn := func(addr string) *l3TunnelConn {
+				return &l3TunnelConn{
+					addr: addr, closeCh: make(chan struct{}), ready: make(chan struct{}),
+					tlsConn:           tls.Client(&trackingNetConn{closed: make(chan struct{})}, &tls.Config{}),
+					sessionGeneration: control.snapshot().ticket.generation,
+				}
+			}
+			old, candidate := makeConn("old.example:443"), makeConn("new.example:443")
+			defer candidate.Close()
+			call := &l3TunnelConnectCall{done: make(chan struct{})}
+			tunnel := &DataPlane{
+				setup:   TransportSetup{ctx: control.Context(), snapshot: control.snapshot, withSnapshot: control.withSnapshot},
+				groups:  map[string]*l3Group{"group": {conn: old, connecting: call}},
+				closeCh: make(chan struct{}), vip: oldVIP,
+			}
+			defer tunnel.Close()
+			candidate.initialVIP = []net.IP{newVIP}
+			applied := false
+			tunnel.applyVIP = func(ip net.IP) error {
+				if !ip.Equal(newVIP) || tunnel.groups["group"].conn != old {
+					t.Fatalf("VIP applied out of order: got %v", ip)
+				}
+				if failVIP {
+					return errors.New("fixture VIP failure")
+				}
+				applied = true
+				return nil
+			}
+			if published := tunnel.publishConn("group", call, candidate); published == failVIP {
+				t.Fatalf("publication = %v with VIP failure = %v", published, failVIP)
+			}
+			if !failVIP {
+				if !applied || !tunnel.vip.Equal(newVIP) || call.conn != candidate || isOpenL3Conn(old) {
+					t.Fatal("replacement did not apply VIP, publish candidate, and close incumbent")
+				}
+				select {
+				case <-candidate.ready:
+				default:
+					t.Fatal("candidate not ready after successful publication")
+				}
+				return
+			}
+			if !tunnel.vip.Equal(oldVIP) || tunnel.groups["group"].conn != old || !isOpenL3Conn(old) {
+				t.Fatal("failed candidate displaced the incumbent or its VIP")
+			}
+			select {
+			case <-candidate.ready:
+				t.Fatal("candidate became ready despite failed VIP application")
+			default:
+			}
+			select {
+			case <-call.done:
+				t.Fatal("waiters observed a failed candidate")
+			default:
+			}
+		})
 	}
-	tunnel := &DataPlane{groups: map[string]*l3Group{"group": {conn: conn}}}
+}
 
-	tunnel.setup.snapshot = func() gatewaySnapshot {
-		return gatewaySnapshot{nodes: nodeSnapshot{addresses: map[string]string{"group": "new.example:443"}}}
+func TestNodeReplacementRejectsOldTicket(t *testing.T) {
+	control := newSessionTestClient()
+	defer control.Close()
+	control.publishNodes(nodeSnapshot{addresses: map[string]string{"group": "candidate.example:443"}})
+	call := &l3TunnelConnectCall{done: make(chan struct{})}
+	tunnel := &DataPlane{
+		setup:  TransportSetup{ctx: control.Context(), snapshot: control.snapshot, withSnapshot: control.withSnapshot},
+		groups: map[string]*l3Group{"group": {connecting: call}},
 	}
-	tunnel.evictStaleConns()
-
-	tunnel.connsMu.Lock()
-	exists := tunnel.groups["group"].conn != nil
-	tunnel.connsMu.Unlock()
-	if exists {
-		t.Fatal("stale tunnel connection remained cached")
-	}
-	select {
-	case <-transport.closed:
-	case <-time.After(time.Second):
-		t.Fatal("stale tunnel connection was not closed")
+	candidate := &l3TunnelConn{addr: "candidate.example:443", sessionGeneration: control.snapshot().ticket.generation}
+	control.setSessionSID("updated", nil)
+	if tunnel.publishConn("group", call, candidate) {
+		t.Fatal("published candidate authenticated with a stale ticket")
 	}
 }
 
@@ -1117,7 +1174,7 @@ func TestNodeRefreshDiscardsInFlightOldConnection(t *testing.T) {
 	if vip, err := tunnel.IP(); err != nil || !vip.Equal(updatedVIP) {
 		t.Fatalf("current node's VIP notification = %v (err %v), want %v", vip, err, updatedVIP)
 	}
-	client.publishNodes(nodeSnapshot{addresses: map[string]string{"group": "next.example:443"}})
+	tunnel.evictConn("group", call.conn)
 	call.conn.handleSecondVipResp(0, []byte(`{"vip":"192.0.2.5"}`))
 	if vip, err := tunnel.IP(); err != nil || !vip.Equal(updatedVIP) {
 		t.Fatalf("late VIP notification changed the address to %v (err %v)", vip, err)
@@ -1137,7 +1194,8 @@ func TestUnchangedBestNodeKeepsTunnelConnection(t *testing.T) {
 	tunnel.setup.snapshot = func() gatewaySnapshot {
 		return gatewaySnapshot{nodes: nodeSnapshot{addresses: map[string]string{"group": "best.example:443"}}}
 	}
-	tunnel.evictStaleConns()
+	tunnel.setup.ctx = t.Context()
+	tunnel.prepareNodeChanges()
 
 	tunnel.connsMu.Lock()
 	got := tunnel.groups["group"].conn
@@ -1485,8 +1543,15 @@ func TestPendingPacketCacheMatchesBinaryLimitAndAuthTimeoutRetries(t *testing.T)
 		t.Fatalf("cachePacket() error = %v, want cache full", err)
 	}
 	conn := &l3TunnelConn{conntrackMgr: manager}
-	if err := conn.WritePacket(meta, "app", []byte{0xff}); err != nil {
-		t.Fatalf("WritePacket() returned fatal cache-full error: %v", err)
+	if err := conn.WritePacket(meta, "app", []byte{0xff}); !errors.Is(err, errPendingPacketCacheFull) {
+		t.Fatalf("WritePacket() = %v, want the cache-full status", err)
+	}
+	data := &DataPlane{groups: map[string]*l3Group{"group": {conn: conn}}}
+	if err := data.writePacket([]byte{0xff}, meta, "app", "group"); err != nil {
+		t.Fatalf("auth backpressure should not abort the link: %v", err)
+	}
+	if dropped := data.packetDrops.totals[l3DropAuthQueueFull].Load(); dropped != 1 {
+		t.Fatalf("auth queue drop count = %d, want 1", dropped)
 	}
 	other := manager.getOrCreate(testPacketKey("other"), "app")
 	jobs, _ := manager.nextAuthBatch(defaultAuthBatchSize)
@@ -2195,6 +2260,9 @@ func TestReconnectForegroundBoundAndHealthyGroup(t *testing.T) {
 		t.Fatal("foreground write did not finish")
 	}
 	<-retry
+	if got := tunnel.packetDrops.totals[l3DropConnectWait].Load(); got != 1 {
+		t.Fatalf("unavailable group drop count = %d, want 1", got)
+	}
 	tunnel.connsMu.Lock()
 	defer tunnel.connsMu.Unlock()
 	if tunnel.groups["offline"].connecting == nil {

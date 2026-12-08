@@ -59,7 +59,9 @@ func readL3SessionReply(reader io.Reader, ipv4Only bool) ([]net.IP, error) {
 	if err != nil {
 		return nil, err
 	}
-	if ipv4Only && vipLength != 6 {
+	// The data plane only has an IPv4 stack. A dual-stack operational reply
+	// includes the required IPv4 address; an IPv6-only reply is never ready.
+	if vipLength == 18 || (ipv4Only && vipLength != 6) {
 		return nil, fmt.Errorf("unexpected non-IPv4 VIP response")
 	}
 	vipData := make([]byte, vipLength)

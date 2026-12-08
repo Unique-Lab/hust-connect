@@ -68,9 +68,9 @@ func waitForState(t *testing.T, c *Controller, want Status) Snapshot {
 func TestStopDuringConnectionWaitsForCleanup(t *testing.T) {
 	var c Controller
 	allowCleanup := make(chan struct{})
-	if err := c.startMode(t.Context(), ModeManual, func(ctx context.Context, ready func()) error {
+	if err := c.startMode(t.Context(), ModeManual, func(ctx context.Context, ready func(SessionStatus)) error {
 		<-ctx.Done()
-		ready() // A canceled attempt cannot publish Connected.
+		ready(SessionStatus{EffectiveMode: ModeManual}) // A canceled attempt cannot publish Connected.
 		select {
 		case <-allowCleanup:
 		case <-t.Context().Done():
@@ -111,8 +111,8 @@ func TestSessionFailureAllowsRestart(t *testing.T) {
 	var c Controller
 	ended := make(chan struct{})
 	sessionErr := errors.New("session expired")
-	if err := c.startMode(t.Context(), ModeSystemProxy, func(ctx context.Context, ready func()) error {
-		ready()
+	if err := c.startMode(t.Context(), ModeSystemProxy, func(ctx context.Context, ready func(SessionStatus)) error {
+		ready(SessionStatus{EffectiveMode: ModeManual, ProxyIssue: ErrSystemProxyApply})
 		select {
 		case <-ended:
 			return sessionErr
@@ -122,21 +122,21 @@ func TestSessionFailureAllowsRestart(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if got := waitForState(t, &c, Connected).Mode; got != ModeSystemProxy {
-		t.Fatalf("connected mode = %s, want %s", got, ModeSystemProxy)
+	if got := waitForState(t, &c, Connected); got.Mode != ModeSystemProxy || got.EffectiveMode != ModeManual || !errors.Is(got.ProxyIssue, ErrSystemProxyApply) {
+		t.Fatalf("connected state = %+v, want manual fallback", got)
 	}
 	close(ended)
 	if got := waitForState(t, &c, Disconnected).Err; !errors.Is(got, sessionErr) {
 		t.Fatalf("disconnect error = %v, want %v", got, sessionErr)
 	}
-	if err := c.startMode(t.Context(), ModeManual, func(ctx context.Context, ready func()) error {
-		ready()
+	if err := c.startMode(t.Context(), ModeManual, func(ctx context.Context, ready func(SessionStatus)) error {
+		ready(SessionStatus{EffectiveMode: ModeManual})
 		<-ctx.Done()
 		return ctx.Err()
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if got := waitForState(t, &c, Connected).Err; got != nil {
+	if got := waitForState(t, &c, Connected); got.Err != nil || got.ProxyIssue != nil {
 		t.Fatalf("restart retained the previous error: %v", got)
 	}
 	stopCtx, cancel := context.WithTimeout(t.Context(), 5*time.Second)

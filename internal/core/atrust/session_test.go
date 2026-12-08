@@ -275,28 +275,41 @@ func TestPublishedNodeSnapshotReplacesRoutesWithoutMutatingReaders(t *testing.T)
 	}
 }
 
-func TestDataPlaneConsumesNodePublicationAndOwnsClose(t *testing.T) {
+func TestTransportPublicationKeepsSnapshotReadersFree(t *testing.T) {
 	control := NewControl(ControlOptions{Context: t.Context()})
 	defer control.Close()
+	control.setSessionSID("initial", nil)
+	if !control.withSnapshot(func(snapshot gatewaySnapshot) bool {
+		if control.publicationMu.TryLock() {
+			control.publicationMu.Unlock()
+			t.Fatal("gateway mutations were not excluded during publication")
+		}
+		if !control.snapshotMu.TryLock() {
+			t.Fatal("publication held the snapshot lock over the data plane callback")
+		}
+		control.snapshotMu.Unlock()
+		return control.snapshot().ticket == snapshot.ticket
+	}) {
+		t.Fatal("callback could not read its current gateway ticket")
+	}
+}
+
+func TestDataPlanePreparesNewNodeWithoutInterruptingIncumbent(t *testing.T) {
+	control := NewControl(ControlOptions{Context: t.Context()})
+	defer control.Close()
+	control.setSessionSID("sid", nil)
 	control.publishNodes(nodeSnapshot{addresses: map[string]string{"group": "old.example:443"}})
-	data := NewDataPlane(&TransportSetup{ctx: control.Context(), snapshot: control.snapshot, nodesChanged: control.nodesChanged})
+	data := NewDataPlane(&TransportSetup{
+		ctx: control.Context(), snapshot: control.snapshot, withSnapshot: control.withSnapshot, nodesChanged: control.nodesChanged,
+	})
 	defer data.Close()
 
 	old := &l3TunnelConn{
 		addr: "old.example:443", closeCh: make(chan struct{}),
 		tlsConn: tls.Client(&trackingNetConn{closed: make(chan struct{})}, &tls.Config{}),
 	}
-	data.connsMu.Lock()
-	data.groups = map[string]*l3Group{"group": {conn: old}}
-	data.connsMu.Unlock()
-	control.publishNodes(nodeSnapshot{addresses: map[string]string{"group": "new.example:443"}})
-	select {
-	case <-old.closeCh:
-	case <-time.After(time.Second):
-		t.Fatal("data plane did not evict the previous node")
-	}
-
 	started, stopped := make(chan struct{}), make(chan struct{})
+	data.connsMu.Lock()
 	data.connect = func(ctx context.Context, addr string, _ *conntrackMgr) (*l3TunnelConn, error) {
 		if addr != "new.example:443" {
 			t.Error("data plane attempted a stale node")
@@ -306,15 +319,17 @@ func TestDataPlaneConsumesNodePublicationAndOwnsClose(t *testing.T) {
 		close(stopped)
 		return nil, ctx.Err()
 	}
-	wait := make(chan error, 1)
-	go func() {
-		_, err := data.getConn("group")
-		wait <- err
-	}()
+	data.groups = map[string]*l3Group{"group": {conn: old}}
+	data.connsMu.Unlock()
+
+	control.publishNodes(nodeSnapshot{addresses: map[string]string{"group": "new.example:443"}})
 	select {
 	case <-started:
 	case <-time.After(time.Second):
-		t.Fatal("data plane did not start the next connection")
+		t.Fatal("data plane did not prepare the candidate")
+	}
+	if conn, err := data.getConn("group"); err != nil || conn != old || !data.activeConn("group", old) {
+		t.Fatal("preparing the candidate interrupted the incumbent")
 	}
 	data.Close()
 	select {
@@ -322,8 +337,10 @@ func TestDataPlaneConsumesNodePublicationAndOwnsClose(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("closing data plane did not cancel the in-flight dial")
 	}
-	if err := <-wait; !errors.Is(err, net.ErrClosed) {
-		t.Fatalf("waiting flow received %v, want closed", err)
+	select {
+	case <-old.closeCh:
+	default:
+		t.Fatal("closing data plane did not close the incumbent")
 	}
 	if control.Context().Err() != nil {
 		t.Fatal("closing data plane ended the control session")
@@ -342,7 +359,7 @@ func TestL3HandshakeRejectionUsesCurrentNodeAndTicket(t *testing.T) {
 			control.setSessionSID("initial", nil)
 			control.publishNodes(nodeSnapshot{addresses: map[string]string{"group": "old.example:443"}})
 			data := NewDataPlane(&TransportSetup{
-				ctx: control.Context(), snapshot: control.snapshot, rejectSession: control.invalidateSession,
+				ctx: control.Context(), snapshot: control.snapshot, rejectHandshake: control.invalidateTunnelSession,
 			})
 			defer data.Close()
 			data.reconnectInterval = time.Millisecond

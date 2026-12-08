@@ -10,6 +10,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"net"
 	"strings"
 	"testing"
 
@@ -28,6 +29,22 @@ func TestReadIPTunnelResponses(t *testing.T) {
 	}
 	if got := ips[0].String(); got != "10.249.8.102" {
 		t.Fatalf("VIP = %s, want 10.249.8.102", got)
+	}
+}
+
+func TestOperationalL3ReplyRequiresIPv4VIP(t *testing.T) {
+	prefix := []byte{0x05, 0xD0, 0x53, 0x00, 0, 0, l3Version, 0x00, 0x00}
+	ipv6 := net.ParseIP("2001:db8::1").To16()
+	v6Only := append(append(bytes.Clone(prefix), 4), append(ipv6, 0, 0)...)
+	if _, err := readL3SessionReply(bytes.NewReader(v6Only), false); err == nil {
+		t.Fatal("IPv6-only reply became eligible for the IPv4 stack")
+	}
+	dual := append(bytes.Clone(prefix), 5, 192, 0, 2, 4)
+	dual = append(dual, ipv6...)
+	dual = append(dual, 0, 0)
+	ips, err := readL3SessionReply(bytes.NewReader(dual), false)
+	if err != nil || len(ips) != 2 || !ips[0].Equal(net.IPv4(192, 0, 2, 4)) || !ips[1].Equal(ipv6) {
+		t.Fatalf("dual-stack reply = %v, %v", ips, err)
 	}
 }
 

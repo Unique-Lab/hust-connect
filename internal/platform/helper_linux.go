@@ -235,7 +235,7 @@ func RunHelper(socket string) (runErr error) {
 	_ = conn.SetDeadline(time.Time{})
 	var control [1]byte
 	if _, err := conn.Read(control[:]); err != nil {
-		if errors.Is(err, io.EOF) {
+		if errors.Is(err, io.EOF) || errors.Is(err, unix.ECONNRESET) {
 			return nil
 		}
 		return fmt.Errorf("read TUN control socket: %w", err)

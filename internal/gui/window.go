@@ -11,6 +11,7 @@ import (
 	"net"
 	"os"
 	"runtime"
+	"runtime/debug"
 	"strings"
 	"time"
 
@@ -75,6 +76,7 @@ type sessionWindow struct {
 	logs        []string
 	last        controller.Status
 	lastErr     string
+	lastWarning string
 }
 
 // Run displays the window and owns the session until the desktop app exits.
@@ -83,7 +85,7 @@ func Run(app fyne.App, session sessionController, tunnelServerName string, selfD
 	ui := newSessionWindow(ctx, app, session, fyne.Do, selfDrawn)
 	ui.tunnelServerName = tunnelServerName
 	ui.window.SetOnClosed(cancel)
-	recovered := ui.recoverSystemProxy(controller.RecoverSystemProxy)
+	recovered := ui.recoverSystemProxy(controller.RecoverSystemProxyOnStartup)
 	go ui.watch()
 	ui.window.ShowAndRun()
 	// An OS-level quit can end the event loop without using the window or tray action.
@@ -179,9 +181,20 @@ func newSessionWindow(ctx context.Context, app fyne.App, session sessionControll
 		tray.SetSystemTrayIcon(appIcon)
 		tray.SetSystemTrayMenu(ui.tray)
 	}
-	ui.log("Desktop preview ready")
+	ui.log("Desktop ready, build " + buildRevision())
 	ui.render()
 	return ui
+}
+
+func buildRevision() string {
+	if info, ok := debug.ReadBuildInfo(); ok {
+		for _, setting := range info.Settings {
+			if setting.Key == "vcs.revision" && setting.Value != "" {
+				return setting.Value
+			}
+		}
+	}
+	return "dev"
 }
 
 func (ui *sessionWindow) watch() {
@@ -261,6 +274,7 @@ func (ui *sessionWindow) start() {
 	ui.issue.Hide()
 	ui.home.Refresh()
 	ui.lastErr = ""
+	ui.lastWarning = ""
 	err = ui.controller.Start(ui.ctx, controller.Options{
 		Gateway: controller.DefaultGateway, SOCKSAddr: controller.DefaultSOCKSAddr, HTTPAddr: controller.DefaultHTTPAddr,
 		StateFile: stateFile, LoginMethod: hustauth.LoginMethod(""), ChallengeHandler: handler,
@@ -290,6 +304,9 @@ func (ui *sessionWindow) stop() {
 				ui.quitting = false
 				ui.render()
 				message := systemProxyIssue(err)
+				if errors.Is(err, controller.ErrSystemProxyConflict) && !errors.Is(err, controller.ErrSystemProxyRestore) {
+					message = "Could not restore the previous system proxy. Check your desktop proxy settings."
+				}
 				if errors.Is(err, controller.ErrDesktopTUN) {
 					message = connectionIssue(err)
 				} else if message == "" {
@@ -337,6 +354,9 @@ func (ui *sessionWindow) closeWindow() {
 func (ui *sessionWindow) render() {
 	state := ui.controller.State()
 	mode := ui.networkMode(state)
+	if state.EffectiveMode != "" {
+		mode = state.EffectiveMode
+	}
 	if ui.stopping {
 		state.Status = controller.Disconnecting
 	}
@@ -353,6 +373,8 @@ func (ui *sessionWindow) render() {
 		status, action, detail = "Connected", "Disconnect", "Authenticated"
 		if mode == controller.ModeTUN {
 			detail = "Campus traffic routed through TUN"
+		} else if state.Mode == controller.ModeSystemProxy && mode == controller.ModeManual {
+			detail = "Local proxy: HTTP " + controller.DefaultHTTPAddr + " / SOCKS5 " + controller.DefaultSOCKSAddr
 		}
 		icon, emphasis, buttonStyle = powerActive, widget.SuccessImportance, widget.MediumImportance
 	case controller.Disconnecting:
@@ -387,6 +409,23 @@ func (ui *sessionWindow) render() {
 	if ui.last != state.Status {
 		ui.log(status)
 		ui.last = state.Status
+	}
+	if state.ProxyIssue != nil && state.Status == controller.Connected {
+		message := systemProxyIssue(state.ProxyIssue)
+		if errors.Is(state.ProxyIssue, controller.ErrSystemProxyRestore) {
+			message = "Local proxy is available; system proxy cleanup is incomplete. Check your desktop proxy settings."
+		}
+		if message != "" && message != ui.lastWarning {
+			ui.showIssue(message)
+			ui.lastWarning = message
+		}
+	} else if state.Status == controller.Disconnected && ui.lastWarning != "" {
+		if ui.issue.Text == ui.lastWarning {
+			ui.issue.SetText("")
+			ui.issue.Hide()
+			ui.home.Refresh()
+		}
+		ui.lastWarning = ""
 	}
 	if state.Err != nil && state.Status == controller.Disconnected {
 		if message := connectionIssue(state.Err); message != ui.lastErr {
@@ -451,14 +490,20 @@ func connectionIssue(err error) string {
 
 func systemProxyIssue(err error) string {
 	switch {
+	case errors.Is(err, controller.ErrProxyRecoveryBlocked):
+		return "Could not safely recover the previous system proxy before sign-in. Check your desktop proxy settings."
+	case errors.Is(err, controller.ErrSystemProxyRestore):
+		return "Could not restore the previous system proxy. Check your desktop proxy settings."
+	case errors.Is(err, controller.ErrSystemProxyApply):
+		return "Signed in, but could not enable the system proxy. Local proxy is available."
+	case errors.Is(err, controller.ErrSystemProxyPrepare):
+		return "Could not prepare the system proxy before sign-in. Local proxy is available."
 	case errors.Is(err, controller.ErrSystemProxyActive):
 		return "Another HUST Connect session is using the system proxy. Disconnect it and retry."
 	case errors.Is(err, controller.ErrSystemProxyConflict):
 		return "System proxy settings changed outside HUST Connect. Check your desktop proxy settings and retry."
 	case errors.Is(err, controller.ErrSystemProxyUnavailable):
 		return "Could not access the system proxy. Check your desktop proxy settings or choose Manual proxy in Settings."
-	case errors.Is(err, controller.ErrSystemProxyApply):
-		return "Signed in, but could not enable the system proxy. Check your desktop proxy settings."
 	default:
 		return ""
 	}

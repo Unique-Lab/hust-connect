@@ -59,9 +59,9 @@ func (c *Client) handleLogin(challenge authchallenge.ExternalLoginChallenge) (au
 	ctx, cancel := context.WithTimeoutCause(challenge.Context, 5*time.Minute, errLoginTimeout)
 	defer cancel()
 	c.loginMu.Lock()
-	c.nextID++
+	c.nextLogin++
 	attempt := &loginAttempt{
-		request: &LoginRequest{id: c.nextID, login: challenge.LoginURL, callback: challenge.CallbackURL},
+		request: &LoginRequest{id: c.nextLogin, login: challenge.LoginURL, callback: challenge.CallbackURL},
 		ctx:     ctx,
 		result:  make(chan loginResult, 1),
 	}
@@ -89,6 +89,10 @@ func (c *Client) handleLogin(challenge authchallenge.ExternalLoginChallenge) (au
 func (c *Client) PendingLogin() *LoginRequest {
 	c.loginMu.Lock()
 	defer c.loginMu.Unlock()
+	return c.pendingLoginLocked()
+}
+
+func (c *Client) pendingLoginLocked() *LoginRequest {
 	if c.pending == nil || c.pending.ctx.Err() != nil {
 		return nil
 	}
