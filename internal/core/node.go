@@ -8,8 +8,8 @@ import (
 	"net"
 	"net/netip"
 
-	"github.com/HIkaede/hust-connect/internal/core/atrust"
-	"github.com/HIkaede/hust-connect/internal/core/netstack"
+	"github.com/Unique-Lab/hust-connect/internal/core/atrust"
+	"github.com/Unique-Lab/hust-connect/internal/core/netstack"
 )
 
 type nodeStack struct {

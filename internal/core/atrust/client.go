@@ -21,8 +21,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/HIkaede/hust-connect/internal/core/atrust/auth"
-	"github.com/HIkaede/hust-connect/internal/core/authchallenge"
+	"github.com/Unique-Lab/hust-connect/internal/core/atrust/auth"
+	"github.com/Unique-Lab/hust-connect/internal/core/authchallenge"
 	"log"
 )
 

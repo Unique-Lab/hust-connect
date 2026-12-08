@@ -14,7 +14,7 @@ import (
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/dialog"
 	"fyne.io/fyne/v2/widget"
-	"github.com/HIkaede/hust-connect/internal/controller"
+	"github.com/Unique-Lab/hust-connect/internal/controller"
 )
 
 func (ui *sessionWindow) showSettings() {

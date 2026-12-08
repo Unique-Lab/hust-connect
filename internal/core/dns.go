@@ -14,7 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/HIkaede/hust-connect/internal/core/atrust"
+	"github.com/Unique-Lab/hust-connect/internal/core/atrust"
 )
 
 const remoteDNSTCPFallbackDelay = 300 * time.Millisecond

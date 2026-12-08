@@ -12,7 +12,7 @@ import (
 	"io"
 	"strings"
 
-	"github.com/HIkaede/hust-connect/internal/core/atrust/auth"
+	"github.com/Unique-Lab/hust-connect/internal/core/atrust/auth"
 )
 
 func readSizedPayload(reader io.Reader) ([]byte, error) {

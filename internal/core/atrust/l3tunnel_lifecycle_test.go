@@ -26,7 +26,7 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
 
-	"github.com/HIkaede/hust-connect/internal/core/atrust/auth"
+	"github.com/Unique-Lab/hust-connect/internal/core/atrust/auth"
 )
 
 func testSID() (sessionTicket, error) { return sessionTicket{sid: "sid"}, nil }

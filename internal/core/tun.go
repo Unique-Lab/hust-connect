@@ -11,7 +11,7 @@ import (
 	"net/netip"
 	"slices"
 
-	"github.com/HIkaede/hust-connect/internal/tun"
+	"github.com/Unique-Lab/hust-connect/internal/tun"
 )
 
 type PacketDevice = tun.PacketDevice

@@ -11,7 +11,7 @@ import (
 	"log"
 	"os"
 
-	"github.com/HIkaede/hust-connect/internal/platform"
+	"github.com/Unique-Lab/hust-connect/internal/platform"
 )
 
 func main() {

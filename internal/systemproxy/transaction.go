@@ -15,7 +15,7 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/HIkaede/hust-connect/internal/state"
+	"github.com/Unique-Lab/hust-connect/internal/state"
 )
 
 var (

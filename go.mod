@@ -3,7 +3,7 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-only
 
-module github.com/HIkaede/hust-connect
+module github.com/Unique-Lab/hust-connect
 
 go 1.27.4
 

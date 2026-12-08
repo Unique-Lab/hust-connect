@@ -12,8 +12,8 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/HIkaede/hust-connect/internal/core/atrust"
-	"github.com/HIkaede/hust-connect/internal/core/log"
+	"github.com/Unique-Lab/hust-connect/internal/core/atrust"
+	"github.com/Unique-Lab/hust-connect/internal/core/log"
 )
 
 type resourceRules struct {

@@ -18,8 +18,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/HIkaede/hust-connect/internal/core/atrust/auth"
-	"github.com/HIkaede/hust-connect/internal/core/log"
+	"github.com/Unique-Lab/hust-connect/internal/core/atrust/auth"
+	"github.com/Unique-Lab/hust-connect/internal/core/log"
 )
 
 type tcpTunnelConn struct {

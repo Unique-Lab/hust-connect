@@ -14,7 +14,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/HIkaede/hust-connect/internal/core/atrust/auth"
+	"github.com/Unique-Lab/hust-connect/internal/core/atrust/auth"
 )
 
 func TestReadIPTunnelResponses(t *testing.T) {

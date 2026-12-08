@@ -13,14 +13,14 @@ import (
 	"net"
 	"net/netip"
 
-	"github.com/HIkaede/hust-connect/internal/core"
-	"github.com/HIkaede/hust-connect/internal/core/atrust"
-	"github.com/HIkaede/hust-connect/internal/core/atrust/auth"
-	"github.com/HIkaede/hust-connect/internal/core/authchallenge"
-	"github.com/HIkaede/hust-connect/internal/localproxy"
-	"github.com/HIkaede/hust-connect/internal/platform"
-	"github.com/HIkaede/hust-connect/internal/state"
-	"github.com/HIkaede/hust-connect/internal/systemproxy"
+	"github.com/Unique-Lab/hust-connect/internal/core"
+	"github.com/Unique-Lab/hust-connect/internal/core/atrust"
+	"github.com/Unique-Lab/hust-connect/internal/core/atrust/auth"
+	"github.com/Unique-Lab/hust-connect/internal/core/authchallenge"
+	"github.com/Unique-Lab/hust-connect/internal/localproxy"
+	"github.com/Unique-Lab/hust-connect/internal/platform"
+	"github.com/Unique-Lab/hust-connect/internal/state"
+	"github.com/Unique-Lab/hust-connect/internal/systemproxy"
 )
 
 const (

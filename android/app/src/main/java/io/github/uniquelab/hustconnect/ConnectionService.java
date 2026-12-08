@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-only
 
-package io.github.hikaede.hustconnect;
+package io.github.uniquelab.hustconnect;
 
 import android.app.Notification;
 import android.app.NotificationChannel;
@@ -46,8 +46,8 @@ import mobile.Mobile;
 import mobile.VPNPlatform;
 
 public final class ConnectionService extends VpnService {
-    static final String CONNECT = "io.github.hikaede.hustconnect.CONNECT";
-    private static final String DISCONNECT = "io.github.hikaede.hustconnect.DISCONNECT";
+    static final String CONNECT = "io.github.uniquelab.hustconnect.CONNECT";
+    private static final String DISCONNECT = "io.github.uniquelab.hustconnect.DISCONNECT";
     private static final String CHANNEL = "connection";
     private static final int NOTIFICATION_ID = 1;
     private static final int LOG_LIMIT = 80;

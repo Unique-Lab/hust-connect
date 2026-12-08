@@ -19,7 +19,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/HIkaede/hust-connect/internal/core"
+	"github.com/Unique-Lab/hust-connect/internal/core"
 )
 
 type fakeProxyTransaction struct {

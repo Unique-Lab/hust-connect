@@ -26,8 +26,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/HIkaede/hust-connect/internal/controller"
-	"github.com/HIkaede/hust-connect/internal/core/atrust/auth"
+	"github.com/Unique-Lab/hust-connect/internal/controller"
+	"github.com/Unique-Lab/hust-connect/internal/core/atrust/auth"
 )
 
 func TestParseTUNMode(t *testing.T) {

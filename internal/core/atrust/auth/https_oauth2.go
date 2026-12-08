@@ -9,7 +9,7 @@ import (
 	"fmt"
 	"net/http"
 
-	"github.com/HIkaede/hust-connect/internal/core/authchallenge"
+	"github.com/Unique-Lab/hust-connect/internal/core/authchallenge"
 	"log"
 )
 

@@ -9,8 +9,8 @@ import (
 
 	"fyne.io/fyne/v2/app"
 
-	"github.com/HIkaede/hust-connect/internal/controller"
-	"github.com/HIkaede/hust-connect/internal/gui"
+	"github.com/Unique-Lab/hust-connect/internal/controller"
+	"github.com/Unique-Lab/hust-connect/internal/gui"
 )
 
 func main() {
@@ -18,5 +18,5 @@ func main() {
 	nativeFrame := flag.Bool("native-frame", false, "use system window decorations on Linux Wayland")
 	flag.Parse()
 	selfDrawn := !*nativeFrame && gui.PrepareClientFrame()
-	gui.Run(app.NewWithID("io.github.hikaede.hust-connect"), &controller.Controller{}, *tunnelServerName, selfDrawn)
+	gui.Run(app.NewWithID("io.github.uniquelab.hust-connect"), &controller.Controller{}, *tunnelServerName, selfDrawn)
 }

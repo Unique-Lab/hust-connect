@@ -5,7 +5,7 @@
 package caslogin
 
 import (
-	"github.com/HIkaede/hust-connect/internal/core/atrust/auth"
+	"github.com/Unique-Lab/hust-connect/internal/core/atrust/auth"
 	"strings"
 	"testing"
 )

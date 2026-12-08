@@ -22,10 +22,10 @@ import (
 	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
 
-	"github.com/HIkaede/hust-connect/internal/controller"
-	"github.com/HIkaede/hust-connect/internal/core/atrust"
-	"github.com/HIkaede/hust-connect/internal/hustauth"
-	"github.com/HIkaede/hust-connect/internal/state"
+	"github.com/Unique-Lab/hust-connect/internal/controller"
+	"github.com/Unique-Lab/hust-connect/internal/core/atrust"
+	"github.com/Unique-Lab/hust-connect/internal/hustauth"
+	"github.com/Unique-Lab/hust-connect/internal/state"
 )
 
 const (

@@ -14,9 +14,9 @@ import (
 	"os"
 	"time"
 
-	"github.com/HIkaede/hust-connect/internal/core/atrust/auth"
-	"github.com/HIkaede/hust-connect/internal/core/authchallenge"
-	"github.com/HIkaede/hust-connect/internal/hustauth/caslogin"
+	"github.com/Unique-Lab/hust-connect/internal/core/atrust/auth"
+	"github.com/Unique-Lab/hust-connect/internal/core/authchallenge"
+	"github.com/Unique-Lab/hust-connect/internal/hustauth/caslogin"
 )
 
 const DefaultDomain = caslogin.DefaultDomain

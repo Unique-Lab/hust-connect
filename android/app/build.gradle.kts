@@ -3,13 +3,13 @@ plugins {
 }
 
 android {
-    namespace = "io.github.hikaede.hustconnect"
+    namespace = "io.github.uniquelab.hustconnect"
     compileSdk = 36
     buildToolsVersion = "36.0.0"
     ndkVersion = "28.2.13676358"
 
     defaultConfig {
-        applicationId = "io.github.hikaede.hustconnect"
+        applicationId = "io.github.uniquelab.hustconnect"
         minSdk = 26
         targetSdk = 36
         versionCode = 4

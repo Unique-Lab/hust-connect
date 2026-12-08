@@ -12,7 +12,7 @@ import (
 	"net/url"
 	"strings"
 
-	"github.com/HIkaede/hust-connect/internal/core/authchallenge"
+	"github.com/Unique-Lab/hust-connect/internal/core/authchallenge"
 	"github.com/chromedp/cdproto/browser"
 	"github.com/chromedp/cdproto/cdp"
 	"github.com/chromedp/cdproto/fetch"

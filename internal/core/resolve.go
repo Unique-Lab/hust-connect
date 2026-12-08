@@ -16,7 +16,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/HIkaede/hust-connect/internal/core/log"
+	"github.com/Unique-Lab/hust-connect/internal/core/log"
 )
 
 type Router struct {

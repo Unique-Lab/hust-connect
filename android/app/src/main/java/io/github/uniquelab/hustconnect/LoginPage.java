@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-only
 
-package io.github.hikaede.hustconnect;
+package io.github.uniquelab.hustconnect;
 
 import android.content.Context;
 import android.graphics.Bitmap;

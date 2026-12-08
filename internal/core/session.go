@@ -8,7 +8,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/HIkaede/hust-connect/internal/core/atrust"
+	"github.com/Unique-Lab/hust-connect/internal/core/atrust"
 )
 
 // policySnapshot is built before the connection is published. The router and

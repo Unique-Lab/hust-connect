@@ -1,9 +1,9 @@
-module github.com/HIkaede/hust-connect/mobile
+module github.com/Unique-Lab/hust-connect/mobile
 
 go 1.27.4
 
 require (
-	github.com/HIkaede/hust-connect v0.0.0
+	github.com/Unique-Lab/hust-connect v0.0.0
 	golang.org/x/sys v0.50.0
 )
 
@@ -20,6 +20,6 @@ require (
 	gvisor.dev/gvisor v0.0.0-20261201024737-dc196e533fb0 // indirect
 )
 
-replace github.com/HIkaede/hust-connect => ..
+replace github.com/Unique-Lab/hust-connect => ..
 
 tool golang.org/x/mobile/cmd/gobind

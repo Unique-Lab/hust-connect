@@ -85,7 +85,7 @@ if [[ $GOOS == darwin ]]; then
 <plist version="1.0">
 <dict>
   <key>CFBundleExecutable</key><string>hust-connect-gui</string>
-  <key>CFBundleIdentifier</key><string>io.github.hikaede.hust-connect</string>
+  <key>CFBundleIdentifier</key><string>io.github.uniquelab.hust-connect</string>
   <key>CFBundleName</key><string>HUST Connect</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>$app_version</string>

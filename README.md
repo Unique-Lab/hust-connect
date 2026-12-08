@@ -11,7 +11,7 @@
 | macOS | Apple Silicon（arm64） | CLI、`HUST Connect.app`（`.tar.gz`，未经 Apple 公证） |
 | Android | arm64-v8a | 调试 APK、未签名 release APK（Android 8.0+） |
 
-日常构建从 [Actions](https://github.com/HIkaede/hust-connect/actions) 下载。推送 `vMAJOR.MINOR.PATCH` 标签会在构建通过后将各平台产物、对应源码和 `SHA256SUMS` 发布到 [Releases](https://github.com/HIkaede/hust-connect/releases)。
+日常构建从 [Actions](https://github.com/Unique-Lab/hust-connect/actions) 下载。推送 `vMAJOR.MINOR.PATCH` 标签会在构建通过后将各平台产物、对应源码和 `SHA256SUMS` 发布到 [Releases](https://github.com/Unique-Lab/hust-connect/releases)。
 
 ## 桌面使用
 

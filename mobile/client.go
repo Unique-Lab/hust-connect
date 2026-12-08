@@ -13,10 +13,10 @@ import (
 	"sync"
 	"time"
 
-	"github.com/HIkaede/hust-connect/internal/controller"
-	"github.com/HIkaede/hust-connect/internal/core/atrust"
-	"github.com/HIkaede/hust-connect/internal/core/atrust/auth"
-	"github.com/HIkaede/hust-connect/internal/core/log"
+	"github.com/Unique-Lab/hust-connect/internal/controller"
+	"github.com/Unique-Lab/hust-connect/internal/core/atrust"
+	"github.com/Unique-Lab/hust-connect/internal/core/atrust/auth"
+	"github.com/Unique-Lab/hust-connect/internal/core/log"
 )
 
 // Client owns one Go connection and its Android-private session file.
