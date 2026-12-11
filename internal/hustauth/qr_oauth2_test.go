@@ -5,16 +5,15 @@
 package hustauth
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"image"
-	"image/png"
+	"image/color"
 	"io"
 	"net/http"
 	"net/http/cookiejar"
 	"net/url"
-	"os"
-	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -102,30 +101,23 @@ func TestHUSTQRCallbackHandoff(t *testing.T) {
 	}
 }
 
-func TestSaveHUSTQR(t *testing.T) {
-	img, err := renderHUSTQR("https://pass.hust.edu.cn/cas/qyQrLogin?uuid=mock")
-	if err != nil {
+func TestPresentCLIQR(t *testing.T) {
+	code := image.NewGray(image.Rect(1, 1, 5, 4))
+	code.SetGray(3, 1, color.Gray{Y: 255})
+	code.SetGray(4, 1, color.Gray{Y: 255})
+	code.SetGray(2, 2, color.Gray{Y: 255})
+	code.SetGray(4, 2, color.Gray{Y: 255})
+	var output bytes.Buffer
+	if err := presentCLIQR(&output, code); err != nil {
 		t.Fatal(err)
 	}
-	path, err := saveHUSTQR(img)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer os.Remove(path)
-	file, err := os.Open(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer file.Close()
-	info, err := file.Stat()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if runtime.GOOS != "windows" && info.Mode().Perm()&0077 != 0 {
-		t.Errorf("QR image mode = %o", info.Mode().Perm())
-	}
-	if _, err := png.Decode(file); err != nil {
-		t.Fatal(err)
+	const border = "\x1b[97;40m████████████\x1b[0m\n"
+	want := "Scan this QR code with WeCom:\n" + border + border +
+		"\x1b[97;40m████ ▄▀█████\x1b[0m\n" +
+		"\x1b[97;40m████▄▄▄▄████\x1b[0m\n" + border + border +
+		"Waiting for HUST authorization (Ctrl+C cancels).\n"
+	if got := output.String(); got != want {
+		t.Errorf("terminal QR = %q, want %q", got, want)
 	}
 }
 
@@ -143,7 +135,7 @@ func TestDesktopQRDismissedOnCancellation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	callback, err := h.(*handler).presentAndWaitForQR(ctx, &hustQRSession{}, "https://pass.hust.edu.cn/cas/qyQrLogin?uuid=mock", "mock")
+	callback, err := presentAndWaitForQR(ctx, &hustQRSession{}, "https://pass.hust.edu.cn/cas/qyQrLogin?uuid=mock", "mock", h.(*handler).presentQR)
 	if callback != "" || !errors.Is(err, context.Canceled) || dismissed != 1 {
 		t.Fatalf("callback = %q, error = %v, dismissals = %d", callback, err, dismissed)
 	}

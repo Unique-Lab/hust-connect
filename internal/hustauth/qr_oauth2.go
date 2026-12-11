@@ -14,12 +14,10 @@ import (
 	"image"
 	"image/color"
 	"image/draw"
-	"image/png"
 	"io"
 	"net/http"
 	"net/http/cookiejar"
 	"net/url"
-	"os"
 	"strconv"
 	"time"
 
@@ -30,6 +28,8 @@ import (
 )
 
 const hustCASEndpoint = "https://pass.hust.edu.cn/cas"
+
+type qrPresenter func(context.Context, barcode.Barcode) (func(), error)
 
 func (h *handler) qrOAuth2(ctx context.Context, challenge authchallenge.ExternalLoginChallenge) (authchallenge.ExternalLoginResponse, error) {
 	login, err := url.Parse(challenge.LoginURL)
@@ -59,6 +59,12 @@ func (h *handler) qrOAuth2(ctx context.Context, challenge authchallenge.External
 		login:    login,
 		callback: challenge.CallbackURL,
 	}
+	present := h.presentQR
+	if present == nil {
+		var stopProbe func()
+		present, stopProbe = startTerminalQRProbe(ctx, h.output)
+		defer stopProbe()
+	}
 	if err := session.start(ctx); err != nil {
 		return authchallenge.ExternalLoginResponse{}, err
 	}
@@ -71,16 +77,16 @@ func (h *handler) qrOAuth2(ctx context.Context, challenge authchallenge.External
 	nonce[8] = nonce[8]&0x3f | 0x80
 	id := fmt.Sprintf("%x-%x-%x-%x-%x", nonce[:4], nonce[4:6], nonce[6:8], nonce[8:10], nonce[10:])
 	qrURL := hustCASEndpoint + "/qyQrLogin?" + url.Values{"uuid": {id}, "service": {service}}.Encode()
-	callback, err := h.presentAndWaitForQR(ctx, session, qrURL, id)
+	callback, err := presentAndWaitForQR(ctx, session, qrURL, id, present)
 	return authchallenge.ExternalLoginResponse{CallbackURL: callback}, err
 }
 
-func (h *handler) presentAndWaitForQR(ctx context.Context, session *hustQRSession, qrURL, id string) (string, error) {
-	img, err := renderHUSTQR(qrURL)
+func presentAndWaitForQR(ctx context.Context, session *hustQRSession, qrURL, id string, present qrPresenter) (string, error) {
+	code, err := qr.Encode(qrURL, qr.L, qr.Auto)
 	if err != nil {
-		return "", err
+		return "", errors.New("could not encode the HUST login QR")
 	}
-	dismiss, err := h.presentQR(ctx, img)
+	dismiss, err := present(ctx, code)
 	if dismiss != nil {
 		defer dismiss()
 	}
@@ -220,12 +226,10 @@ func (s *hustQRSession) get(ctx context.Context, address string, poll bool) (*ht
 	return resp, nil
 }
 
-func renderHUSTQR(payload string) (image.Image, error) {
-	code, err := qr.Encode(payload, qr.L, qr.Auto)
-	if err != nil {
-		return nil, errors.New("could not encode the HUST login QR")
-	}
-	const pixel, margin = 8, 4 * 8
+const qrQuietZone = 4 // The white border is measured in QR modules.
+
+func renderHUSTQR(code barcode.Barcode) (image.Image, error) {
+	const pixel, margin = 8, qrQuietZone * 8
 	size := code.Bounds().Dx() * pixel
 	scaled, err := barcode.Scale(code, size, size)
 	if err != nil {
@@ -235,25 +239,4 @@ func renderHUSTQR(payload string) (image.Image, error) {
 	draw.Draw(img, img.Bounds(), image.NewUniform(color.White), image.Point{}, draw.Src)
 	draw.Draw(img, image.Rect(margin, margin, margin+size, margin+size), scaled, image.Point{}, draw.Src)
 	return img, nil
-}
-
-func presentCLIQR(output io.Writer, img image.Image) (func(), error) {
-	path, err := saveHUSTQR(img)
-	if err != nil {
-		return nil, err
-	}
-	_, _ = fmt.Fprintf(output, "Open the PNG and scan it with WeCom: %s\nWaiting for HUST authorization (Ctrl+C cancels).\n", path)
-	return func() { _ = os.Remove(path) }, nil
-}
-
-func saveHUSTQR(img image.Image) (string, error) {
-	file, err := os.CreateTemp("", "hust-connect-qr-*.png")
-	if err != nil {
-		return "", fmt.Errorf("create HUST login QR file: %w", err)
-	}
-	if err := errors.Join(png.Encode(file, img), file.Close()); err != nil {
-		_ = os.Remove(file.Name())
-		return "", fmt.Errorf("write HUST login QR file: %w", err)
-	}
-	return file.Name(), nil
 }
