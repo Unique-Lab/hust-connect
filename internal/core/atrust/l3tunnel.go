@@ -10,13 +10,14 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"log"
 	"net"
 	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
 
-	"log"
+	"gvisor.dev/gvisor/pkg/buffer"
 )
 
 type tunnelIdentity struct {
@@ -63,7 +64,7 @@ type DataPlane struct {
 	vip      net.IP
 	applyVIP func(net.IP) error
 
-	dataChan chan []byte
+	dataChan chan *buffer.View
 	workers  sync.WaitGroup
 }
 
@@ -104,7 +105,7 @@ func NewDataPlane(setup *TransportSetup) *DataPlane {
 	ctx, cancel := context.WithCancel(setup.ctx)
 	t := &DataPlane{
 		setup: *setup, cancel: cancel, vip: slices.Clone(setup.vip.To4()),
-		dataChan: make(chan []byte, 4096), groups: make(map[string]*l3Group),
+		dataChan: make(chan *buffer.View, 4096), groups: make(map[string]*l3Group),
 	}
 	t.setup.ctx = ctx
 	t.connect = func(ctx context.Context, addr string, manager *conntrackMgr) (*l3TunnelConn, error) {
@@ -164,11 +165,19 @@ func (t *DataPlane) watchNodes() {
 }
 
 // Close stops admission and waits for the node watcher, group dialers,
-// forwarders and their connection loops. TCP connections returned to callers
+// and their connection loops. TCP connections returned to callers
 // remain caller-owned. Only the node watcher tears down the groups.
 func (t *DataPlane) Close() {
 	t.cancel()
 	t.workers.Wait()
+	for {
+		select {
+		case packet := <-t.dataChan:
+			packet.Release()
+		default:
+			return
+		}
+	}
 }
 
 // Taking connsMu after cancellation seals admission before the watcher exits.
@@ -320,26 +329,6 @@ func (t *DataPlane) hasOtherActiveConn(id, addr string) bool {
 	return g != nil && g.conn != nil && g.conn.addr != addr && isOpenL3Conn(g.conn)
 }
 
-func (t *DataPlane) forwardFromConn(nodeGroupID string, conn *l3TunnelConn) {
-	defer func() {
-		t.evictConn(nodeGroupID, conn)
-		t.startReconnect(nodeGroupID)
-	}()
-	for {
-		pkt, err := conn.ReadPacket()
-		if err != nil {
-			return
-		}
-		select {
-		case t.dataChan <- pkt:
-		case <-t.setup.ctx.Done():
-			return
-		case <-conn.closeCh:
-			return
-		}
-	}
-}
-
 func (t *DataPlane) startReconnect(nodeGroupID string) {
 	t.connsMu.Lock()
 	defer t.connsMu.Unlock()
@@ -407,16 +396,24 @@ func (t *DataPlane) connectWithRetry(nodeGroupID string, call *l3TunnelConnectCa
 		}
 		// Start protocol loops only for a published transport. Unselected
 		// candidates never own workers, callbacks or a live conntrack epoch.
-		var loops sync.WaitGroup
-		if conn.reader != nil {
-			loops.Go(conn.readLoop)
-			loops.Go(conn.authLoop)
-			loops.Go(conn.heartbeatLoop)
-		}
-		t.forwardFromConn(nodeGroupID, conn)
-		loops.Wait()
+		t.runConn(nodeGroupID, conn)
 		return
 	}
+}
+
+func (t *DataPlane) runConn(nodeGroupID string, conn *l3TunnelConn) {
+	var loops sync.WaitGroup
+	if conn.reader != nil {
+		conn.incoming = t.dataChan
+		loops.Go(conn.authLoop)
+		loops.Go(conn.heartbeatLoop)
+		conn.readLoop()
+	} else {
+		<-conn.closeCh
+	}
+	t.evictConn(nodeGroupID, conn)
+	t.startReconnect(nodeGroupID)
+	loops.Wait()
 }
 
 func (t *DataPlane) publishConn(nodeGroupID string, call *l3TunnelConnectCall, conn *l3TunnelConn) bool {

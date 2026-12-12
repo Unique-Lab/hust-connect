@@ -12,6 +12,8 @@ import (
 	"net/netip"
 	"slices"
 	"sync"
+
+	"gvisor.dev/gvisor/pkg/buffer"
 )
 
 type L3Conn struct {
@@ -22,7 +24,8 @@ type L3Conn struct {
 }
 
 // ReadPacket transfers ownership of the next complete IP packet.
-func (c *L3Conn) ReadPacket() ([]byte, error) {
+// The caller must release it or pass it to buffer.MakeWithView.
+func (c *L3Conn) ReadPacket() (*buffer.View, error) {
 	select {
 	case packet := <-c.l3Tunnel.dataChan:
 		return packet, nil

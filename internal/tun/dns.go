@@ -5,9 +5,9 @@
 package tun
 
 import (
-	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"io"
 	"net"
 	"net/netip"
@@ -18,92 +18,133 @@ import (
 	"golang.org/x/net/dns/dnsmessage"
 )
 
-type tunDNS struct {
-	prefix       netip.Prefix
-	isCampusHost func(string) bool
-	lookup       func(context.Context, string) ([]net.IP, bool, error)
+const (
+	dnsCapacity      = 128
+	dnsPerHost       = dnsCapacity / 4
+	dnsPerConnection = dnsCapacity / 2
+	dnsTCPBudget     = 3 * dnsCapacity / 4
+)
 
-	mu       sync.Mutex
-	active   int
-	next     netip.Addr
-	ipByHost map[string]netip.Addr
-	hostByIP map[netip.Addr]string
+type tunDNS struct {
+	isCampusHost func(string) bool
+	prefix       netip.Prefix
+	slots        chan struct{}
+	tcpSlots     chan struct{}
+	lookup       func(context.Context, string) ([]netip.Addr, bool, error)
+
+	// Reservation I/O must not block reverse lookup for established names.
+	allocMu       sync.Mutex
+	reserve       func(string) (netip.Addr, error)
+	onDomainError func(error)
+	mu            sync.Mutex
+	next          netip.Addr
+	pendingByHost map[string]int
+	ipByHost      map[string]netip.Addr
+	hostByIP      map[netip.Addr]string
 }
 
-func newTUNDNS(prefix netip.Prefix, isCampusHost func(string) bool, lookup func(context.Context, string) ([]net.IP, bool, error)) *tunDNS {
+func newTUNDNS(prefix netip.Prefix, lookup func(context.Context, string) ([]netip.Addr, bool, error)) *tunDNS {
 	return &tunDNS{
-		prefix: prefix, isCampusHost: isCampusHost, lookup: lookup, next: prefix.Addr().Next(),
-		ipByHost: make(map[string]netip.Addr), hostByIP: make(map[netip.Addr]string),
+		slots: make(chan struct{}, dnsCapacity),
+		// Reserve a quarter of the shared budget for UDP even when several
+		// TCP peers pipeline requests and stop reading their responses.
+		tcpSlots: make(chan struct{}, dnsTCPBudget),
+		prefix:   prefix, lookup: lookup, next: prefix.Addr().Next(),
+		pendingByHost: make(map[string]int),
+		ipByHost:      make(map[string]netip.Addr), hostByIP: make(map[netip.Addr]string),
 	}
 }
 
 func (dns *tunDNS) domainIP(host string) netip.Addr {
-	dns.mu.Lock()
-	defer dns.mu.Unlock()
+	dns.allocMu.Lock()
+	defer dns.allocMu.Unlock()
 	if ip := dns.ipByHost[host]; ip.IsValid() {
 		return ip
 	}
-	// Keep the mapping for the attachment lifetime so stale answers cannot
-	// become a different hostname. Reserve the network and broadcast addresses.
-	if len(dns.ipByHost) >= 4096 || !dns.prefix.Contains(dns.next.Next()) {
-		return netip.Addr{}
+	var ip netip.Addr
+	if dns.reserve != nil {
+		var err error
+		ip, err = dns.reserve(host)
+		if err != nil {
+			if dns.onDomainError != nil {
+				dns.onDomainError(err)
+				dns.onDomainError = nil
+			}
+			return netip.Addr{}
+		}
+	} else {
+		// Session-only mappings reserve network and broadcast addresses.
+		if len(dns.ipByHost) >= 4096 || !dns.prefix.Contains(dns.next.Next()) {
+			return netip.Addr{}
+		}
+		ip = dns.next
+		dns.next = ip.Next()
 	}
-	ip := dns.next
-	dns.next = ip.Next()
-	dns.ipByHost[host], dns.hostByIP[ip] = ip, host
+	dns.ipByHost[host] = ip
+	dns.mu.Lock()
+	dns.hostByIP[ip] = host
+	dns.mu.Unlock()
 	return ip
 }
 
-type forwardDNS func(context.Context) (net.Conn, error)
-
-// Reuse full-size upstream read buffers. Copy only the received bytes.
-var dnsBuffers = sync.Pool{New: func() any { return new([65535]byte) }}
-
-func exchangeDNS(ctx context.Context, dial forwardDNS, packet []byte, udp bool) []byte {
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	conn, err := dial(ctx)
-	if err != nil {
+// Decode before handing off to a worker. The question owns its name, so
+// the reader can reuse the wire buffer immediately.
+func dnsReply(packet []byte) *dnsmessage.Message {
+	var query dnsmessage.Message
+	err := query.Unpack(packet)
+	if len(packet) < 12 || query.Response {
 		return nil
 	}
-	defer conn.Close()
-	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
-	defer stop()
-	if writeDNS(conn, packet, udp) != nil {
-		return nil
+	reply := &dnsmessage.Message{Header: dnsmessage.Header{
+		ID: query.ID, Response: true, OpCode: query.OpCode,
+		RecursionDesired: query.RecursionDesired, RecursionAvailable: true,
+	}}
+	switch {
+	case err != nil || len(query.Questions) != 1:
+		reply.RCode = dnsmessage.RCodeFormatError
+	case query.OpCode != 0 || query.Questions[0].Class != dnsmessage.ClassINET:
+		reply.RCode = dnsmessage.RCodeNotImplemented
+	default:
+		reply.Questions = query.Questions
 	}
-	buf := dnsBuffers.Get().(*[65535]byte)
-	defer dnsBuffers.Put(buf)
-	data, err := readDNS(conn, buf[:], udp)
-	if err != nil || len(data) < 12 || !bytes.Equal(data[:2], packet[:2]) || data[2]&0x80 == 0 {
-		return nil
-	}
-	return bytes.Clone(data)
+	return reply
 }
 
-func (dns *tunDNS) answer(ctx context.Context, reply dnsmessage.Message, host string, udp bool, forward forwardDNS, packet []byte) []byte {
-	if forward != nil {
-		// Preserve the original flags, question, EDNS options and response.
-		if data := exchangeDNS(ctx, forward, packet, udp); data != nil {
-			return data
-		}
-		reply.RCode = dnsmessage.RCodeServerFailure
-	} else {
+func (dns *tunDNS) answer(ctx context.Context, reply *dnsmessage.Message, udp bool) []byte {
+	if reply == nil {
+		return nil
+	}
+	if len(reply.Questions) != 0 {
 		question := reply.Questions[0]
 		switch question.Type {
 		case dnsmessage.TypeA:
-			dns.answerA(ctx, &reply, question, host)
-		case dnsmessage.TypeAAAA:
-			// This attachment only carries IPv4.
+			dns.answerA(ctx, reply, question)
+		case dnsmessage.TypeAAAA: // IPv4-only attachment.
 		default:
 			reply.RCode = dnsmessage.RCodeNotImplemented
 		}
 	}
-	data, err := reply.Pack()
+	return packDNS(reply, udp)
+}
+func packDNS(reply *dnsmessage.Message, udp bool) []byte {
+	// Reserve the stream prefix before packing. DNS compression offsets
+	// are relative to the message, excluding the prefix.
+	prefix := 0
+	if !udp {
+		prefix = 2
+	}
+	data, err := reply.AppendPack(make([]byte, prefix, 514))
 	if err != nil {
 		return nil
 	}
-	if udp && len(data) > 512 {
+	if !udp {
+		if len(data)-prefix > 65535 {
+			return nil
+		}
+		binary.BigEndian.PutUint16(data, uint16(len(data)-prefix))
+		return data
+	}
+	if len(data) > 512 {
 		reply.Truncated = true
 		reply.Answers = nil
 		data, _ = reply.Pack()
@@ -111,24 +152,76 @@ func (dns *tunDNS) answer(ctx context.Context, reply dnsmessage.Message, host st
 	return data
 }
 
-func (dns *tunDNS) answerA(ctx context.Context, reply *dnsmessage.Message, question dnsmessage.Question, host string) {
+// DNSNegative preserves the wire result lost by net.DNSError.IsNotFound.
+type DNSNegative struct {
+	Code dnsmessage.RCode
+	Err  error
+}
+
+func (e *DNSNegative) Error() string { return e.Err.Error() }
+func (e *DNSNegative) Unwrap() error { return e.Err }
+
+// Only return a negative answer when every attempted transport and server
+// agrees. A timeout, authorization failure or conflicting reply is inconclusive.
+func lookupRCode(err error) dnsmessage.RCode {
+	if joined, ok := err.(interface{ Unwrap() []error }); ok {
+		errs := joined.Unwrap()
+		if len(errs) == 0 {
+			return dnsmessage.RCodeServerFailure
+		}
+		code := lookupRCode(errs[0])
+		for _, child := range errs[1:] {
+			if lookupRCode(child) != code {
+				return dnsmessage.RCodeServerFailure
+			}
+		}
+		return code
+	}
+	if negative, ok := err.(*DNSNegative); ok {
+		return negative.Code
+	}
+	if dnsErr, ok := err.(*net.DNSError); ok && dnsErr.IsNotFound && !dnsErr.IsTimeout && !dnsErr.IsTemporary {
+		return dnsmessage.RCodeNameError
+	}
+	if cause := errors.Unwrap(err); cause != nil {
+		return lookupRCode(cause)
+	}
+	return dnsmessage.RCodeServerFailure
+}
+
+func (dns *tunDNS) answerA(ctx context.Context, reply *dnsmessage.Message, question dnsmessage.Question) {
+	host := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(question.Name.String())), ".")
+	// The resolver coalesces lookups, but each waiter holds a DNS slot.
+	// Bound duplicates across both transports without caching failures.
+	dns.mu.Lock()
+	if dns.pendingByHost[host] >= dnsPerHost {
+		dns.mu.Unlock()
+		reply.RCode = dnsmessage.RCodeServerFailure
+		return
+	}
+	dns.pendingByHost[host]++
+	dns.mu.Unlock()
+	defer func() {
+		dns.mu.Lock()
+		dns.pendingByHost[host]--
+		if dns.pendingByHost[host] == 0 {
+			delete(dns.pendingByHost, host)
+		}
+		dns.mu.Unlock()
+	}()
 	queryCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	ips, domainResource, err := dns.lookup(queryCtx, host)
 	if err != nil {
-		reply.RCode = dnsmessage.RCodeServerFailure
-		if notFound, ok := err.(*net.DNSError); ok && notFound.IsNotFound {
-			reply.RCode = dnsmessage.RCodeNameError
-		}
+		reply.RCode = lookupRCode(err)
 		return
 	}
 
 	for _, ip := range ips {
-		ip, ok := netip.AddrFromSlice(ip)
-		if !ok || !ip.Unmap().Is4() {
+		ip = ip.Unmap()
+		if !ip.Is4() {
 			continue
 		}
-		ip = ip.Unmap()
 		ttl := uint32(30)
 		if domainResource {
 			ip = dns.domainIP(host)
@@ -151,139 +244,104 @@ func (dns *tunDNS) answerA(ctx context.Context, reply *dnsmessage.Message, quest
 	}
 }
 
-func readDNS(conn net.Conn, buf []byte, udp bool) ([]byte, error) {
-	if udp {
-		n, err := conn.Read(buf)
-		return buf[:n], err
+// Acquire narrow limits first so blocked TCP readers cannot occupy UDP
+// capacity. A nil per-connection limit denotes a datagram.
+func (dns *tunDNS) start(ctx context.Context, workers *sync.WaitGroup, packet []byte, pending chan struct{}, send func([]byte)) {
+	limits := []chan struct{}{dns.slots}
+	if pending != nil {
+		limits = []chan struct{}{pending, dns.tcpSlots, dns.slots}
 	}
-	var frame [2]byte
-	if _, err := io.ReadFull(conn, frame[:]); err != nil {
-		return nil, err
-	}
-	n := int(binary.BigEndian.Uint16(frame[:]))
-	if n > len(buf) {
-		return nil, io.ErrShortBuffer
-	}
-	_, err := io.ReadFull(conn, buf[:n])
-	return buf[:n], err
-}
-
-func writeDNS(conn net.Conn, packet []byte, udp bool) error {
-	if !udp {
-		if len(packet) > 65535 {
-			return io.ErrShortBuffer
+	release := func(held []chan struct{}) {
+		for _, slot := range held {
+			<-slot
 		}
-		packet = append(binary.BigEndian.AppendUint16(nil, uint16(len(packet))), packet...)
 	}
-	n, err := conn.Write(packet)
-	if err == nil && n != len(packet) {
-		return io.ErrShortWrite
+	for i, slot := range limits {
+		select {
+		case slot <- struct{}{}:
+		case <-ctx.Done():
+			release(limits[:i])
+			return
+		}
 	}
-	return err
+	reply := dnsReply(packet)
+	workers.Go(func() {
+		defer release(limits)
+		send(dns.answer(ctx, reply, pending == nil))
+	})
 }
 
-// Reserve the last two slots on each connection and sixteen per TUN for
-// campus lookups, even when public resolvers are unresponsive.
-const (
-	maxDNSPerConn = 16
-	maxDNSPerTUN  = 128
-)
-
-func (dns *tunDNS) admit(active *int, campus bool) bool {
-	perConn, total := maxDNSPerConn, maxDNSPerTUN
-	if !campus {
-		perConn -= 2
-		total -= 16
+func (dns *tunDNS) serveUDP(ctx context.Context, conn net.PacketConn) {
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stop()
+	var workers sync.WaitGroup
+	defer workers.Wait()
+	packet := make([]byte, 65535)
+	for ctx.Err() == nil {
+		n, peer, err := conn.ReadFrom(packet)
+		if err != nil {
+			return
+		}
+		dns.start(ctx, &workers, packet[:n], nil, func(reply []byte) {
+			if len(reply) != 0 && ctx.Err() == nil {
+				_, _ = conn.WriteTo(reply, peer)
+			}
+		})
 	}
-	dns.mu.Lock()
-	defer dns.mu.Unlock()
-	if *active >= perConn || dns.active >= total {
-		return false
-	}
-	(*active)++
-	dns.active++
-	return true
 }
 
-func (dns *tunDNS) serve(ctx context.Context, network string, conn net.Conn, forward forwardDNS) {
+func (dns *tunDNS) serveTCP(ctx context.Context, conn net.Conn) {
 	const idle = 30 * time.Second
 	ctx, cancel := context.WithCancel(ctx)
 	var workers sync.WaitGroup
+	// Leave at least half of the shared query budget for other clients
+	// when a single TCP peer pipelines requests without reading replies.
+	pending := make(chan struct{}, dnsPerConnection)
 	var writes sync.Mutex
-	var active int
 	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	defer func() {
 		cancel()
 		workers.Wait()
 		stop()
 	}()
-	udp := network == "udp"
 	send := func(reply []byte) {
 		writes.Lock()
 		defer writes.Unlock()
 		if ctx.Err() != nil {
 			return
 		}
+		if len(reply) == 0 {
+			cancel()
+			return
+		}
 		_ = conn.SetWriteDeadline(time.Now().Add(idle))
-		if len(reply) == 0 || writeDNS(conn, reply, udp) != nil {
+		if n, err := conn.Write(reply); err != nil || n != len(reply) {
 			cancel()
 		}
 	}
-	buf := make([]byte, 65535)
+
+	packet := make([]byte, 65535)
+	var frame [2]byte
 	for ctx.Err() == nil {
 		_ = conn.SetReadDeadline(time.Now().Add(idle))
-		packet, err := readDNS(conn, buf, udp)
-		if err != nil {
-			if !udp && err == io.EOF {
-				// TCP peers may finish sending before reading their replies.
+		if _, err := io.ReadFull(conn, frame[:]); err != nil {
+			if err == io.EOF {
+				// A peer may half-close before reading pending replies.
 				workers.Wait()
 			}
 			return
 		}
-		var query dnsmessage.Message
-		err = query.Unpack(packet)
-		if len(packet) < 12 || query.Response {
-			if !udp {
-				return
-			}
-			continue
+		n, err := io.ReadFull(conn, packet[:binary.BigEndian.Uint16(frame[:])])
+		if err != nil {
+			return
 		}
-		reply := dnsmessage.Message{Header: dnsmessage.Header{
-			ID: query.ID, Response: true, OpCode: query.OpCode,
-			RecursionDesired: query.RecursionDesired, RecursionAvailable: true,
-		}}
-		switch {
-		case err != nil || len(query.Questions) != 1:
-			reply.RCode = dnsmessage.RCodeFormatError
-		case query.OpCode != 0 || query.Questions[0].Class != dnsmessage.ClassINET:
-			reply.RCode = dnsmessage.RCodeNotImplemented
-		default:
-			reply.Questions = query.Questions
-			host := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(query.Questions[0].Name.String())), ".")
-			campus := dns.isCampusHost(host)
-			if !dns.admit(&active, campus) {
-				reply.RCode = dnsmessage.RCodeServerFailure
-				break
-			}
-			// The next read reuses buf. Only a forwarded request needs the wire bytes.
-			var wire []byte
-			var dial forwardDNS
-			if !campus && forward != nil {
-				wire = bytes.Clone(packet)
-				dial = forward
-			}
-			workers.Go(func() {
-				defer func() {
-					dns.mu.Lock()
-					active--
-					dns.active--
-					dns.mu.Unlock()
-				}()
-				send(dns.answer(ctx, reply, host, udp, dial, wire))
-			})
-			continue
-		}
-		data, _ := reply.Pack()
-		send(data)
+		dns.start(ctx, &workers, packet[:n], pending, send)
 	}
+}
+
+// IsNegativeAnswer reports a conclusive NXDOMAIN or NODATA response across
+// every attempted server and transport.
+func IsNegativeAnswer(err error) bool {
+	code := lookupRCode(err)
+	return code == dnsmessage.RCodeNameError || code == dnsmessage.RCodeSuccess
 }

@@ -6,88 +6,83 @@
 package core
 
 import (
-	"net"
+	"net/netip"
+	"sync/atomic"
 )
 
-type IPResource struct {
-	TraceID         string
-	IPMin           net.IP
-	IPMax           net.IP
-	PortMin         int
-	PortMax         int
-	Protocol        string
-	AppID           string
-	NodeGroupID     string
-	EnableTCPPrefL3 bool
+// policyRule carries the same authorization and tunnel preference for
+// a domain, an IP range, and each static IPv4 derived from a domain.
+type policyRule struct {
+	TraceID, AppID, NodeGroupID string
+	Protocol                    string
+	PortMin, PortMax            int
+	EnableTCPPrefL3             bool
 }
 
 type DomainResource struct {
-	TraceID         string
-	PortMin         int
-	PortMax         int
-	Protocol        string
-	AppID           string
-	NodeGroupID     string
-	EnableTCPPrefL3 bool
-	AddrPretend     bool
-	Order           int
-	Addresses       []net.IP
+	policyRule
+	AddrPretend bool
+	Order       int
+	Addresses   []netip.Addr
+	cursor      atomic.Uint64
 }
 
-// Route identifies the gateway application chosen for a single dial.
 type Route struct {
-	AppID, NodeGroupID, Host     string
-	TraceID                      string
-	EnableTCPPrefL3, AddrPretend bool
+	policyRule
+	Host        string
+	AddrPretend bool
 }
 
-func (r IPResource) Route() Route {
-	return Route{AppID: r.AppID, NodeGroupID: r.NodeGroupID, TraceID: r.TraceID, EnableTCPPrefL3: r.EnableTCPPrefL3}
+type DomainResources map[string][]*DomainResource
+
+type selector struct {
+	network string
+	l3Only  bool
+	port    int
+	report  func(Candidate)
+	best    *policyRule
+	rank    SelectionRank
 }
 
-func (r DomainResource) Route(host string) Route {
-	return Route{AppID: r.AppID, NodeGroupID: r.NodeGroupID, TraceID: r.TraceID, EnableTCPPrefL3: r.EnableTCPPrefL3,
-		Host: host, AddrPretend: r.AddrPretend}
+// Domain order is suffix specificity followed by gateway order. IP order is
+// gateway order alone, independent of traversal of the interval tree.
+func (s *selector) consider(r *policyRule, order, ruleOrder int, width uint64) {
+	if s.l3Only && s.network == "tcp" && !r.EnableTCPPrefL3 {
+		return
+	}
+	result := matchProtocolPort(r.Protocol, r.PortMin, r.PortMax, s.network, s.port)
+	rank := SelectionRank{Order: order}
+	if s.network == "tcp" && r.EnableTCPPrefL3 {
+		rank.TunnelPriority = 1
+	}
+	if s.report != nil {
+		s.report(Candidate{policyRule: *r, IPWidth: width, RuleOrder: ruleOrder, Rank: rank, Result: result})
+	}
+	if result == matched && (s.best == nil || rank.Before(s.rank)) {
+		s.best, s.rank = r, rank
+	}
 }
 
-type DomainResources map[string][]DomainResource
-
-// SelectDomainTunnel uses aggregate order from DomainIndex as the tie-breaker.
-func SelectDomainTunnel(resources []DomainResource, network string, port int, report func(Candidate)) (DomainResource, bool) {
-	var best DomainResource
-	var bestRank SelectionRank
-	found := false
-	for order, resource := range resources {
-		result := matchProtocolPort(resource.Protocol, resource.PortMin, resource.PortMax, network, port)
-		rank := selectionRank(network, resource.EnableTCPPrefL3, order)
-		if report != nil {
-			report(Candidate{
-				TraceID: resource.TraceID, Protocol: resource.Protocol, PortMin: resource.PortMin, PortMax: resource.PortMax,
-				RuleOrder: resource.Order, Rank: rank, TCPPrefL3: resource.EnableTCPPrefL3, Result: result,
-			})
-		}
-		if result != matched {
-			continue
-		}
-		if report == nil && rank.TunnelPriority == 0 {
-			return resource, true
-		}
-		if !found || rank.Before(bestRank) {
-			best, bestRank, found = resource, rank, true
+func SelectDomainTunnel(resources []*DomainResource, network string, port int, report func(Candidate)) *DomainResource {
+	s := selector{network: network, port: port, report: report}
+	for i, r := range resources {
+		s.consider(&r.policyRule, i, r.Order, 0)
+		if report == nil && s.best != nil && s.rank.TunnelPriority == 0 {
+			break
 		}
 	}
-	return best, found
+	if s.best == nil {
+		return nil
+	}
+	return resources[s.rank.Order]
 }
 
 type Candidate struct {
-	TraceID          string
-	Protocol         string
-	PortMin, PortMax int
-	IPWidth          uint64
-	RuleOrder        int
-	Rank             SelectionRank
-	TCPPrefL3        bool
-	Result           string
+	policyRule
+	IPWidth   uint64
+	RuleOrder int
+	Rank      SelectionRank
+	Result    string
 }
 
 func (c Candidate) Matched() bool { return c.Result == matched }
@@ -99,14 +94,6 @@ type SelectionRank struct {
 
 func (r SelectionRank) Before(other SelectionRank) bool {
 	return r.TunnelPriority < other.TunnelPriority || r.TunnelPriority == other.TunnelPriority && r.Order < other.Order
-}
-
-func selectionRank(network string, tcpPrefL3 bool, order int) SelectionRank {
-	rank := SelectionRank{Order: order}
-	if network == "tcp" && tcpPrefL3 {
-		rank.TunnelPriority = 1
-	}
-	return rank
 }
 
 const matched = "matched"

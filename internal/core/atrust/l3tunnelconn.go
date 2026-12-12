@@ -19,13 +19,13 @@ import (
 	"net"
 	"net/netip"
 	"os"
-	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/Unique-Lab/hust-connect/internal/core/atrust/auth"
+	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
 )
 
@@ -67,7 +67,7 @@ type l3TunnelConn struct {
 	tlsConn           *tls.Conn
 	reader            *bufio.Reader
 	writeMu           sync.Mutex
-	incoming          chan []byte
+	incoming          chan *buffer.View
 	closeOnce         sync.Once
 	closeCh           chan struct{}
 	conntrackMgr      *conntrackMgr
@@ -80,7 +80,9 @@ type l3TunnelConn struct {
 	heartbeatMisses   int32
 	authWake          chan struct{}
 	writeFrameHook    func([]byte) error
-	dataStream        []byte
+	dataStream        *buffer.View
+	limited           io.LimitedReader
+	header            [2]byte
 }
 
 type authIP struct {
@@ -153,7 +155,7 @@ type packetMeta struct {
 type frame struct {
 	cmd     byte
 	status  byte
-	payload []byte
+	payload *buffer.View
 }
 
 func newL3TunnelConn(ctx context.Context, dialer UnderlayDialer, config *tls.Config, addr string, info clientInfo, signKey []byte, conntrackMgr *conntrackMgr) (*l3TunnelConn, error) {
@@ -164,7 +166,6 @@ func newL3TunnelConn(ctx context.Context, dialer UnderlayDialer, config *tls.Con
 	c := &l3TunnelConn{
 		tlsConn:      tlsConn,
 		reader:       bufio.NewReader(tlsConn),
-		incoming:     make(chan []byte, 128),
 		closeCh:      make(chan struct{}),
 		conntrackMgr: conntrackMgr,
 		signKey:      signKey,
@@ -191,6 +192,13 @@ func (c *l3TunnelConn) Close() error {
 }
 
 func (c *l3TunnelConn) readLoop() {
+	defer func() {
+		if c.dataStream != nil {
+			c.dataStream.Release()
+			c.dataStream = nil
+		}
+	}()
+
 	for {
 		fr, err := c.readFrame()
 		if err != nil {
@@ -203,14 +211,15 @@ func (c *l3TunnelConn) readLoop() {
 			if !c.receiveData(fr.payload) {
 				return
 			}
+			continue
 		case cmdAuthResp:
-			c.handleAuthResp(fr.status, fr.payload)
+			c.handleAuthResp(fr.status, fr.payload.AsSlice())
 		case cmdSecondVipResp:
-			c.handleSecondVipResp(fr.status, fr.payload)
+			c.handleSecondVipResp(fr.status, fr.payload.AsSlice())
 		case cmdHeartbeatResp:
 			atomic.StoreInt32(&c.heartbeatMisses, 0)
-		default:
 		}
+		fr.payload.Release()
 	}
 }
 
@@ -224,20 +233,20 @@ func (c *l3TunnelConn) refreshIncomingConntrack(packet []byte) {
 	c.conntrackMgr.trackPacket(c.epoch, meta, "", packet, true)
 }
 
-func (c *l3TunnelConn) deliverIncoming(packet []byte) bool {
+// A full data queue must not stall control frames on the same stream.
+func (c *l3TunnelConn) deliverIncoming(packet *buffer.View) bool {
 	select {
 	case <-c.closeCh:
+		packet.Release()
 		return false
 	default:
 	}
 	select {
 	case c.incoming <- packet:
-		return true
-	case <-c.closeCh:
-		return false
 	default:
-		return true
+		packet.Release()
 	}
+	return true
 }
 
 func (c *l3TunnelConn) heartbeatLoop() {
@@ -270,8 +279,8 @@ func (c *l3TunnelConn) sendHeartbeat() bool {
 }
 
 func (c *l3TunnelConn) readFrame() (frame, error) {
-	var header [2]byte
-	if _, err := io.ReadFull(c.reader, header[:]); err != nil {
+	header := c.header[:]
+	if _, err := io.ReadFull(c.reader, header); err != nil {
 		return frame{}, err
 	}
 	if header[0] != l3Version {
@@ -289,18 +298,33 @@ func (c *l3TunnelConn) readFrame() (frame, error) {
 	default:
 		return frame{}, fmt.Errorf("unexpected L3 tunnel command 0x%02x", fr.cmd)
 	}
-	var err error
-	fr.payload, err = readSizedPayload(c.reader)
-	return fr, err
-}
-
-func (c *l3TunnelConn) ReadPacket() ([]byte, error) {
-	select {
-	case pkt := <-c.incoming:
-		return pkt, nil
-	case <-c.closeCh:
-		return nil, io.EOF
+	if _, err := io.ReadFull(c.reader, header); err != nil {
+		return frame{}, err
 	}
+	size := int(binary.BigEndian.Uint16(header))
+	// Only data frames continue a partial packet. Control frames can interleave.
+	if fr.cmd == cmdDataResp && c.dataStream != nil {
+		fr.payload, c.dataStream = c.dataStream, nil
+		// TrimFront consumes space without reclaiming it. Grow from the
+		// unread suffix, never from the capacity of all preceding frames.
+		if fr.payload.AvailableSize() < size {
+			tail := fr.payload
+			fr.payload = buffer.NewView(tail.Size() + size)
+			fr.payload.Write(tail.AsSlice())
+			tail.Release()
+		}
+	} else {
+		fr.payload = buffer.NewView(size)
+	}
+	c.limited = io.LimitedReader{R: c.reader, N: int64(size)}
+	if _, err := fr.payload.ReadFrom(&c.limited); err != nil || c.limited.N != 0 {
+		fr.payload.Release()
+		if err == nil {
+			err = io.ErrUnexpectedEOF
+		}
+		return frame{}, err
+	}
+	return fr, nil
 }
 
 func (c *l3TunnelConn) WritePacket(meta packetMeta, appID string, pkt header.IPv4) error {
@@ -539,34 +563,36 @@ func getDataPayload(token string, packet []byte) *dataFrame {
 	return f
 }
 
-// receiveData owns payload and keeps only an incomplete IP packet for the next frame.
-func (c *l3TunnelConn) receiveData(payload []byte) bool {
-	if len(c.dataStream) != 0 {
-		payload = append(c.dataStream, payload...)
-		c.dataStream = nil
-	}
-	// Bound the backing storage a single queued packet can retain. Use
-	// the original capacity even for a tiny suffix of a large frame.
-	frameCapacity := cap(payload)
-	for len(payload) > 0 {
-		packetLen, valid := incomingIPLength(payload)
+// receiveData consumes the frame. Keep a partial packet for the next data frame.
+func (c *l3TunnelConn) receiveData(payload *buffer.View) bool {
+	for payload.Size() > 0 {
+		n, valid := incomingIPLength(payload.AsSlice())
 		if !valid {
-			return true // Discard the invalid suffix and resume at the next frame.
+			break
 		}
-		if packetLen == 0 || len(payload) < packetLen {
+		if n == 0 || n > payload.Size() {
 			c.dataStream = payload
 			return true
 		}
-		packet := payload[:packetLen:packetLen]
-		if frameCapacity > 4096 && packetLen*2 < frameCapacity {
-			packet = slices.Clone(packet)
+		c.refreshIncomingConntrack(payload.AsSlice()[:n])
+		// Do not pin a large frame behind a small queued packet.
+		var packet *buffer.View
+		switch {
+		case payload.Capacity() > 4096 && 2*n < payload.Capacity():
+			packet = buffer.NewViewWithData(payload.AsSlice()[:n])
+		case n == payload.Size():
+			return c.deliverIncoming(payload)
+		default:
+			packet = payload.Clone()
+			packet.CapLength(n)
 		}
-		c.refreshIncomingConntrack(packet)
+		payload.TrimFront(n)
 		if !c.deliverIncoming(packet) {
+			payload.Release()
 			return false
 		}
-		payload = payload[packetLen:]
 	}
+	payload.Release()
 	return true
 }
 

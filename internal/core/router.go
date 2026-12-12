@@ -11,7 +11,6 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
-	"strconv"
 	"strings"
 	"time"
 
@@ -19,13 +18,34 @@ import (
 	"github.com/Unique-Lab/hust-connect/internal/core/log"
 )
 
-type Stack interface {
-	DialTCPTunnel(ctx context.Context, addr *net.TCPAddr, route Route) (net.Conn, error)
-	DialL3TCP(ctx context.Context, addr *net.TCPAddr, route Route) (net.Conn, error)
-	DialUDP(ctx context.Context, addr *net.UDPAddr, route Route) (net.Conn, error)
+type vpnDialer interface {
+	dialVPN(context.Context, string, netip.AddrPort, routeDecision) (net.Conn, error)
 }
 
-func (d *Router) dialContext(ctx context.Context, network, address string, allowDeniedFallback bool) (_ net.Conn, retErr error) {
+func (d *Router) dialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	host, portText, err := net.SplitHostPort(address)
+	if err != nil {
+		return nil, err
+	}
+	port, err := net.LookupPort(network, portText)
+	if err != nil {
+		return nil, errors.New("invalid destination port")
+	}
+	ip, err := netip.ParseAddr(host)
+	if err == nil {
+		host = ""
+	} else {
+		host = NormalizeHostname(host)
+		if host == "" {
+			return nil, errors.New("empty destination host")
+		}
+	}
+	return d.dial(ctx, network, host, netip.AddrPortFrom(ip, uint16(port)), false)
+}
+
+// A nonempty name takes precedence over the captured address. A synthetic
+// destination identifies a name only, never an authorized IP route.
+func (d *Router) dial(ctx context.Context, network, host string, dst netip.AddrPort, allowDeniedFallback bool) (_ net.Conn, retErr error) {
 	var exit routeKind
 	var fallback bool
 	if log.RouteTraceEnabled(ctx) {
@@ -45,43 +65,49 @@ func (d *Router) dialContext(ctx context.Context, network, address string, allow
 	default:
 		return nil, errors.New("unsupported flow transport")
 	}
-	host, portText, err := net.SplitHostPort(address)
-	if err != nil {
-		return nil, err
-	}
-	port, err := net.LookupPort(protocol, portText)
-	if err != nil || port < 1 {
+	port := int(dst.Port())
+	if port == 0 {
 		return nil, errors.New("invalid destination port")
 	}
 	if log.RouteTraceEnabled(ctx) {
-		log.RouteTracef(ctx, "stage=flow protocol=%s port=%d host=%s", protocol, port, log.RouteTag(NormalizeHostname(host)))
+		name := host
+		if host == "" {
+			name = dst.Addr().String()
+		}
+		log.RouteTracef(ctx, "stage=flow protocol=%s port=%d host=%s", protocol, port, log.RouteTag(name))
 	}
-
-	if ip, err := netip.ParseAddr(host); err == nil && ip.Zone() != "" {
+	if dst.Addr().Zone() != "" {
 		exit = routeDirect
-		return d.dispatch(ctx, routeDecision{kind: exit, reason: "scoped_address"}, network, address, nil, 0)
+		return d.dispatch(ctx, routeDecision{kind: exit, reason: "scoped_address"}, network, dst)
 	}
-	ips := []net.IP{net.ParseIP(host)}
-	var selected *Route
-	if ips[0] == nil {
+	ips := []netip.Addr{dst.Addr()}
+	var selected *DomainResource
+	offset := 0
+	if host != "" {
+		var err error
 		ips, selected, err = d.resolve(ctx, host, protocol, port)
 		if err != nil {
 			return nil, err
 		}
+		// Rotate only the iteration order, never the shared DNS answers.
+		if selected != nil && len(selected.Addresses) > 1 {
+			offset = int((selected.cursor.Add(1) - 1) % uint64(len(ips)))
+		}
 	}
 	var failures []error
-	for i, ip := range ips {
+	for i := range ips {
+		ip := ips[(i+offset)%len(ips)].Unmap()
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		if (strings.HasSuffix(network, "4") && ip.To4() == nil) || (strings.HasSuffix(network, "6") && ip.To4() != nil) {
+		if (strings.HasSuffix(network, "4") && !ip.Is4()) || (strings.HasSuffix(network, "6") && ip.Is4()) {
 			continue
 		}
 		if len(failures) != 0 && log.RouteTraceEnabled(ctx) {
 			log.RouteTracef(ctx, "stage=retry reason=next_dns_answer")
 		}
-		destination := net.JoinHostPort(ip.String(), strconv.Itoa(port))
-		decision := d.selectRoute(ctx, host, protocol, destination, ip, port, selected)
+		destination := netip.AddrPortFrom(ip, dst.Port())
+		decision := d.selectRoute(ctx, host, protocol, destination, selected)
 		// Let a second DNS answer get a turn even if the first silently drops SYNs.
 		attempt := ctx
 		cancel := func() {}
@@ -92,7 +118,7 @@ func (d *Router) dialContext(ctx context.Context, network, address string, allow
 			}
 			attempt, cancel = context.WithTimeout(ctx, budget)
 		}
-		conn, err := d.dispatch(attempt, decision, network, destination, ip, port)
+		conn, err := d.dispatch(attempt, decision, network, destination)
 		cancel()
 		if err == nil {
 			exit = decision.kind
@@ -102,28 +128,36 @@ func (d *Router) dialContext(ctx context.Context, network, address string, allow
 			// TUN can capture publicly reachable addresses within a VPN prefix.
 			fallback, exit = true, routeDirect
 			log.RouteTracef(ctx, "stage=fallback initial=tcp-tunnel status=0x02 next=direct")
-			return d.dispatch(ctx, routeDecision{kind: exit, reason: "tun_public_ipv4_denied"}, network, destination, ip, port)
+			return d.dispatch(ctx, routeDecision{kind: exit, reason: "tun_public_ipv4_denied"}, network, destination)
 		}
 		failures = append(failures, fmt.Errorf("%s: %w", destination, err))
 	}
 	if len(failures) == 0 {
+		if host == "" {
+			host = dst.Addr().String()
+		}
 		return nil, fmt.Errorf("no %s address for %s", network, host)
 	}
 	return nil, errors.Join(failures...)
 }
 
-func (d *Router) selectRoute(ctx context.Context, host, protocol, destination string, ip net.IP, port int, domain *Route) routeDecision {
+func (d *Router) selectRoute(ctx context.Context, host, protocol string, destination netip.AddrPort, domain *DomainResource) routeDecision {
 	if domain != nil {
-		if ip.To4() == nil {
-			return routeDecision{kind: routeReject, reason: "vpn_requires_ipv4", resource: *domain, reject: fmt.Errorf("VPN route for %s requires IPv4", host)}
+		route := Route{policyRule: domain.policyRule, Host: host, AddrPretend: domain.AddrPretend}
+		if !destination.Addr().Is4() {
+			return routeDecision{kind: routeReject, reason: "vpn_requires_ipv4", resource: route, reject: fmt.Errorf("VPN route for %s requires IPv4", host)}
 		}
-		return d.vpnDecision(protocol, "domain_rule", *domain)
+		return d.vpnDecision(protocol, "domain_rule", route)
 	}
-	report, emit := traceCandidates(ctx, "ip", destination)
-	rule, ok := d.policy.ip.SelectTunnel(ip, protocol, port, report)
-	emit()
+	var report func(Candidate)
+	if log.RouteTraceEnabled(ctx) {
+		var emit func()
+		report, emit = traceCandidates(ctx, "ip", destination.String())
+		defer emit()
+	}
+	rule, ok := d.policy.ip.SelectTunnel(destination.Addr(), protocol, int(destination.Port()), report)
 	if !ok {
 		return routeDecision{kind: routeDirect, reason: "no_vpn_resource"}
 	}
-	return d.vpnDecision(protocol, "ip_rule", rule.Route())
+	return d.vpnDecision(protocol, "ip_rule", Route{policyRule: rule})
 }

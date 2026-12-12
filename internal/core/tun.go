@@ -10,19 +10,31 @@ import (
 	"net"
 	"net/netip"
 	"slices"
+	"strings"
 
+	"github.com/Unique-Lab/hust-connect/internal/core/netstack"
 	"github.com/Unique-Lab/hust-connect/internal/tun"
 )
 
 type PacketDevice = tun.PacketDevice
+type TUNCloseError = netstack.TUNCloseError
+
+func CloseTUNDevice(device PacketDevice) error { return netstack.CloseTUNDevice(device) }
+
 type TUNOptions = tun.Options
-type TUNCounters = tun.Counters
-type TUNStats = tun.Stats
 
 // TUNCapture returns destination prefixes and split DNS suffixes for the
 // authenticated session. Resource authorization still happens per flow.
 func (c *Connection) TUNCapture() ([]netip.Prefix, []string) {
-	return c.router.policy.ip.TUNPrefixes(), slices.Clone(c.router.policy.domains)
+	policy := c.router.policy
+	domains := slices.Clone(campusDNSSuffixes)
+	for key := range policy.domain.bySuffix {
+		if domain := strings.TrimPrefix(key, "."); domain != "" {
+			domains = append(domains, domain)
+		}
+	}
+	slices.Sort(domains)
+	return policy.ip.TUNPrefixes(), slices.Compact(domains)
 }
 
 // RunTUN owns the supplied device and binds its lifetime to this connection.
@@ -31,7 +43,7 @@ func (c *Connection) RunTUN(ctx context.Context, device PacketDevice, options TU
 		return tun.ErrDeviceRequired
 	}
 	if !c.tunReady {
-		return errors.Join(tun.ErrConfig, device.Close())
+		return errors.Join(tun.ErrConfig, CloseTUNDevice(device))
 	}
 
 	ctx, cancel := context.WithCancelCause(ctx)
@@ -42,9 +54,9 @@ func (c *Connection) RunTUN(ctx context.Context, device PacketDevice, options TU
 		cancel(err)
 	}
 	return tun.Run(ctx, device, options, ready, c.router.policy.generation, c.router.LookupTUNHost, isCampusHost,
-		func(ctx context.Context, network, address string, captured netip.Addr, synthetic bool) (net.Conn, error) {
-			allowDeniedFallback := network == "tcp4" && !synthetic && IsPublicTUNIPv4(captured)
-			return c.dialContext(ctx, network, address, allowDeniedFallback)
+		func(ctx context.Context, network, host string, dst netip.AddrPort) (net.Conn, error) {
+			allowDeniedFallback := network == "tcp4" && host == "" && IsPublicTUNIPv4(dst.Addr())
+			return c.router.dial(ctx, network, host, dst, allowDeniedFallback)
 		})
 }
 

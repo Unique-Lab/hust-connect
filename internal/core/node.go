@@ -24,7 +24,7 @@ func newNodeStack(transport *atrust.DataPlane, policy policySnapshot) (*nodeStac
 		return nil, err
 	}
 	link := transport.NewL3Conn(func(destination netip.Addr, protocol string, port int) (atrust.L3Route, bool) {
-		return matchL3IPResource(policy.ip, destination.AsSlice(), protocol, port)
+		return matchL3IPResource(policy.ip, destination, protocol, port)
 	})
 	stack, err := netstack.NewStack(ip, link, func(err error) bool {
 		return errors.Is(err, atrust.ErrResourceNotFound)
@@ -44,26 +44,15 @@ func (s *nodeStack) Close() {
 	s.Stack.Close()
 }
 
-func (s *nodeStack) DialTCPTunnel(ctx context.Context, addr *net.TCPAddr, route Route) (net.Conn, error) {
-	return s.transport.DialTCP(ctx, addr.AddrPort(), atrust.TCPRoute{
-		AppID:       route.AppID,
-		NodeGroupID: route.NodeGroupID,
-		Host:        route.Host,
-		AddrPretend: route.AddrPretend,
-	})
-}
-
-func (s *nodeStack) DialL3TCP(ctx context.Context, addr *net.TCPAddr, route Route) (net.Conn, error) {
-	return s.Stack.DialL3(ctx, "tcp", addr.AddrPort(), s.bindFlow(route))
-}
-
-func (s *nodeStack) DialUDP(ctx context.Context, addr *net.UDPAddr, route Route) (net.Conn, error) {
-	return s.Stack.DialL3(ctx, "udp", addr.AddrPort(), s.bindFlow(route))
-}
-
-func (s *nodeStack) bindFlow(route Route) netstack.BindFlow {
-	l3 := atrust.L3Route{AppID: route.AppID, NodeGroupID: route.NodeGroupID}
-	return func(proto uint8, srcPort uint16, dst netip.AddrPort) func() {
-		return s.link.BindRoute(proto, srcPort, dst, l3)
+func (s *nodeStack) dialVPN(ctx context.Context, network string, dest netip.AddrPort, decision routeDecision) (net.Conn, error) {
+	route := decision.resource
+	if decision.kind == routeTCP {
+		return s.transport.DialTCP(ctx, dest, atrust.TCPRoute{
+			AppID: route.AppID, NodeGroupID: route.NodeGroupID, Host: route.Host, AddrPretend: route.AddrPretend,
+		})
 	}
+	l3 := atrust.L3Route{AppID: route.AppID, NodeGroupID: route.NodeGroupID}
+	return s.Stack.DialL3(ctx, network, dest, func(proto uint8, srcPort uint16, dst netip.AddrPort) func() {
+		return s.link.BindRoute(proto, srcPort, dst, l3)
+	})
 }

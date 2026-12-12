@@ -26,6 +26,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
 
@@ -56,36 +57,12 @@ func TestDefaultAuthTimingMatchesOfficialClient(t *testing.T) {
 	}
 }
 
-func TestForwardFromConn(t *testing.T) {
-	for _, stopTunnel := range []bool{false, true} {
-		synctest.Test(t, func(t *testing.T) {
-			tunnel := newTestPlane(t, time.Hour)
-			conn := newTestL3Conn(newConntrackMgr())
-			group := &l3Group{conn: conn, manager: conn.conntrackMgr}
-			tunnel.groups = map[string]*l3Group{"group": group}
-			done := make(chan struct{})
-			go func() {
-				defer close(done)
-				tunnel.forwardFromConn("group", conn)
-			}()
-			want := makeUDPPacket(12345, 53)
-			conn.incoming <- want
-			if got := <-tunnel.dataChan; !bytes.Equal(got, want) {
-				t.Fatalf("forwarded packet = % X, want % X", got, want)
-			}
-			tunnel.dataChan <- []byte("queue full")
-			conn.incoming <- want
-			synctest.Wait()
-			if stopTunnel {
-				tunnel.Close()
-			} else {
-				_ = conn.Close()
-			}
-			<-done
-			if !stopTunnel && group.conn != nil {
-				t.Fatal("forwarder left a closed connection in the node cache")
-			}
-		})
+func TestCloseDrainsIncomingPackets(t *testing.T) {
+	plane := newTestPlane(t, time.Hour)
+	plane.dataChan <- buffer.NewViewWithData(makeUDPPacket(12345, 53))
+	plane.Close()
+	if len(plane.dataChan) != 0 {
+		t.Fatal("closed plane retained packets")
 	}
 }
 
@@ -94,7 +71,7 @@ func newTestPlane(t *testing.T, interval time.Duration) *DataPlane {
 	t.Cleanup(client.Close)
 	client.publishNodes(nodeSnapshot{addresses: map[string]string{"group": "node:443"}})
 	tunnel := testDataPlane(client)
-	tunnel.dataChan = make(chan []byte, 1)
+	tunnel.dataChan = make(chan *buffer.View, 1)
 	tunnel.reconnectInterval = interval
 	t.Cleanup(tunnel.Close)
 	return tunnel
@@ -107,7 +84,7 @@ func testDataPlane(client *Control) *DataPlane {
 func newTestL3Conn(manager *conntrackMgr) *l3TunnelConn {
 	return &l3TunnelConn{
 		tlsConn:      tls.Client(&trackingNetConn{closed: make(chan struct{})}, &tls.Config{}),
-		incoming:     make(chan []byte),
+		incoming:     make(chan *buffer.View),
 		closeCh:      make(chan struct{}),
 		conntrackMgr: manager,
 		info:         clientInfo{sidProvider: testSID},
@@ -332,14 +309,14 @@ func TestTunnelRecoversFromReadAndHeartbeatFailures(t *testing.T) {
 					reconnected <- conn
 					return conn, nil
 				}
-				go tunnel.forwardFromConn("group", oldConn)
+
 				if test.input == nil {
 					atomic.StoreInt32(&oldConn.heartbeatMisses, defaultHeartbeatMissLimit)
 					go oldConn.heartbeatLoop()
 				} else {
 					oldConn.reader = bufio.NewReader(bytes.NewReader(test.input))
-					go oldConn.readLoop()
 				}
+				go tunnel.runConn("group", oldConn)
 				select {
 				case newConn := <-reconnected:
 					if newConn.conntrackMgr != manager {
@@ -401,12 +378,14 @@ func TestReadLoopProcessesControlFramesWhenIncomingQueueIsFull(t *testing.T) {
 	conn := &l3TunnelConn{
 		tlsConn:      tls.Client(transport, &tls.Config{InsecureSkipVerify: true}),
 		reader:       bufio.NewReader(bytes.NewReader(frameData)),
-		incoming:     make(chan []byte, 1),
+		incoming:     make(chan *buffer.View, 1),
 		closeCh:      make(chan struct{}),
 		conntrackMgr: newConntrackMgr(),
 	}
 	atomic.StoreInt32(&conn.heartbeatMisses, 2)
-	conn.incoming <- []byte("already queued")
+	queued := buffer.NewViewWithData([]byte("already queued"))
+	defer queued.Release()
+	conn.incoming <- queued
 	done := make(chan struct{})
 	go func() {
 		conn.readLoop()
@@ -421,26 +400,16 @@ func TestReadLoopProcessesControlFramesWhenIncomingQueueIsFull(t *testing.T) {
 	if misses := atomic.LoadInt32(&conn.heartbeatMisses); misses != 0 {
 		t.Fatalf("heartbeat misses = %d, want control response processed", misses)
 	}
-	if got := <-conn.incoming; !bytes.Equal(got, []byte("already queued")) {
-		t.Fatalf("full queue content changed to % X", got)
+	if got := <-conn.incoming; got != queued {
+		t.Fatal("full queue content changed")
 	}
 }
 
-func TestIncomingFullQueueDropsPacket(t *testing.T) {
-	conn := &l3TunnelConn{
-		incoming: make(chan []byte, 1),
-		closeCh:  make(chan struct{}),
-	}
-	conn.incoming <- []byte("full")
-	if !conn.deliverIncoming([]byte("dropped")) {
-		t.Fatal("full queue was treated as a closed connection")
-	}
-	if got := <-conn.incoming; !bytes.Equal(got, []byte("full")) {
-		t.Fatalf("queued packet = %q, want original packet", got)
-	}
+func TestIncomingAfterClose(t *testing.T) {
+	conn := &l3TunnelConn{incoming: make(chan *buffer.View, 1), closeCh: make(chan struct{})}
 	close(conn.closeCh)
-	if conn.deliverIncoming([]byte("closed")) {
-		t.Fatal("packet was accepted after close")
+	if conn.deliverIncoming(buffer.NewView(1)) || len(conn.incoming) != 0 {
+		t.Fatal("accepted packet after close")
 	}
 }
 
@@ -514,14 +483,16 @@ func TestReadFrameHandlesSplitAndCoalescedFrames(t *testing.T) {
 	if err != nil {
 		t.Fatalf("readFrame(auth) error = %v", err)
 	}
-	if authFrame.cmd != cmdAuthResp || authFrame.status != 0x84 || !bytes.Equal(authFrame.payload, []byte("ok")) {
+	defer authFrame.payload.Release()
+	if authFrame.cmd != cmdAuthResp || authFrame.status != 0x84 || !bytes.Equal(authFrame.payload.AsSlice(), []byte("ok")) {
 		t.Fatalf("auth frame = %#v", authFrame)
 	}
 	heartbeatFrame, err := conn.readFrame()
 	if err != nil {
 		t.Fatalf("readFrame(heartbeat) error = %v", err)
 	}
-	if heartbeatFrame.cmd != cmdHeartbeatResp || heartbeatFrame.status != 0 || len(heartbeatFrame.payload) != 0 {
+	defer heartbeatFrame.payload.Release()
+	if heartbeatFrame.cmd != cmdHeartbeatResp || heartbeatFrame.status != 0 || heartbeatFrame.payload.Size() != 0 {
 		t.Fatalf("heartbeat frame = %#v", heartbeatFrame)
 	}
 }
@@ -547,45 +518,35 @@ func TestReadFrameRejectsUnknownProtocolHeaders(t *testing.T) {
 	}
 }
 
-func TestReceiveDataHandlesMultipleAndPartialPackets(t *testing.T) {
+func TestL3DataAcrossControlFrames(t *testing.T) {
 	first := makeUDPPacket(12345, 53)
-	second := makeUDPPacket(23456, 443)
-	stream := append(append([]byte{}, first...), second[:10]...)
-	conn := &l3TunnelConn{incoming: make(chan []byte, 2), conntrackMgr: newConntrackMgr()}
-	if !conn.receiveData(stream) || len(conn.incoming) != 1 || !bytes.Equal(<-conn.incoming, first) {
-		t.Fatal("first packet missing from coalesced and partial frame")
+	second := make([]byte, 2000)
+	second[0] = 0x45
+	binary.BigEndian.PutUint16(second[2:], uint16(len(second)))
+	var stream bytes.Buffer
+	write := func(cmd byte, b []byte) {
+		stream.Write([]byte{l3Version, cmd, byte(len(b) >> 8), byte(len(b))})
+		stream.Write(b)
 	}
-	if !conn.receiveData(second[10:]) || len(conn.incoming) != 1 ||
-		!bytes.Equal(<-conn.incoming, second) || len(conn.dataStream) != 0 {
-		t.Fatal("second packet was not reassembled")
+	write(cmdDataResp, append(bytes.Clone(first), second[:2]...))
+	write(cmdHeartbeatResp, nil)
+	write(cmdDataResp, second[2:1000])
+	write(cmdDataResp, second[1000:])
+	write(cmdDataResp, append(bytes.Clone(first), 0x45, 0, 0, 1))
+	write(cmdDataResp, first)
+	c := newTestL3Conn(newConntrackMgr())
+	c.incoming = make(chan *buffer.View, 4)
+	c.reader = bufio.NewReader(iotest.OneByteReader(&stream))
+	c.readLoop()
+	if len(c.incoming) != 4 || c.dataStream != nil {
+		t.Fatal("missing packets or retained partial frame")
 	}
-}
-
-func TestReceiveDataAcceptsLargePacketAcrossFrames(t *testing.T) {
-	packet := make([]byte, 2000)
-	packet[0] = header.IPv4Version<<4 | 5
-	binary.BigEndian.PutUint16(packet[2:4], uint16(len(packet)))
-
-	conn := &l3TunnelConn{incoming: make(chan []byte, 1), conntrackMgr: newConntrackMgr()}
-	if !conn.receiveData(packet[:1000]) || len(conn.incoming) != 0 || len(conn.dataStream) != 1000 {
-		t.Fatal("large partial packet was not retained")
-	}
-	if !conn.receiveData(packet[1000:]) || len(conn.incoming) != 1 ||
-		!bytes.Equal(<-conn.incoming, packet) || len(conn.dataStream) != 0 {
-		t.Fatal("large packet was not reassembled")
-	}
-}
-
-func TestReceiveDataTransfersOwnedPacketAndDropsMalformedSuffix(t *testing.T) {
-	conn := &l3TunnelConn{incoming: make(chan []byte, 2), conntrackMgr: newConntrackMgr()}
-	packet := makeUDPPacket(12345, 53)
-	if !conn.receiveData(packet) || len(conn.incoming) != 1 || &(<-conn.incoming)[0] != &packet[0] {
-		t.Fatal("complete frame did not transfer its packet")
-	}
-	malformed := append(append([]byte{}, packet...), 0x45, 0, 0, 1)
-	if !conn.receiveData(malformed) || len(conn.dataStream) != 0 ||
-		len(conn.incoming) != 1 || !bytes.Equal(<-conn.incoming, packet) {
-		t.Fatal("malformed suffix prevented delivery or carried over into the next frame")
+	for _, want := range [][]byte{first, second, first, first} {
+		got := <-c.incoming
+		defer got.Release()
+		if !bytes.Equal(got.AsSlice(), want) {
+			t.Fatal("corrupted packet")
+		}
 	}
 }
 
@@ -613,14 +574,14 @@ func TestL3ConnWritePreservesLengthAndResourceError(t *testing.T) {
 }
 
 func TestL3ConnReadPacketTransfersOwnership(t *testing.T) {
-	packet := make([]byte, 1500)
+	packet := buffer.NewViewSize(1500)
 	tunnel := newTestPlane(t, time.Hour)
 	tunnel.dataChan <- packet
-	conn := tunnel.NewL3Conn(nil)
-	got, err := conn.ReadPacket()
-	if err != nil || len(got) != len(packet) || &got[0] != &packet[0] {
-		t.Fatalf("ReadPacket copied or changed the packet: length=%d, error=%v", len(got), err)
+	got, err := tunnel.NewL3Conn(nil).ReadPacket()
+	if err != nil || got != packet {
+		t.Fatalf("unexpected packet or error: %v", err)
 	}
+	got.Release()
 }
 
 func TestClosedTunnelErrorsIncludeEOF(t *testing.T) {
@@ -2099,44 +2060,93 @@ func TestCanceledPlaneRejectsPacketsBeforeVIPCleanup(t *testing.T) {
 }
 
 func BenchmarkL3ReceiveBatch(b *testing.B) {
-	wire := bytes.Repeat(makeUDPPacket(12345, 53), 8)
-	c := l3TunnelConn{incoming: make(chan []byte, 8), conntrackMgr: newConntrackMgr()}
-	b.ReportAllocs()
-	for b.Loop() {
-		c.receiveData(wire)
-		for range 8 {
-			<-c.incoming
+	for _, count := range []int{1, 2, 8} {
+		b.Run(strconv.Itoa(count), func(b *testing.B) {
+			packet := makeUDPPacket(12345, 53)
+			if count <= 2 {
+				packet = append(packet, make([]byte, 1400-len(packet))...)
+				binary.BigEndian.PutUint16(packet[2:], uint16(len(packet)))
+			}
+			wire := []byte{l3Version, cmdDataResp}
+			wire = binary.BigEndian.AppendUint16(wire, uint16(len(packet)*count))
+			wire = append(wire, bytes.Repeat(packet, count)...)
+			source := bytes.NewReader(wire)
+			c := l3TunnelConn{reader: bufio.NewReader(source), incoming: make(chan *buffer.View, count), conntrackMgr: newConntrackMgr()}
+			b.ReportAllocs()
+			for b.Loop() {
+				source.Reset(wire)
+				fr, err := c.readFrame()
+				if err != nil || !c.receiveData(fr.payload) || len(c.incoming) != count {
+					b.Fatal("missing frame", err)
+				}
+				for range count {
+					(<-c.incoming).Release()
+				}
+			}
+		})
+	}
+}
+
+func TestL3SplitFrameOwnership(t *testing.T) {
+	first, second := makeUDPPacket(12345, 53), makeUDPPacket(23456, 443)
+	for _, size := range []int{128, 65535} {
+		wire := buffer.NewView(size)
+		wire.Write(first)
+		wire.Write(second)
+		data := wire.AsSlice()
+		c := l3TunnelConn{incoming: make(chan *buffer.View, 2), conntrackMgr: newConntrackMgr()}
+		if !c.receiveData(wire) || len(c.incoming) != 2 {
+			t.Fatal("missing packets")
+		}
+		a, b := <-c.incoming, <-c.incoming
+		defer b.Release()
+		sharedA := &a.AsSlice()[0] == &data[0]
+		sharedB := &b.AsSlice()[0] == &data[len(first)]
+		a.Release()
+		if sharedA != (size == 128) || sharedB != sharedA || !bytes.Equal(b.AsSlice(), second) {
+			t.Fatal("unexpected storage sharing or corrupted packet")
 		}
 	}
 }
 
-func TestL3SmallBatchSharesBoundedPacketViews(t *testing.T) {
-	first, second := makeUDPPacket(12345, 53), makeUDPPacket(23456, 443)
-	wire := append(bytes.Clone(first), second...)
-	c := l3TunnelConn{incoming: make(chan []byte, 2), conntrackMgr: newConntrackMgr()}
-	if !c.receiveData(wire) || len(c.incoming) != 2 {
-		t.Fatal("missing packets")
+func TestL3PartialFramesBoundStorage(t *testing.T) {
+	const size = 1400
+	packet := make([]byte, size)
+	packet[0] = 0x45
+	binary.BigEndian.PutUint16(packet[2:], size)
+	var wire bytes.Buffer
+	write := func(data []byte) {
+		wire.Write([]byte{l3Version, cmdDataResp, byte(len(data) >> 8), byte(len(data))})
+		wire.Write(data)
 	}
-	a, b := <-c.incoming, <-c.incoming
-	if &a[0] != &wire[0] || &b[0] != &wire[len(first)] || cap(a) != len(a) || cap(b) != len(b) {
-		t.Fatal("small frame not split into capacity-limited views")
+	write(packet[:size/2])
+	for range 64 {
+		write(append(bytes.Clone(packet[size/2:]), packet[:size/2]...))
 	}
-	_ = append(a, 0xff)
-	if !bytes.Equal(b, second) {
-		t.Fatal("appending to first packet changed second packet")
-	}
-}
-
-func TestL3TinyPacketReleasesLargeBackingFrame(t *testing.T) {
-	packet := makeUDPPacket(12345, 53)
-	wire := make([]byte, len(packet), 65535)
-	copy(wire, packet)
-	c := l3TunnelConn{incoming: make(chan []byte, 1), conntrackMgr: newConntrackMgr()}
-	if !c.receiveData(wire) || len(c.incoming) != 1 {
-		t.Fatal("missing packet")
-	}
-	got := <-c.incoming
-	if &got[0] == &wire[0] || !bytes.Equal(got, packet) {
-		t.Fatal("packet retained the oversized buffer or lost data")
+	c := l3TunnelConn{reader: bufio.NewReader(&wire), incoming: make(chan *buffer.View, 1), conntrackMgr: newConntrackMgr()}
+	defer func() {
+		if c.dataStream != nil {
+			c.dataStream.Release()
+		}
+	}()
+	for i := range 65 {
+		fr, err := c.readFrame()
+		if err != nil || !c.receiveData(fr.payload) {
+			t.Fatal("read frame", err)
+		}
+		if i != 0 {
+			if len(c.incoming) != 1 {
+				t.Fatal("missing packet")
+			}
+			got := <-c.incoming
+			ok := bytes.Equal(got.AsSlice(), packet)
+			got.Release()
+			if !ok {
+				t.Fatal("corrupt packet")
+			}
+		}
+		if c.dataStream.Size() != size/2 || c.dataStream.Capacity() > 4096 {
+			t.Fatalf("frame %d retained %d bytes in %d bytes", i, c.dataStream.Size(), c.dataStream.Capacity())
+		}
 	}
 }

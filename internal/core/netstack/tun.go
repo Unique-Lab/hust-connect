@@ -8,12 +8,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"net/netip"
 	"sync"
 	"time"
 
+	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
@@ -35,17 +35,30 @@ type PacketDevice interface {
 	Close() error
 }
 
+// TUNCloseError separates platform cleanup from the event that stopped I/O.
+type TUNCloseError struct{ Err error }
+
+func (e *TUNCloseError) Error() string { return "close TUN device: " + e.Err.Error() }
+func (e *TUNCloseError) Unwrap() error { return e.Err }
+
+func CloseTUNDevice(device PacketDevice) error {
+	if err := device.Close(); err != nil {
+		return &TUNCloseError{Err: err}
+	}
+	return nil
+}
+
 // RunTUN owns device and serves IPv4 packets until cancellation or device I/O failure.
-func RunTUN(ctx context.Context, device PacketDevice, mtu uint32, ready func(), handle func(context.Context, string, netip.AddrPort, net.Conn)) error {
+func RunTUN(ctx context.Context, device PacketDevice, mtu uint32, ready func(), dns netip.Addr, serveDNS func(context.Context, net.PacketConn), handle func(context.Context, string, netip.AddrPort, net.Conn)) error {
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 	deviceClosed := make(chan error, 1)
 	context.AfterFunc(ctx, func() {
-		deviceClosed <- device.Close()
+		deviceClosed <- CloseTUNDevice(device)
 	})
 	result := func(closeErr error) error {
 		if closeErr != nil {
-			return errors.Join(context.Cause(ctx), fmt.Errorf("close TUN device: %w", closeErr))
+			return errors.Join(context.Cause(ctx), closeErr)
 		}
 		return context.Cause(ctx)
 	}
@@ -71,6 +84,21 @@ func RunTUN(ctx context.Context, device PacketDevice, mtu uint32, ready func(), 
 
 	const maxFlows = 256
 	var flows sync.WaitGroup
+	// One bound socket handles every virtual DNS datagram. No connected
+	// endpoint or flow slot survives a reply for an idle source port.
+	dnsConn, err := gonet.DialUDP(s, &tcpip.FullAddress{NIC: NICID, Addr: tcpip.AddrFrom4(dns.As4()), Port: 53}, nil, ipv4.ProtocolNumber)
+	if err != nil {
+		cancel(fmt.Errorf("bind TUN DNS: %w", err))
+		return result(<-deviceClosed)
+	}
+	flows.Go(func() {
+		defer dnsConn.Close()
+		serveDNS(ctx, dnsConn)
+		if ctx.Err() == nil {
+			cancel(errors.New("TUN DNS listener stopped"))
+		}
+	})
+
 	var admission sync.Mutex
 	slots := make(chan struct{}, maxFlows)
 	admit := func() bool {
@@ -133,26 +161,20 @@ func RunTUN(ctx context.Context, device PacketDevice, mtu uint32, ready func(), 
 	})
 	s.SetTransportProtocolHandler(udp.ProtocolNumber, udpForwarder.HandlePacket)
 
-	writerDone := make(chan struct{})
-	go func() {
-		defer close(writerDone)
+	flows.Go(func() {
 		for ctx.Err() == nil {
 			packet := link.ReadContext(ctx)
 			if packet == nil {
 				return
 			}
-			payload := joinPacketSlices(packet.AsSlices())
-			n, err := device.WritePacket(payload)
+			err := writePacket(packet, device.WritePacket)
 			packet.DecRef()
-			if err == nil && n != len(payload) {
-				err = io.ErrShortWrite
-			}
 			if err != nil {
 				cancel(fmt.Errorf("write TUN packet: %w", err))
 				return
 			}
 		}
-	}()
+	})
 
 	if ready != nil && ctx.Err() == nil {
 		ready()
@@ -170,13 +192,12 @@ func RunTUN(ctx context.Context, device PacketDevice, mtu uint32, ready func(), 
 		if n < header.IPv4MinimumSize || header.IPVersion(packets[:n]) != header.IPv4Version {
 			continue
 		}
-		packet := makeInboundPacketBuffer(packets[:n])
+		packet := makeInboundPacketBuffer(buffer.MakeWithData(packets[:n]))
 		link.InjectInbound(header.IPv4ProtocolNumber, packet)
 		packet.DecRef()
 	}
 
 	closeErr := <-deviceClosed
-	<-writerDone
 	// Synchronize with admission before Wait. A TCP forwarder may still be
 	// registering its handshake endpoint; abort it once it becomes visible.
 	admission.Lock()

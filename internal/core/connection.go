@@ -94,7 +94,11 @@ func Connect(ctx context.Context, options Options) (*Connection, error) {
 		return nil, fmt.Errorf("set up aTrust session: %w", err)
 	}
 
-	snapshot := compileSessionPolicy(resources)
+	snapshot, err := compileSessionPolicy(resources)
+	if err != nil {
+		control.Close()
+		return nil, err
+	}
 	transport := atrust.NewDataPlane(setup)
 	vpnStack, err := newNodeStack(transport, snapshot)
 	if err != nil {
@@ -138,10 +142,6 @@ func Connect(ctx context.Context, options Options) (*Connection, error) {
 // DialContext applies the current gateway's resource and DNS policy.
 func (c *Connection) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
 	ctx = log.StartRouteTrace(ctx, "proxy", c.router.policy.generation)
-	return c.dialContext(ctx, network, address, false)
-}
-
-func (c *Connection) dialContext(ctx context.Context, network, address string, allowDeniedFallback bool) (net.Conn, error) {
 	if err := context.Cause(c.lifecycle); err != nil {
 		return nil, err
 	}
@@ -149,7 +149,7 @@ func (c *Connection) dialContext(ctx context.Context, network, address string, a
 	defer cancel()
 	stop := context.AfterFunc(c.lifecycle, cancel)
 	defer stop()
-	return c.router.dialContext(dialCtx, network, address, allowDeniedFallback)
+	return c.router.dialContext(dialCtx, network, address)
 }
 
 // Done is closed when the session, packet reader, or caller ends the connection.
