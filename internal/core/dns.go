@@ -19,7 +19,8 @@ import (
 
 const remoteDNSTCPFallbackDelay = 300 * time.Millisecond
 const gatewayDNSFailoverDelay = 2 * time.Second
-const campusDNSSuffix = "hust.edu.cn"
+
+var campusDNSSuffixes = []string{"hust.edu.cn", "tjmu.edu.cn"}
 
 type lookupIPFunc func(context.Context, string, string) ([]net.IP, error)
 

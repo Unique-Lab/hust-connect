@@ -11,6 +11,7 @@ import (
 	"errors"
 	"net/netip"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -50,7 +51,7 @@ func TestTUNDeviceClosesPendingRead(t *testing.T) {
 	platform := &testVPNPlatform{fd: fds[0]}
 	campus := []netip.Prefix{netip.MustParsePrefix("202.114.0.0/16")}
 	local := []netip.Prefix{netip.MustParsePrefix("198.19.254.0/24")}
-	device, opts, err := openTUN(t.Context(), platform, campus, local)
+	device, opts, err := openTUN(t.Context(), platform, campus, local, []string{"192.168.1.1", "8.8.8.8", "119.29.29.29"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -58,6 +59,15 @@ func TestTUNDeviceClosesPendingRead(t *testing.T) {
 
 	address := netip.MustParsePrefix(platform.address)
 	routes := strings.Fields(platform.routes)
+	want := []string{"223.5.5.5", "114.114.114.114", "8.8.8.8", "180.76.76.76", "208.67.222.222", "119.29.29.29"}
+	if len(routes) != 3+len(want) || len(opts.FallbackDNS) != len(want) {
+		t.Fatalf("fallback DNS = %v, routes = %v", opts.FallbackDNS, routes)
+	}
+	for i, server := range want {
+		if opts.FallbackDNS[i].String() != server || routes[i+3] != server+"/32" {
+			t.Fatalf("missing DNS listener or route for %s", server)
+		}
+	}
 	if platform.mtu != tunMTU || platform.dns != opts.DNS.String() || address.Overlaps(local[0]) ||
 		!address.Contains(opts.DNS) || routes[0] != campus[0].String() ||
 		routes[1] != opts.DomainPrefix.String() || routes[2] != opts.DNS.String()+"/32" {
@@ -102,7 +112,7 @@ func TestTUNClosesDescriptorWhenCanceledDuringEstablish(t *testing.T) {
 	defer unix.Close(fds[1])
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	device, _, err := openTUN(ctx, &testVPNPlatform{fd: fds[0], onEstablish: cancel}, nil, nil)
+	device, _, err := openTUN(ctx, &testVPNPlatform{fd: fds[0], onEstablish: cancel}, nil, nil, nil)
 	if device != nil {
 		_ = device.Close()
 		t.Fatal("establishment returned a device after cancellation")
@@ -131,5 +141,30 @@ func TestUnderlayRejectsUnprotectedDNSAndConnections(t *testing.T) {
 	}
 	if len(platform.protectCalls) < 3 {
 		t.Fatalf("only %d sockets passed through protect", len(platform.protectCalls))
+	}
+}
+
+func TestFallbackDNSFiltersAndRebuilds(t *testing.T) {
+	campus := []netip.Prefix{netip.MustParsePrefix("202.114.0.0/16")}
+	local := []netip.Prefix{netip.MustParsePrefix("8.8.4.0/24")}
+	servers := []string{
+		"broken", "::1", "2001:4860:4860::8888", "0.0.0.0", "127.0.0.1", "224.0.0.1",
+		"169.254.1.2", "10.0.0.1", "100.64.1.2", "198.19.255.254",
+		"202.114.0.131", "8.8.4.4", "1.1.1.1", "1.1.1.1",
+	}
+	base := []netip.Addr{
+		netip.MustParseAddr("223.5.5.5"), netip.MustParseAddr("114.114.114.114"),
+		netip.MustParseAddr("8.8.8.8"), netip.MustParseAddr("180.76.76.76"), netip.MustParseAddr("208.67.222.222"),
+	}
+	if got := fallbackDNS(servers, campus, local); !slices.Equal(got, append(base, netip.MustParseAddr("1.1.1.1"))) {
+		t.Fatal(got)
+	}
+	if got := fallbackDNS(nil, nil, nil); !slices.Equal(got, base) {
+		t.Fatal(got)
+	}
+	campus = append(campus, netip.MustParsePrefix("208.67.222.222/32"))
+	local = append(local, netip.MustParsePrefix("180.76.76.0/24"))
+	if got := fallbackDNS(nil, campus, local); !slices.Equal(got, base[:3]) {
+		t.Fatalf("overlapping default DNS routes: %v", got)
 	}
 }

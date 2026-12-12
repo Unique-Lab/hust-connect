@@ -23,7 +23,7 @@ type policySnapshot struct {
 }
 
 func newPolicySnapshot(generation uint64, index *IPIndex, resources DomainResources) policySnapshot {
-	domains := []string{campusDNSSuffix}
+	domains := slices.Clone(campusDNSSuffixes)
 	for domain := range resources {
 		domain = strings.TrimPrefix(strings.TrimPrefix(NormalizeHostname(domain), "*."), ".")
 		if domain != "" {

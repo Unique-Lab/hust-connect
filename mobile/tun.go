@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -39,7 +40,11 @@ func (c *Client) StartVPN(platform VPNPlatform, publicDNS, localPrefixes string)
 	c.lifecycle.Lock()
 	defer c.lifecycle.Unlock()
 
-	server, err := netip.ParseAddr(publicDNS)
+	servers := strings.Fields(publicDNS)
+	if len(servers) == 0 {
+		return false
+	}
+	server, err := netip.ParseAddr(servers[0])
 	if platform == nil || err != nil || server.IsUnspecified() || server.IsMulticast() {
 		return false
 	}
@@ -64,7 +69,7 @@ func (c *Client) StartVPN(platform VPNPlatform, publicDNS, localPrefixes string)
 			UnderlayDialer: dialer,
 			PublicDNS:      upstream,
 			Open: func(ctx context.Context, prefixes []netip.Prefix) (core.PacketDevice, core.TUNOptions, error) {
-				return openTUN(ctx, platform, prefixes, local)
+				return openTUN(ctx, platform, prefixes, local, servers)
 			},
 		},
 	})
@@ -88,7 +93,27 @@ func protectedDialer(platform VPNPlatform, upstream netip.AddrPort) *net.Dialer 
 	return dialer
 }
 
-func openTUN(ctx context.Context, platform VPNPlatform, campus, local []netip.Prefix) (core.PacketDevice, core.TUNOptions, error) {
+// Some Android builds append public resolvers without exposing them in
+// LinkProperties. Include the public DNS routes observed on aTrust for Android.
+func fallbackDNS(servers []string, campus, local []netip.Prefix) []netip.Addr {
+	defaults := []string{"223.5.5.5", "114.114.114.114", "8.8.8.8", "180.76.76.76", "208.67.222.222"}
+	var result []netip.Addr
+	for _, value := range append(defaults, servers...) {
+		ip, err := netip.ParseAddr(value)
+		if err != nil || !core.IsPublicTUNIPv4(ip) || slices.Contains(result, ip) {
+			continue
+		}
+		// A /32 captures every port. Leave on-link hosts and existing VPN
+		// resources to their original routes.
+		contains := func(p netip.Prefix) bool { return p.Contains(ip) }
+		if !slices.ContainsFunc(local, contains) && !slices.ContainsFunc(campus, contains) {
+			result = append(result, ip)
+		}
+	}
+	return result
+}
+
+func openTUN(ctx context.Context, platform VPNPlatform, campus, local []netip.Prefix, servers []string) (core.PacketDevice, core.TUNOptions, error) {
 	reserved := reservedPrefix(campus, local)
 	if !reserved.IsValid() {
 		return nil, core.TUNOptions{}, fmt.Errorf("%w: no free IPv4 space for virtual DNS and domain routes", errTUN)
@@ -100,11 +125,15 @@ func openTUN(ctx context.Context, platform VPNPlatform, campus, local []netip.Pr
 	base[3] = 253
 	link := netip.PrefixFrom(netip.AddrFrom4(base), 30)
 	dns := link.Addr().Next()
-	routes := make([]string, 0, len(campus)+2)
+	fallback := fallbackDNS(servers, campus, local)
+	routes := make([]string, 0, len(campus)+2+len(fallback))
 	for _, prefix := range campus {
 		routes = append(routes, prefix.String())
 	}
 	routes = append(routes, domain.String(), netip.PrefixFrom(dns, 32).String())
+	for _, ip := range fallback {
+		routes = append(routes, netip.PrefixFrom(ip, 32).String())
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, core.TUNOptions{}, err
 	}
@@ -129,7 +158,7 @@ func openTUN(ctx context.Context, platform VPNPlatform, campus, local []netip.Pr
 		_ = file.Close()
 		return nil, core.TUNOptions{}, fmt.Errorf("%w: %w", errTUN, err)
 	}
-	return tunDevice{file}, core.TUNOptions{DNS: dns, DomainPrefix: domain}, nil
+	return tunDevice{file}, core.TUNOptions{DNS: dns, FallbackDNS: fallback, DomainPrefix: domain}, nil
 }
 
 func reservedPrefix(campus, local []netip.Prefix) netip.Prefix {

@@ -73,6 +73,12 @@ func (r *Router) LookupTUNHost(ctx context.Context, host string) ([]net.IP, bool
 	return ips, len(rules) != 0, err
 }
 
+func isCampusHost(host string) bool {
+	return slices.ContainsFunc(campusDNSSuffixes, func(suffix string) bool {
+		return host == suffix || strings.HasSuffix(host, "."+suffix)
+	})
+}
+
 func (r *Router) resolveHost(ctx context.Context, host, systemHost string, rule DomainResource, matched bool) (answers []net.IP, retErr error) {
 	source := "static"
 	if log.RouteTraceEnabled(ctx) {
@@ -93,7 +99,7 @@ func (r *Router) resolveHost(ctx context.Context, host, systemHost string, rule 
 
 	var servers []gatewayDNS
 	switch {
-	case host == campusDNSSuffix || strings.HasSuffix(host, "."+campusDNSSuffix):
+	case isCampusHost(host):
 		source, servers = "campus DNS", r.campusDNS
 	case matched:
 		source, servers = "gateway DNS", r.gateways
