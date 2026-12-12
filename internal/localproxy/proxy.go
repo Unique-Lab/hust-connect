@@ -5,7 +5,6 @@
 package localproxy
 
 import (
-	"bufio"
 	"context"
 	"errors"
 	"fmt"
@@ -61,26 +60,29 @@ func (l *Listeners) Serve(ctx context.Context, dial DialContext) error {
 		Transport: transport,
 		Rewrite: func(req *httputil.ProxyRequest) {
 			req.Out.Host = req.Out.URL.Host
+			// This forward proxy routes by host only. Preserve the opaque
+			// query even when ReverseProxy removed fields before Rewrite.
+			req.Out.URL.RawQuery = req.In.URL.RawQuery
 		},
 		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, _ error) {
 			http.Error(w, "upstream request failed", http.StatusBadGateway)
 		},
 	}
-	var handlers sync.WaitGroup
-	var admission sync.Mutex
+	type clientConnKey struct{}
+	var handlers sync.RWMutex
 	web := &http.Server{
+		ConnContext: func(ctx context.Context, conn net.Conn) context.Context {
+			return context.WithValue(ctx, clientConnKey{}, conn)
+		},
 		BaseContext:       func(net.Listener) context.Context { return ctx },
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       90 * time.Second,
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			admission.Lock()
+			handlers.RLock()
+			defer handlers.RUnlock()
 			if ctx.Err() != nil {
-				admission.Unlock()
 				return
 			}
-			handlers.Add(1)
-			admission.Unlock()
-			defer handlers.Done()
 			if r.Method == http.MethodConnect {
 				serveConnect(w, r, dial)
 				return
@@ -89,25 +91,23 @@ func (l *Listeners) Serve(ctx context.Context, dial DialContext) error {
 				http.Error(w, "absolute proxy URL required", http.StatusBadRequest)
 				return
 			}
-			if r.Header.Get("Upgrade") == "" {
-				forward.ServeHTTP(w, r)
-				return
+			if r.Header.Get("Upgrade") != "" {
+				// Server.Close cannot reach a hijacked client. ReverseProxy
+				// may still be blocked writing to it after upstream closes.
+				client := r.Context().Value(clientConnKey{}).(net.Conn)
+				stop := context.AfterFunc(ctx, func() { _ = client.Close() })
+				defer stop()
 			}
-			upgrade := &upgradeResponse{ResponseWriter: w, ctx: ctx}
-			defer func() {
-				if upgrade.stop != nil {
-					upgrade.stop()
-				}
-			}()
-			forward.ServeHTTP(upgrade, r)
+			forward.ServeHTTP(w, r)
 		}),
 	}
 
-	stop := context.AfterFunc(ctx, func() {
+	closed := make(chan struct{})
+	context.AfterFunc(ctx, func() {
 		l.Close()
 		_ = web.Close()
+		close(closed)
 	})
-	defer stop()
 	log.Printf("SOCKS5 proxy listening on %s", l.socks.Addr())
 	log.Printf("HTTP proxy listening on %s", l.http.Addr())
 	results := make(chan error, 2)
@@ -117,38 +117,16 @@ func (l *Listeners) Serve(ctx context.Context, dial DialContext) error {
 	err := <-results
 	cancelled := ctx.Err() != nil
 	cancel()
-	// Close synchronously as well so the second server always exits, even if
-	// the first failed before cancellation was signaled.
-	l.Close()
-	_ = web.Close()
+	<-closed
 	<-results
-	// HTTP Close does not wait for hijacked handlers. Synchronize
-	// admission after cancellation before waiting for active handlers to drain.
-	admission.Lock()
-	admission.Unlock()
-	handlers.Wait()
+	// Server.Close does not wait for hijacked handlers. Drain all handlers
+	// admitted before cancellation; later arrivals see the canceled context.
+	handlers.Lock()
+	handlers.Unlock()
 	if cancelled && (errors.Is(err, net.ErrClosed) || errors.Is(err, http.ErrServerClosed)) {
 		return nil
 	}
 	return err
-}
-
-type upgradeResponse struct {
-	http.ResponseWriter
-	ctx  context.Context
-	stop func() bool
-}
-
-func (w *upgradeResponse) Unwrap() http.ResponseWriter { return w.ResponseWriter }
-
-func (w *upgradeResponse) Hijack() (net.Conn, *bufio.ReadWriter, error) {
-	conn, buffered, err := http.NewResponseController(w.ResponseWriter).Hijack()
-	if err == nil {
-		// ReverseProxy closes the upstream on cancellation. Close the hijacked
-		// client too, since an upgrade can be blocked writing to it.
-		w.stop = context.AfterFunc(w.ctx, func() { _ = conn.Close() })
-	}
-	return conn, buffered, err
 }
 
 // The core resolves SOCKS5 domain names using the gateway's resource policy.
@@ -185,13 +163,11 @@ func serveSOCKS(ctx context.Context, listener net.Listener, dial DialContext) er
 		if err != nil {
 			return err
 		}
-		active.Add(1)
-		go func() {
-			defer active.Done()
+		active.Go(func() {
 			stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
 			defer stop()
 			_ = server.ServeConn(conn)
-		}()
+		})
 	}
 }
 

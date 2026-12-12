@@ -6,9 +6,9 @@
 package netstack
 
 import (
-	"bytes"
 	"errors"
 	"io"
+	"log"
 	"net"
 	"sync"
 
@@ -19,7 +19,6 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/udp"
-	"log"
 )
 
 type Stack struct {
@@ -38,7 +37,7 @@ const maxInboundPacketSize = 1500
 
 type packetLink interface {
 	io.WriteCloser
-	ReadPacket() ([]byte, error)
+	ReadPacket() (*buffer.View, error)
 }
 
 type Endpoint struct {
@@ -97,9 +96,7 @@ func (ep *Endpoint) SetOnCloseAction(func()) {}
 // WritePackets sends packets from gVisor to the L3 link.
 func (ep *Endpoint) WritePackets(list stack.PacketBufferList) (int, tcpip.Error) {
 	for i, packetBuffer := range list.AsSlice() {
-		buf := joinPacketSlices(packetBuffer.AsSlices())
-
-		if _, err := ep.l3Conn.Write(buf); err != nil {
+		if err := writePacket(packetBuffer, ep.l3Conn.Write); err != nil {
 			if ep.ignoreWriteError != nil && ep.ignoreWriteError(err) {
 				log.Printf("%v", err)
 				continue
@@ -115,12 +112,23 @@ func (ep *Endpoint) WritePackets(list stack.PacketBufferList) (int, tcpip.Error)
 	return list.Len(), nil
 }
 
-// joinPacketSlices may borrow from the packet until the synchronous write returns.
-func joinPacketSlices(slices [][]byte) []byte {
-	if len(slices) == 1 {
-		return slices[0]
+// Borrow contiguous storage for the synchronous write. Only split packets
+// need a contiguous view, which gVisor can reclaim as soon as write returns.
+func writePacket(pkt *stack.PacketBuffer, write func([]byte) (int, error)) error {
+	views, offset := pkt.AsViewList()
+	var data []byte
+	if first := views.Front(); first != nil && first.Next() == nil {
+		data = first.AsSlice()[offset:]
+	} else {
+		view := pkt.ToView()
+		defer view.Release()
+		data = view.AsSlice()
 	}
-	return bytes.Join(slices, nil)
+	n, err := write(data)
+	if err == nil && n != len(data) {
+		return io.ErrShortWrite
+	}
+	return err
 }
 
 func NewStack(ip net.IP, l3Conn packetLink, ignoreWriteError func(error) bool) (*Stack, error) {
@@ -136,28 +144,16 @@ func NewStack(ip net.IP, l3Conn packetLink, ignoreWriteError func(error) bool) (
 		ignoreWriteError: ignoreWriteError,
 	}
 
-	tcpipErr := s.gvisorStack.CreateNIC(NICID, s.endpoint)
-	if tcpipErr != nil {
+	var err error
+	if e := s.gvisorStack.CreateNIC(NICID, s.endpoint); e != nil {
+		err = errors.New(e.String())
+	} else {
+		err = s.UpdateIP(ip)
+	}
+	if err != nil {
 		_ = l3Conn.Close()
 		s.gvisorStack.Destroy()
-		return nil, errors.New(tcpipErr.String())
-	}
-
-	addr := tcpip.AddrFromSlice(ip)
-	s.ip = addr
-	protoAddr := tcpip.ProtocolAddress{
-		AddressWithPrefix: tcpip.AddressWithPrefix{
-			Address:   addr,
-			PrefixLen: 32,
-		},
-		Protocol: ipv4.ProtocolNumber,
-	}
-
-	tcpipErr = s.gvisorStack.AddProtocolAddress(NICID, protoAddr, stack.AddressProperties{})
-	if tcpipErr != nil {
-		_ = l3Conn.Close()
-		s.gvisorStack.Destroy()
-		return nil, errors.New(tcpipErr.String())
+		return nil, err
 	}
 
 	sOpt := tcpip.TCPSACKEnabled(true)
@@ -191,9 +187,11 @@ func (s *Stack) UpdateIP(ip net.IP) error {
 	if err := s.gvisorStack.AddProtocolAddress(NICID, protoAddr, stack.AddressProperties{}); err != nil {
 		return errors.New(err.String())
 	}
-	if err := s.gvisorStack.RemoveAddress(NICID, s.ip); err != nil {
-		_ = s.gvisorStack.RemoveAddress(NICID, newAddr)
-		return errors.New(err.String())
+	if s.ip.Len() != 0 {
+		if err := s.gvisorStack.RemoveAddress(NICID, s.ip); err != nil {
+			_ = s.gvisorStack.RemoveAddress(NICID, newAddr)
+			return errors.New(err.String())
+		}
 	}
 	s.ip = newAddr
 	return nil
@@ -220,17 +218,18 @@ func (s *Stack) readPackets() error {
 		if err != nil {
 			return err
 		}
-		if len(payload) > maxInboundPacketSize {
+		if payload.Size() > maxInboundPacketSize {
+			payload.Release()
 			continue
 		}
-		packetBuffer := makeInboundPacketBuffer(payload)
+		packetBuffer := makeInboundPacketBuffer(buffer.MakeWithView(payload))
 		s.endpoint.dispatcher.DeliverNetworkPacket(header.IPv4ProtocolNumber, packetBuffer)
 		packetBuffer.DecRef()
 	}
 }
 
-func makeInboundPacketBuffer(data []byte) *stack.PacketBuffer {
+func makeInboundPacketBuffer(data buffer.Buffer) *stack.PacketBuffer {
 	return stack.NewPacketBuffer(stack.PacketBufferOptions{
-		Payload: buffer.MakeWithData(data),
+		Payload: data,
 	})
 }

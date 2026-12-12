@@ -13,31 +13,24 @@ import (
 
 // DefaultPath returns the desktop platform's per-user session file location.
 func DefaultPath() (string, error) {
-	switch runtime.GOOS {
-	case "darwin":
+	if runtime.GOOS == "darwin" {
 		dir, err := os.UserConfigDir()
 		if err != nil {
 			return "", err
 		}
 		return sessionPath(dir), nil
-	case "windows":
-		dir := os.Getenv("LOCALAPPDATA")
-		if !filepath.IsAbs(dir) {
-			home, err := os.UserHomeDir()
-			if err != nil {
-				return "", err
-			}
-			dir = filepath.Join(home, "AppData", "Local")
-		}
-		return sessionPath(dir), nil
 	}
-	dir := os.Getenv("XDG_STATE_HOME")
+	env, fallback := "XDG_STATE_HOME", ".local/state"
+	if runtime.GOOS == "windows" {
+		env, fallback = "LOCALAPPDATA", "AppData/Local"
+	}
+	dir := os.Getenv(env)
 	if !filepath.IsAbs(dir) {
 		home, err := os.UserHomeDir()
 		if err != nil {
 			return "", err
 		}
-		dir = filepath.Join(home, ".local", "state")
+		dir = filepath.Join(home, fallback)
 	}
 	return sessionPath(dir), nil
 }

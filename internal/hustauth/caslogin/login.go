@@ -8,6 +8,7 @@ package caslogin
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"net/url"
 	"slices"
 	"strings"
@@ -28,43 +29,31 @@ func selectDomain(available []auth.AuthInfo, explicit string) (string, error) {
 	if wanted == "" {
 		wanted = DefaultDomain
 	}
-	var candidates, fallback []string
-	exact := 0
+	counts := make(map[string]int)
+	var fallback []string
 	for _, candidate := range available {
 		if candidate.AuthType != "auth/httpsOauth2" || candidate.LoginDomain == "" {
 			continue
 		}
-		candidates = append(candidates, candidate.LoginDomain)
-		if candidate.LoginDomain == wanted {
-			exact++
-		}
+		counts[candidate.LoginDomain]++
 		login, err := url.Parse(candidate.LoginURL)
 		if err == nil && IsCAS(login) && login.EscapedPath() == "/cas/login" {
 			fallback = append(fallback, candidate.LoginDomain)
 		}
 	}
-	if exact == 1 {
+	if counts[wanted] == 1 {
 		return wanted, nil
 	}
-	if explicit == "" && exact == 0 && len(fallback) == 1 {
-		// A duplicate domain would make an explicit override ambiguous too.
-		matches := 0
-		for _, domain := range candidates {
-			if domain == fallback[0] {
-				matches++
-			}
-		}
-		if matches == 1 {
-			return fallback[0], nil
-		}
+	// Even a single CAS login is ambiguous if another method shares its domain.
+	if explicit == "" && counts[wanted] == 0 && len(fallback) == 1 && counts[fallback[0]] == 1 {
+		return fallback[0], nil
 	}
-	if len(candidates) == 0 {
+	if len(counts) == 0 {
 		return "", errors.New("gateway advertised no OAuth2 authentication domains")
 	}
-	slices.Sort(candidates)
-	domains := make([]string, 0, len(candidates))
-	for _, candidate := range slices.Compact(candidates) {
-		domains = append(domains, fmt.Sprintf("%q", candidate))
+	domains := slices.Sorted(maps.Keys(counts))
+	for i, domain := range domains {
+		domains[i] = fmt.Sprintf("%q", domain)
 	}
 	return "", fmt.Errorf("OAuth2 domain %q did not select one HUST login; choose --auth-domain from %s", wanted, strings.Join(domains, ", "))
 }

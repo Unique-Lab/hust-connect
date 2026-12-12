@@ -15,80 +15,103 @@ import (
 	"net"
 	"os"
 	"os/signal"
+	"runtime"
 	"strconv"
 	"syscall"
 	"time"
 
 	"github.com/Unique-Lab/hust-connect/internal/controller"
+	"github.com/Unique-Lab/hust-connect/internal/core"
+	"github.com/Unique-Lab/hust-connect/internal/core/atrust"
 	"github.com/Unique-Lab/hust-connect/internal/hustauth"
+	"github.com/Unique-Lab/hust-connect/internal/hustauth/caslogin"
+	"github.com/Unique-Lab/hust-connect/internal/platform"
 	"github.com/Unique-Lab/hust-connect/internal/state"
+	"github.com/Unique-Lab/hust-connect/internal/systemproxy"
 )
 
 var version = "dev"
 
 type options struct {
-	gateway          string
-	caFile           string
-	tunnelServerName string
-	domain           string
-	stateFile        string
-	loginMode        string
-	loginWait        time.Duration
-	socksAddr        string
-	httpAddr         string
-	showVersion      bool
-	mode             string
-	recoverProxy     bool
+	controller.Options
+	caFile       string
+	domain       string
+	loginMode    string
+	loginWait    time.Duration
+	showVersion  bool
+	recoverProxy bool
+	allowLAN     bool
+	preflight    bool
+	diagnostics  bool
 }
 
 func parseOptions(args []string, output io.Writer) (options, error) {
 	var cfg options
 	flags := flag.NewFlagSet("hust-connect", flag.ContinueOnError)
 	flags.SetOutput(output)
-	flags.StringVar(&cfg.gateway, "gateway", controller.DefaultGateway, "aTrust gateway host:port")
+	flags.StringVar(&cfg.Gateway, "gateway", controller.DefaultGateway, "aTrust gateway host:port")
 	flags.StringVar(&cfg.caFile, "ca-file", "", "PEM file containing additional trusted gateway and tunnel CAs")
-	flags.StringVar(&cfg.tunnelServerName, "tunnel-server-name", "", "enable tunnel TLS verification against this certificate name")
+	flags.StringVar(&cfg.TunnelServerName, "tunnel-server-name", "", "enable tunnel TLS verification against this certificate name")
 	flags.StringVar(&cfg.domain, "auth-domain", "", "authentication domain (default customOAuth39725 with gateway discovery)")
-	flags.StringVar(&cfg.stateFile, "state-file", "", "session JSON path (default in the per-user state directory)")
+	flags.StringVar(&cfg.StateFile, "state-file", "", "session JSON path (default in the per-user state directory)")
 	flags.StringVar(&cfg.loginMode, "login", "auto", "login mode: auto, browser, or qr")
 	flags.DurationVar(&cfg.loginWait, "login-timeout", 5*time.Minute, "time allowed to complete authentication")
-	flags.StringVar(&cfg.socksAddr, "socks-bind", controller.DefaultSOCKSAddr, "SOCKS5 TCP listen address")
-	flags.StringVar(&cfg.httpAddr, "http-bind", controller.DefaultHTTPAddr, "HTTP proxy listen address")
+	flags.StringVar(&cfg.SOCKSAddr, "socks-bind", controller.DefaultSOCKSAddr, "SOCKS5 TCP listen address")
+	flags.StringVar(&cfg.HTTPAddr, "http-bind", controller.DefaultHTTPAddr, "HTTP proxy listen address")
+	flags.BoolVar(&cfg.allowLAN, "allow-lan", false, "allow unauthenticated manual proxies on non-loopback addresses")
+	flags.BoolVar(&cfg.diagnostics, "diagnostics", false, "write a shareable connection summary to stdout (keep stderr private)")
+	flags.BoolVar(&cfg.preflight, "check-tun", false, "check Linux TUN prerequisites without connecting")
 	flags.BoolVar(&cfg.showVersion, "version", false, "print version")
 	modes := "manual or system-proxy"
-	if controller.DesktopTUNAvailable {
+	if platform.Supported {
 		modes = "manual, system-proxy, or tun"
 	}
-	flags.StringVar(&cfg.mode, "mode", string(controller.ModeManual), "connection mode: "+modes)
+	mode := flags.String("mode", string(controller.ModeManual), "connection mode: "+modes)
 	flags.BoolVar(&cfg.recoverProxy, "recover-system-proxy", false, "restore settings left by an interrupted system proxy session and exit")
 	if err := flags.Parse(args); err != nil {
 		return options{}, err
 	}
+	cfg.Mode = controller.Mode(*mode)
 	if flags.NArg() != 0 {
 		return options{}, errors.New("unexpected positional arguments")
 	}
-	if cfg.showVersion || cfg.recoverProxy {
+	if cfg.showVersion || cfg.recoverProxy || cfg.preflight {
 		return cfg, nil
 	}
-	switch controller.Mode(cfg.mode) {
+	switch cfg.Mode {
 	case controller.ModeManual, controller.ModeSystemProxy:
 	case controller.ModeTUN:
-		if !controller.DesktopTUNAvailable {
+		if !platform.Supported {
 			return options{}, errors.New("--mode tun requires Linux")
 		}
 	default:
 		return options{}, fmt.Errorf("--mode must be %s", modes)
 	}
-	host, port, err := net.SplitHostPort(cfg.gateway)
+	host, port, err := net.SplitHostPort(cfg.Gateway)
 	portNumber, portErr := strconv.ParseUint(port, 10, 16)
 	if err != nil || host == "" || portErr != nil || portNumber == 0 {
 		return options{}, errors.New("--gateway must be a host and numeric port, for example vpn1.hust.edu.cn:443")
 	}
-	if cfg.mode != string(controller.ModeTUN) && (cfg.socksAddr == "" || cfg.httpAddr == "") {
+	if cfg.Mode != controller.ModeTUN && (cfg.SOCKSAddr == "" || cfg.HTTPAddr == "") {
 		return options{}, errors.New("proxy listen addresses must be nonempty")
 	}
-	if cfg.stateFile == "" {
-		cfg.stateFile, err = state.DefaultPath()
+	if cfg.Mode == controller.ModeManual {
+		for _, addr := range []*string{&cfg.SOCKSAddr, &cfg.HTTPAddr} {
+			host, port, err := net.SplitHostPort(*addr)
+			if err != nil {
+				return options{}, errors.New("invalid proxy listen address")
+			}
+			if host == "localhost" {
+				*addr = net.JoinHostPort("127.0.0.1", port)
+				continue
+			}
+			if !net.ParseIP(host).IsLoopback() && !cfg.allowLAN {
+				return options{}, errors.New("non-loopback HTTP and SOCKS5 proxies have no authentication. Use --allow-lan to enable sharing explicitly")
+			}
+		}
+	}
+	if cfg.StateFile == "" {
+		cfg.StateFile, err = state.DefaultPath()
 		if err != nil {
 			return options{}, fmt.Errorf("find default state directory: %w", err)
 		}
@@ -114,59 +137,74 @@ func loadRootCAs(path string) (*x509.CertPool, error) {
 	return roots, nil
 }
 
-func run(ctx context.Context, cfg options) error {
-	roots, err := loadRootCAs(cfg.caFile)
+// Never interpolate an underlying platform or authentication error here.
+func diagnosticResult(err error) string {
+	var cleanup *core.TUNCloseError
+	switch {
+	case errors.Is(err, controller.ErrSystemProxyRestore):
+		return "proxy-restore-failed"
+	case errors.As(err, &cleanup):
+		return "tun-cleanup-failed"
+	case errors.Is(err, systemproxy.ErrRecoveryBlocked):
+		return "proxy-recovery-blocked"
+	case errors.Is(err, platform.ErrTUNUplink):
+		return "uplink-changed"
+	case controller.IsOnlyCanceled(err):
+		return "stopped"
+	case err != nil:
+		return "failed"
+	default:
+		return "ok"
+	}
+}
+
+func run(ctx context.Context, cfg options) (result error) {
+	diag := log.New(io.Discard, "", 0)
+	if cfg.diagnostics {
+		diag.SetOutput(os.Stdout)
+		diag.Printf("version=%s platform=%s mode=%s verify_node=%t", version, runtime.GOOS, cfg.Mode, cfg.caFile != "" || cfg.TunnelServerName != "")
+		defer func() { diag.Printf("result=%s", diagnosticResult(result)) }()
+	}
+	if cfg.allowLAN && cfg.Mode == controller.ModeManual {
+		log.Print("LAN sharing enabled. HTTP and SOCKS5 clients do not need credentials.")
+	}
+	var err error
+	cfg.RootCAs, err = loadRootCAs(cfg.caFile)
 	if err != nil {
 		return fmt.Errorf("load trusted CAs: %w", err)
 	}
-	handler, err := hustauth.NewHandler(cfg.loginMode, cfg.loginWait, os.Stderr)
+	cfg.ChallengeHandler, err = hustauth.NewHandler(cfg.loginMode, cfg.loginWait, os.Stderr)
 	if err != nil {
 		return err
 	}
-	return controller.RunWithStatus(ctx, controller.Options{
-		Mode:             controller.Mode(cfg.mode),
-		Gateway:          cfg.gateway,
-		RootCAs:          roots,
-		TunnelServerName: cfg.tunnelServerName,
-		StateFile:        cfg.stateFile,
-		SOCKSAddr:        cfg.socksAddr,
-		HTTPAddr:         cfg.httpAddr,
-		LoginMethod:      hustauth.LoginMethod(cfg.domain),
-		ChallengeHandler: handler,
-	}, func(status controller.SessionStatus) {
-		switch {
-		case errors.Is(status.ProxyIssue, controller.ErrSystemProxyRestore):
-			log.Printf("system proxy setup failed and cleanup is pending; local proxy is still available")
-		case errors.Is(status.ProxyIssue, controller.ErrSystemProxyApply):
-			log.Printf("could not enable the system proxy; effective mode: %s", status.EffectiveMode)
-		case errors.Is(status.ProxyIssue, controller.ErrSystemProxyPrepare):
-			log.Printf("could not prepare the system proxy; effective mode: %s", status.EffectiveMode)
-		}
-	})
-}
-
-// isOnlyCanceled preserves cleanup errors joined with a normal interrupt.
-func isOnlyCanceled(err error) bool {
-	if err == context.Canceled {
-		return true
-	}
-	switch err := err.(type) {
-	case interface{ Unwrap() []error }:
-		causes := err.Unwrap()
-		if len(causes) == 0 {
-			return false
-		}
-		for _, cause := range causes {
-			if !isOnlyCanceled(cause) {
-				return false
+	var ready bool
+	var warning string
+	cfg.LoginMethod = caslogin.LoginMethod(cfg.domain)
+	err = controller.Run(ctx, cfg.Options, func(status controller.Snapshot) {
+		if !ready {
+			ready = true
+			diag.Printf("ready=%s proxy=%s", status.EffectiveMode, diagnosticResult(status.ProxyIssue))
+			if message := controller.ProxyWarning(status.ProxyIssue); message != "" {
+				log.Printf("%s Effective mode: %s", message, status.EffectiveMode)
 			}
+			return
 		}
-		return true
-	case interface{ Unwrap() error }:
-		return isOnlyCanceled(err.Unwrap())
-	default:
-		return errors.Is(err, context.Canceled)
+		h := status.Health
+		next := h.Warning()
+		if next != warning {
+			if next == "" {
+				log.Print("Network checks recovered")
+			} else {
+				log.Print(next)
+			}
+			warning = next
+		}
+		diag.Printf("refreshes=%d unavailable_groups=%d refresh_failed=%t dns_failed=%t proxy_changed=%t pool_full=%t store_failed=%t gateway_check_failed=%t", h.Refreshes, h.UnavailableGroups, h.RefreshFailed, h.DNSFailed, h.ProxyChanged, h.DomainFull, h.DomainWriteFailed, h.GatewayCheckFailed)
+	})
+	if errors.Is(err, atrust.ErrInvalidClientData) {
+		return fmt.Errorf("%w (or use --state-file with a new path)", err)
 	}
+	return err
 }
 
 func main() {
@@ -184,13 +222,21 @@ func main() {
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	if cfg.recoverProxy {
-		err = controller.RecoverSystemProxy(ctx)
+	if cfg.preflight {
+		err = platform.Preflight(ctx)
+		if err == nil {
+			fmt.Println("TUN prerequisites available. Authorization and campus routes are checked when connecting.")
+		}
+	} else if cfg.recoverProxy {
+		err = systemproxy.Recover(ctx)
+		if cfg.diagnostics {
+			fmt.Printf("proxy_recovery=%s\n", diagnosticResult(err))
+		}
 	} else {
 		err = run(ctx, cfg)
 	}
 	stop()
-	if err != nil && !isOnlyCanceled(err) {
+	if err != nil && !controller.IsOnlyCanceled(err) {
 		log.Print(err)
 		os.Exit(1)
 	}

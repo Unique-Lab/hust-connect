@@ -6,17 +6,25 @@
 package core
 
 import (
+	"encoding/binary"
 	"fmt"
-	"net"
+	"net/netip"
+	"slices"
 	"testing"
 )
 
+func testIPv4(a, b, c, d byte) netip.Addr { return netip.AddrFrom4([4]byte{a, b, c, d}) }
+
+func testIPRange(lo, hi netip.Addr, r policyRule) indexedResource {
+	return indexedResource{policyRule: r, start: binary.BigEndian.Uint32(lo.AsSlice()), end: binary.BigEndian.Uint32(hi.AsSlice())}
+}
+
 func TestIndexPreservesFirstMatchingResource(t *testing.T) {
-	index := NewIPIndex([]IPResource{
-		{IPMin: net.IPv4(10, 0, 0, 0), IPMax: net.IPv4(10, 0, 0, 255), PortMin: 1, PortMax: 65535, Protocol: "all", AppID: "first"},
-		{IPMin: net.IPv4(10, 0, 0, 42), IPMax: net.IPv4(10, 0, 0, 42), PortMin: 443, PortMax: 443, Protocol: "tcp", AppID: "more-specific"},
+	index := buildIPIndex(IPIndex{
+		testIPRange(netip.MustParseAddr("10.0.0.0"), netip.MustParseAddr("10.0.0.255"), policyRule{PortMin: 1, PortMax: 65535, Protocol: "all", AppID: "first"}),
+		testIPRange(netip.MustParseAddr("10.0.0.42"), netip.MustParseAddr("10.0.0.42"), policyRule{PortMin: 443, PortMax: 443, Protocol: "tcp", AppID: "more-specific"}),
 	})
-	resource, ok := index.MatchTunnel(net.IPv4(10, 0, 0, 42), "tcp", 443)
+	resource, ok := index.MatchTunnel(netip.MustParseAddr("10.0.0.42"), "tcp", 443)
 	if !ok {
 		t.Fatal("overlapping resource did not match")
 	}
@@ -26,14 +34,14 @@ func TestIndexPreservesFirstMatchingResource(t *testing.T) {
 }
 
 func TestTunnelCandidateReportUsesSelectionRank(t *testing.T) {
-	ip := net.ParseIP("192.0.2.8")
-	index := NewIPIndex([]IPResource{
-		{TraceID: "l3", IPMin: ip, IPMax: ip, PortMin: 443, PortMax: 443, Protocol: "all", EnableTCPPrefL3: true},
-		{TraceID: "port-mismatch", IPMin: ip, IPMax: ip, PortMin: 80, PortMax: 80, Protocol: "tcp"},
-		{TraceID: "first-tcp", IPMin: ip, IPMax: net.ParseIP("192.0.2.16"), PortMin: 443, PortMax: 443, Protocol: "tcp"},
-		{TraceID: "udp", IPMin: ip, IPMax: ip, PortMin: 443, PortMax: 443, Protocol: "udp"},
-		{TraceID: "last-tcp", IPMin: net.ParseIP("192.0.2.0"), IPMax: ip, PortMin: 443, PortMax: 443, Protocol: "tcp"},
-		{TraceID: "outside", IPMin: net.ParseIP("192.0.2.9"), IPMax: net.ParseIP("192.0.2.16"), PortMin: 443, PortMax: 443, Protocol: "tcp"},
+	ip := netip.MustParseAddr("192.0.2.8")
+	index := buildIPIndex(IPIndex{
+		testIPRange(ip, ip, policyRule{TraceID: "l3", PortMin: 443, PortMax: 443, Protocol: "all", EnableTCPPrefL3: true}),
+		testIPRange(ip, ip, policyRule{TraceID: "port-mismatch", PortMin: 80, PortMax: 80, Protocol: "tcp"}),
+		testIPRange(ip, netip.MustParseAddr("192.0.2.16"), policyRule{TraceID: "first-tcp", PortMin: 443, PortMax: 443, Protocol: "tcp"}),
+		testIPRange(ip, ip, policyRule{TraceID: "udp", PortMin: 443, PortMax: 443, Protocol: "udp"}),
+		testIPRange(netip.MustParseAddr("192.0.2.0"), ip, policyRule{TraceID: "last-tcp", PortMin: 443, PortMax: 443, Protocol: "tcp"}),
+		testIPRange(netip.MustParseAddr("192.0.2.9"), netip.MustParseAddr("192.0.2.16"), policyRule{TraceID: "outside", PortMin: 443, PortMax: 443, Protocol: "tcp"}),
 	})
 	report := map[string]Candidate{}
 	winner, found := index.SelectTunnel(ip, "tcp", 443, func(candidate Candidate) {
@@ -52,37 +60,26 @@ func TestTunnelCandidateReportUsesSelectionRank(t *testing.T) {
 	}
 }
 
-func TestL3IndexRejectsTCPTunnelResources(t *testing.T) {
-	index := NewIPIndex([]IPResource{
-		{IPMin: net.IPv4(10, 0, 0, 42), IPMax: net.IPv4(10, 0, 0, 42), PortMin: 443, PortMax: 443, Protocol: "tcp", AppID: "tcp-tunnel"},
-		{IPMin: net.IPv4(10, 0, 0, 42), IPMax: net.IPv4(10, 0, 0, 42), PortMin: 443, PortMax: 443, Protocol: "tcp", AppID: "l3", EnableTCPPrefL3: true},
-	})
-	resource, ok := index.match(net.IPv4(10, 0, 0, 42), ipMatch{network: "tcp", port: 443, l3Only: true})
-	if !ok || resource.AppID != "l3" {
-		t.Fatalf("filtered match = (%#v, %t), want l3", resource, ok)
-	}
-}
-
-func TestNilIndexDoesNotMatch(t *testing.T) {
-	var index *IPIndex
-	if _, ok := index.MatchTunnel(net.IPv4(10, 0, 0, 1), "tcp", 443); ok {
-		t.Fatal("nil index unexpectedly matched a resource")
+func TestL3ICMPMatchesAllWithoutPort(t *testing.T) {
+	ip := netip.MustParseAddr("192.0.2.1")
+	index := buildIPIndex(IPIndex{testIPRange(ip, ip, policyRule{AppID: "ping", Protocol: "all", PortMin: 80, PortMax: 80})})
+	if route, ok := matchL3IPResource(index, ip, "icmp", -1); !ok || route.AppID != "ping" {
+		t.Fatalf("ICMP route = %+v, matched %v", route, ok)
 	}
 }
 
 func BenchmarkIndexMatch(b *testing.B) {
 	for _, resourceCount := range []int{10, 100, 1000} {
 		b.Run(fmt.Sprintf("rules_%d", resourceCount), func(b *testing.B) {
-			resources := make([]IPResource, resourceCount)
+			resources := make(IPIndex, resourceCount)
 			for i := range resources {
-				ip := net.IPv4(10, byte(i>>8), byte(i), 1)
-				resources[i] = IPResource{IPMin: ip, IPMax: ip, PortMin: 443, PortMax: 443, Protocol: "tcp"}
+				ip := testIPv4(10, byte(i>>8), byte(i), 1)
+				resources[i] = testIPRange(ip, ip, policyRule{PortMin: 443, PortMax: 443, Protocol: "tcp"})
 			}
-			index := NewIPIndex(resources)
-			target := resources[len(resources)-1].IPMin
+			index := buildIPIndex(resources)
+			target := testIPv4(10, byte((resourceCount-1)>>8), byte(resourceCount-1), 1)
 			b.ReportAllocs()
-			b.ResetTimer()
-			for i := 0; i < b.N; i++ {
+			for b.Loop() {
 				if _, ok := index.MatchTunnel(target, "tcp", 443); !ok {
 					b.Fatal("target did not match")
 				}
@@ -92,22 +89,21 @@ func BenchmarkIndexMatch(b *testing.B) {
 }
 
 func TestTunnelIndexMatchesLinearGatewayOrder(t *testing.T) {
-	var rules []IPResource
+	var rules IPIndex
 	for i := range 40 {
 		lo := byte(i * 7 % 32)
-		rules = append(rules, IPResource{
-			IPMin: net.IPv4(10, 0, 0, lo), IPMax: net.IPv4(10, 0, 0, lo+byte(i%15)), PortMin: 80 + i%3, PortMax: 81 + i%3,
+		rules = append(rules, testIPRange(testIPv4(10, 0, 0, lo), testIPv4(10, 0, 0, lo+byte(i%15)), policyRule{PortMin: 80 + i%3, PortMax: 81 + i%3,
 			Protocol: []string{"tcp", "udp", "all"}[i%3], EnableTCPPrefL3: i%2 == 0, AppID: fmt.Sprint(i),
-		})
+		}))
 	}
-	index := NewIPIndex(rules)
+	index := buildIPIndex(slices.Clone(rules))
 	for last := range 49 {
 		for port := 79; port <= 84; port++ {
 			for _, proto := range []string{"tcp", "udp"} {
-				ip := net.IPv4(10, 0, 0, byte(last))
+				ip := testIPv4(10, 0, 0, byte(last))
 				want := ""
 				for _, rule := range rules {
-					if byte(last) < rule.IPMin.To4()[3] || byte(last) > rule.IPMax.To4()[3] ||
+					if byte(last) < byte(rule.start) || byte(last) > byte(rule.end) ||
 						port < rule.PortMin || port > rule.PortMax || (rule.Protocol != "all" && rule.Protocol != proto) {
 						continue
 					}
@@ -129,47 +125,14 @@ func TestTunnelIndexMatchesLinearGatewayOrder(t *testing.T) {
 }
 
 func BenchmarkIndexOverlappingRules(b *testing.B) {
-	var rules []IPResource
+	var rules IPIndex
 	for i := range 1000 {
-		rules = append(rules, IPResource{
-			IPMin: net.IPv4(10, 0, 0, byte(i%128)), IPMax: net.IPv4(10, 0, 0, 255), PortMin: 443, PortMax: 443, Protocol: "tcp",
-		})
+		rules = append(rules, testIPRange(testIPv4(10, 0, 0, byte(i%128)), netip.MustParseAddr("10.0.0.255"), policyRule{PortMin: 443, PortMax: 443, Protocol: "tcp"}))
 	}
-	index := NewIPIndex(rules)
-	ip := net.IPv4(10, 0, 0, 200)
+	index := buildIPIndex(rules)
+	ip := netip.MustParseAddr("10.0.0.200")
 	b.ReportAllocs()
 	for b.Loop() {
 		index.MatchTunnel(ip, "tcp", 443)
-	}
-}
-
-func TestMatchesIPResourcePreservesRangePortAndProtocolRules(t *testing.T) {
-	resources := []IPResource{{
-		IPMin:    net.IPv4(10, 0, 0, 1),
-		IPMax:    net.IPv4(10, 0, 0, 10),
-		PortMin:  443,
-		PortMax:  443,
-		Protocol: "tcp",
-	}}
-	index := NewIPIndex(resources)
-
-	tests := []struct {
-		name    string
-		ip      net.IP
-		network string
-		port    int
-		want    bool
-	}{
-		{name: "match", ip: net.IPv4(10, 0, 0, 5), network: "tcp", port: 443, want: true},
-		{name: "outside range", ip: net.IPv4(10, 0, 0, 11), network: "tcp", port: 443},
-		{name: "wrong port", ip: net.IPv4(10, 0, 0, 5), network: "tcp", port: 80},
-		{name: "wrong protocol", ip: net.IPv4(10, 0, 0, 5), network: "udp", port: 443},
-	}
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			if _, got := index.MatchTunnel(test.ip, test.network, test.port); got != test.want {
-				t.Fatalf("MatchTunnel() = %v, want %v", got, test.want)
-			}
-		})
 	}
 }

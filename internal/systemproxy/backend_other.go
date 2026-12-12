@@ -6,4 +6,8 @@
 
 package systemproxy
 
+import "os"
+
+func proxyConfigDir() (string, error) { return os.UserConfigDir() }
+
 func platformBackend() (backend, error) { return nil, ErrUnavailable }

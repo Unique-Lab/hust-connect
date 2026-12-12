@@ -12,64 +12,34 @@ import (
 	"net"
 	"testing"
 
+	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 )
 
-var joinedPacketSink []byte
-
-func TestJoinPacketSlicesPreservesContent(t *testing.T) {
-	slices := [][]byte{{0x45, 0x00}, {}, {0x12, 0x34, 0x56}, {0x78}}
-	want := []byte{0x45, 0x00, 0x12, 0x34, 0x56, 0x78}
-	if got := joinPacketSlices(slices); !bytes.Equal(got, want) {
-		t.Fatalf("joinPacketSlices() = % X, want % X", got, want)
-	}
-}
-
-func TestInboundPacketBufferPreservesReadBytes(t *testing.T) {
-	buf := []byte{0x45, 0x00, 0x12, 0x34, 0x00, 0x00}
-	const bytesRead = 4
-	packet := makeInboundPacketBuffer(buf[:bytesRead])
-	defer packet.DecRef()
-	got := joinPacketSlices(packet.AsSlices())
-	if !bytes.Equal(got[:bytesRead], buf[:bytesRead]) {
-		t.Fatalf("packet prefix = % X, want % X", got[:bytesRead], buf[:bytesRead])
-	}
-}
-
-func TestInboundPacketBufferExcludesUnreadCapacity(t *testing.T) {
-	buf := []byte{0x45, 0x00, 0x12, 0x34, 0xde, 0xad}
-	const bytesRead = 4
-	packet := makeInboundPacketBuffer(buf[:bytesRead])
-	defer packet.DecRef()
-
-	got := joinPacketSlices(packet.AsSlices())
-	if !bytes.Equal(got, buf[:bytesRead]) {
-		t.Fatalf("packet = % X, want only read bytes % X", got, buf[:bytesRead])
-	}
-}
-
-func TestJoinPacketSlicesAllocatesOnce(t *testing.T) {
-	slices := [][]byte{make([]byte, 20), make([]byte, 20), make([]byte, 1160)}
-	if allocs := testing.AllocsPerRun(1000, func() { joinedPacketSink = joinPacketSlices(slices) }); allocs != 1 {
-		t.Fatalf("joinPacketSlices allocations = %v, want 1", allocs)
-	}
-}
-
-func TestJoinPacketSlicesBorrowsSingleSegment(t *testing.T) {
-	segment := []byte{0x45, 0x00}
-	got := joinPacketSlices([][]byte{segment})
-	if !bytes.Equal(got, segment) || &got[0] != &segment[0] {
-		t.Fatal("single segment did not reuse the packet storage")
-	}
-}
-
-func BenchmarkJoinPacketSlices(b *testing.B) {
-	slices := [][]byte{make([]byte, 20), make([]byte, 20), make([]byte, 1160)}
-	b.ReportAllocs()
-	b.SetBytes(1200)
-	for i := 0; i < b.N; i++ {
-		joinedPacketSink = joinPacketSlices(slices)
+func TestWritePacket(t *testing.T) {
+	for _, split := range []bool{false, true} {
+		options := stack.PacketBufferOptions{ReserveHeaderBytes: 16}
+		if split {
+			options.Payload = buffer.MakeWithData([]byte{3, 4})
+		}
+		pkt := stack.NewPacketBuffer(options)
+		hdr := pkt.NetworkHeader().Push(2)
+		hdr[0], hdr[1] = 1, 2
+		want := []byte{1, 2}
+		if split {
+			want = append(want, 3, 4)
+		}
+		err := writePacket(pkt, func(data []byte) (int, error) {
+			if !bytes.Equal(data, want) || !split && &data[0] != &hdr[0] {
+				t.Errorf("split=%t: wrong bytes or unexpected copy: %x", split, data)
+			}
+			return len(data) - 1, nil
+		})
+		pkt.DecRef()
+		if err != io.ErrShortWrite {
+			t.Fatalf("short packet write = %v", err)
+		}
 	}
 }
 
@@ -94,10 +64,13 @@ func TestStackCloseUnblocksPacketReader(t *testing.T) {
 
 type pipePacketLink struct{ net.Conn }
 
-func (l pipePacketLink) ReadPacket() ([]byte, error) {
+func (l pipePacketLink) ReadPacket() (*buffer.View, error) {
 	var packet [maxInboundPacketSize]byte
 	n, err := l.Read(packet[:])
-	return packet[:n], err
+	if err != nil {
+		return nil, err
+	}
+	return buffer.NewViewWithData(packet[:n]), nil
 }
 
 type packetReader struct {
@@ -105,13 +78,13 @@ type packetReader struct {
 	packets [][]byte
 }
 
-func (r *packetReader) ReadPacket() ([]byte, error) {
+func (r *packetReader) ReadPacket() (*buffer.View, error) {
 	if len(r.packets) == 0 {
 		return nil, io.EOF
 	}
 	p := r.packets[0]
 	r.packets = r.packets[1:]
-	return p, nil
+	return buffer.NewViewWithData(p), nil
 }
 
 type packetRecorder struct {
@@ -133,5 +106,38 @@ func TestReadPacketsContinuesAfterOversizedDatagram(t *testing.T) {
 	}
 	if len(recorder.packets) != 1 || !bytes.Equal(recorder.packets[0], nextPacket) {
 		t.Fatalf("delivered packets: %x", recorder.packets)
+	}
+}
+
+type discardWriter struct{}
+
+func (discardWriter) Write(p []byte) (int, error) { return len(p), nil }
+func (discardWriter) Close() error                { return nil }
+
+func BenchmarkEndpointWrite(b *testing.B) {
+	for _, split := range []bool{false, true} {
+		name := "single"
+		reserve := 0
+		if split {
+			name = "split"
+			reserve = 64
+		}
+		b.Run(name, func(b *testing.B) {
+			payload := buffer.MakeWithData(make([]byte, 1200))
+			pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{ReserveHeaderBytes: reserve, Payload: payload})
+			if split {
+				pkt.NetworkHeader().Push(20)
+			}
+			var packets stack.PacketBufferList
+			packets.PushBack(pkt)
+			defer packets.DecRef()
+			ep := Endpoint{l3Conn: &packetReader{WriteCloser: discardWriter{}}}
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := ep.WritePackets(packets); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
 	}
 }

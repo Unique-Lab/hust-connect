@@ -9,45 +9,42 @@ import (
 	"errors"
 	"io"
 	"net"
+	"net/netip"
 	"slices"
 	"sync"
+
+	"gvisor.dev/gvisor/pkg/buffer"
 )
 
 type L3Conn struct {
 	l3Tunnel      *DataPlane
-	lookupL3Route func(net.IP, string, int) (L3Route, bool)
-	writePacket   func([]byte) error
+	lookupL3Route func(netip.Addr, string, int) (L3Route, bool)
 	closeCh       chan struct{}
 	closeOnce     sync.Once
 }
 
 // ReadPacket transfers ownership of the next complete IP packet.
-func (c *L3Conn) ReadPacket() ([]byte, error) {
+// The caller must release it or pass it to buffer.MakeWithView.
+func (c *L3Conn) ReadPacket() (*buffer.View, error) {
 	select {
 	case packet := <-c.l3Tunnel.dataChan:
 		return packet, nil
 	case <-c.closeCh:
 		return nil, net.ErrClosed
-	case <-c.l3Tunnel.closeCh:
+	case <-c.l3Tunnel.setup.ctx.Done():
 		return nil, io.EOF
 	}
 }
 
-func (c *L3Conn) Write(p []byte) (n int, err error) {
+func (c *L3Conn) Write(p []byte) (int, error) {
 	select {
 	case <-c.closeCh:
 		return 0, net.ErrClosed
-	case <-c.l3Tunnel.closeCh:
+	case <-c.l3Tunnel.setup.ctx.Done():
 		return 0, net.ErrClosed
 	default:
 	}
-	n = len(p)
-	if c.writePacket != nil {
-		err = c.writePacket(p)
-	} else {
-		err = c.processIPV4(p)
-	}
-	return n, err
+	return len(p), c.processIPV4(p)
 }
 
 func (c *L3Conn) Close() error {
@@ -61,10 +58,8 @@ func (c *L3Conn) AttachIPUpdates(handler func(net.IP) error) error {
 	tunnel := c.l3Tunnel
 	tunnel.vipMu.Lock()
 	defer tunnel.vipMu.Unlock()
-	select {
-	case <-tunnel.closeCh:
+	if tunnel.setup.ctx.Err() != nil {
 		return net.ErrClosed
-	default:
 	}
 	if tunnel.vip == nil {
 		return errors.New("IP not available")
@@ -76,7 +71,7 @@ func (c *L3Conn) AttachIPUpdates(handler func(net.IP) error) error {
 	return nil
 }
 
-func (t *DataPlane) NewL3Conn(lookup func(net.IP, string, int) (L3Route, bool)) *L3Conn {
+func (t *DataPlane) NewL3Conn(lookup func(netip.Addr, string, int) (L3Route, bool)) *L3Conn {
 	return &L3Conn{
 		l3Tunnel:      t,
 		lookupL3Route: lookup,

@@ -103,6 +103,7 @@ func TestKDEBrowserSystemProxy(t *testing.T) {
 	if !ready.Scan() || ready.Text() != "PROXY_READY" {
 		t.Fatalf("proxy process did not become ready: %v", ready.Err())
 	}
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	if err := Recover(ctx); !errors.Is(err, ErrActive) {
 		t.Fatalf("recovery while the proxy process is live returned %v", err)
 	}

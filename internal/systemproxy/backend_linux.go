@@ -16,11 +16,29 @@ import (
 	"strings"
 )
 
+func proxyConfigDir() (string, error) { return os.UserConfigDir() }
+
 func platformBackend() (backend, error) {
 	desktop := os.Getenv("XDG_CURRENT_DESKTOP")
 	if desktop == "" {
 		desktop = os.Getenv("XDG_SESSION_DESKTOP")
 	}
+	return linuxBackend(desktop)
+}
+
+// Only construct a backend from the current user's configuration. Never
+// interpret a path from a journal as a target for a command.
+func (kdeProxy) recoveryBackend(string) backend {
+	b, _ := linuxBackend("GNOME")
+	return b
+}
+
+func (gnomeProxy) recoveryBackend(string) backend {
+	b, _ := linuxBackend("KDE")
+	return b
+}
+
+func linuxBackend(desktop string) (backend, error) {
 	for _, name := range strings.Split(desktop, ":") {
 		switch strings.ToLower(name) {
 		case "kde", "plasma", "plasmawayland", "plasmax11":
@@ -62,16 +80,16 @@ func (b kdeProxy) ID() string { return "kde:" + b.file }
 // The bypass list can change without taking ownership of the proxy endpoints.
 func (kdeProxy) preserveExternalChange(key string) bool { return key == "NoProxyFor" }
 
-func (kdeProxy) Plan(host, port string) []setting {
+func (kdeProxy) Plan(host, port string) []change {
 	address := "http://" + net.JoinHostPort(host, port)
-	return []setting{
-		{"NoProxyFor", value{true, "localhost,127.0.0.0/8,::1"}},
-		{"ReversedException", value{true, "false"}},
-		{"ftpProxy", value{true, ""}},
-		{"socksProxy", value{true, ""}},
-		{"httpProxy", value{true, address}},
-		{"httpsProxy", value{true, address}},
-		{"ProxyType", value{true, "1"}},
+	return []change{
+		set("NoProxyFor", "localhost,127.0.0.0/8,::1"),
+		set("ReversedException", "false"),
+		set("ftpProxy", ""),
+		set("socksProxy", ""),
+		set("httpProxy", address),
+		set("httpsProxy", address),
+		set("ProxyType", "1"),
 	}
 }
 
@@ -98,7 +116,11 @@ func (b kdeProxy) Read(ctx context.Context, key string) (value, error) {
 	return value{Present: true, Text: text}, nil
 }
 
-func (b kdeProxy) Write(ctx context.Context, key string, next value) error {
+func (b kdeProxy) Write(ctx context.Context, entry change, _ bool) error {
+	if err := verify(ctx, b, entry.Key, entry.Before); err != nil {
+		return err
+	}
+	key, next := entry.Key, entry.After
 	args := []string{"--file", b.file, "--group", "Proxy Settings", "--key", key}
 	if !next.Present {
 		_, err := linuxProxyCommand(ctx, "kwriteconfig6", append(args, "--delete")...)
@@ -152,22 +174,24 @@ func (gnomeProxy) ID() string {
 	return strings.Join([]string{"gnome", config, os.Getenv("DCONF_PROFILE"), os.Getenv("GSETTINGS_BACKEND")}, ":")
 }
 
-func (gnomeProxy) Plan(host, port string) []setting {
+func (gnomeProxy) preserveExternalChange(key string) bool { return key == "ignore-hosts" }
+
+func (gnomeProxy) Plan(host, port string) []change {
 	if strings.Contains(host, ":") {
 		host = "[" + host + "]"
 	}
 	hostname := "'" + host + "'"
-	return []setting{
-		{"http/use-authentication", value{true, "false"}},
-		{"use-same-proxy", value{true, "false"}},
-		{"ignore-hosts", value{true, "['localhost', '127.0.0.0/8', '::1']"}},
-		{"ftp/host", value{true, "''"}},
-		{"socks/host", value{true, "''"}},
-		{"http/host", value{true, hostname}},
-		{"http/port", value{true, port}},
-		{"https/host", value{true, hostname}},
-		{"https/port", value{true, port}},
-		{"mode", value{true, "'manual'"}},
+	return []change{
+		set("http/use-authentication", "false"),
+		set("use-same-proxy", "false"),
+		set("ignore-hosts", "['localhost', '127.0.0.0/8', '::1']"),
+		set("ftp/host", "''"),
+		set("socks/host", "''"),
+		set("http/host", hostname),
+		set("http/port", port),
+		set("https/host", hostname),
+		set("https/port", port),
+		set("mode", "'manual'"),
 	}
 }
 
@@ -191,7 +215,11 @@ func (b gnomeProxy) Read(ctx context.Context, key string) (value, error) {
 	return value{Present: text != "", Text: text}, nil
 }
 
-func (gnomeProxy) Write(ctx context.Context, key string, next value) error {
+func (b gnomeProxy) Write(ctx context.Context, entry change, _ bool) error {
+	if err := verify(ctx, b, entry.Key, entry.Before); err != nil {
+		return err
+	}
+	key, next := entry.Key, entry.After
 	schema, name := gnomeKey(key)
 	if !next.Present {
 		_, err := linuxProxyCommand(ctx, "gsettings", "reset", schema, name)

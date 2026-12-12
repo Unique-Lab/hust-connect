@@ -7,12 +7,18 @@ package atrust
 
 import (
 	"bytes"
+	"context"
+	"crypto/tls"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"net"
+	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/Unique-Lab/hust-connect/internal/core/atrust/auth"
 )
@@ -118,4 +124,102 @@ func TestRejectedIPFramePreservesSessionInvalid(t *testing.T) {
 	if !errors.Is(err, auth.ErrSessionInvalid) {
 		t.Fatalf("readL3SessionReply = %v", err)
 	}
+}
+
+func TestInitialVIPFallback(t *testing.T) {
+	server := httptest.NewTLSServer(nil)
+	defer server.Close()
+	for _, tt := range []struct {
+		name, major string
+		invalid     bool
+		want        []string
+	}{
+		{"preferred first", "z", false, []string{"preferred:441", "first:441", "next:441"}},
+		{"missing preferred", "missing", false, []string{"first:441", "next:441"}},
+		{"invalid session", "z", true, []string{"preferred:441"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			nodes := nodeSnapshot{major: tt.major, addresses: map[string]string{"z": "preferred:441", "a": "first:441", "b": "first:441", "c": "next:441"}}
+			var tried []string
+			dial := probeDialFunc(func(_ context.Context, _, addr string) (net.Conn, error) {
+				tried = append(tried, addr)
+				client, peer := net.Pipe()
+				go func() {
+					defer peer.Close()
+					conn := tls.Server(peer, server.TLS)
+					if _, err := conn.Read(make([]byte, 4096)); err != nil {
+						return
+					}
+					payload := []byte(`{"code":0}`)
+					if tt.invalid {
+						payload = []byte(`{"code":10000004}`)
+					}
+					reply, _ := appendSizedPayload([]byte{5, 0xd0, 0x53, 0}, payload)
+					if addr != "next:441" {
+						reply = append(reply, 5, 1, 0, 1)
+					} else {
+						reply = append(reply, 5, 0, 0, 1, 10, 0, 0, 1, 0, 0)
+					}
+					_, _ = conn.Write(reply)
+					_, _ = conn.Read(make([]byte, 1))
+				}()
+				return client, nil
+			})
+			vip, err := initialVIP(t.Context(), dial, &tls.Config{InsecureSkipVerify: true}, nodes, "sid")
+			if !slices.Equal(tried, tt.want) || (tt.invalid && !errors.Is(err, auth.ErrSessionInvalid)) || (!tt.invalid && (err != nil || vip.String() != "10.0.0.1")) {
+				t.Fatalf("tried %v, VIP %v, err %v", tried, vip, err)
+			}
+		})
+	}
+}
+
+func TestInitialVIPSharedDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		calls := 0
+		dial := probeDialFunc(func(ctx context.Context, _, addr string) (net.Conn, error) {
+			calls++
+			select {
+			case <-time.After(6 * time.Second):
+				return nil, net.ErrClosed
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		})
+		nodes := nodeSnapshot{addresses: map[string]string{"a": "a:441", "b": "b:441", "c": "c:441"}}
+		_, err := initialVIP(t.Context(), dial, nil, nodes, "sid")
+		if !errors.Is(err, context.DeadlineExceeded) || calls != 2 || time.Since(start) != 10*time.Second {
+			t.Fatalf("calls=%d elapsed=%v err=%v", calls, time.Since(start), err)
+		}
+	})
+}
+
+func TestInitialVIPDeadlineIncludesTLSClose(t *testing.T) {
+	server := httptest.NewTLSServer(nil)
+	defer server.Close()
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		done := make(chan struct{})
+		defer close(done)
+		start := time.Now()
+		dial := probeDialFunc(func(context.Context, string, string) (net.Conn, error) {
+			client, peer := net.Pipe()
+			go func() {
+				defer peer.Close()
+				conn := tls.Server(peer, server.TLS)
+				if _, err := conn.Read(make([]byte, 4096)); err != nil {
+					return
+				}
+				// Ignore the client's close notification.
+				<-done
+			}()
+			return client, nil
+		})
+		nodes := nodeSnapshot{addresses: map[string]string{"a": "a:441"}}
+		_, err := initialVIP(ctx, dial, &tls.Config{InsecureSkipVerify: true}, nodes, "sid")
+		if err == nil || time.Since(start) != time.Second {
+			t.Fatalf("elapsed %v err %v", time.Since(start), err)
+		}
+	})
 }

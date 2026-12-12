@@ -4,6 +4,8 @@
 package systemproxy
 
 import (
+	"errors"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -53,5 +55,44 @@ func TestWindowsProxyPolicyChecksOnlyActiveRestrictions(t *testing.T) {
 				t.Fatalf("expected a restriction for %s, got %v", test.blocked, err)
 			}
 		})
+	}
+}
+
+func TestWindowsProxyScopeAndLock(t *testing.T) {
+	first, err := proxyPaths()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("LOCALAPPDATA", t.TempDir())
+	second, err := proxyPaths()
+	if err != nil || first.current != second.current || first.legacy == second.legacy {
+		t.Fatalf("unexpected proxy scope: %v", err)
+	}
+	// Exercise LockFileEx and the production WinINet transaction without writing LAN settings.
+	dir := t.TempDir()
+	paths := journalPaths{current: filepath.Join(dir, "proxy.json"), legacy: filepath.Join(dir, "old.json")}
+	b := &rasWinINET{}
+	b.values = map[string]value{windowsKey: snapshotWinINET(winOptions{Flags: 1})}
+	owner, err := paths.claim(t.Context(), windowsBackend{b}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer owner.Close()
+	paths.legacy = filepath.Join(dir, "other.json")
+	if other, err := paths.claim(t.Context(), windowsBackend{b}, false); !errors.Is(err, ErrActive) {
+		if other != nil {
+			other.Close()
+		}
+		t.Fatalf("second claim: %v", err)
+	}
+	if err := owner.Close(); err != nil {
+		t.Fatal(err)
+	}
+	next, err := paths.claim(t.Context(), windowsBackend{b}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := next.Close(); err != nil {
+		t.Fatal(err)
 	}
 }

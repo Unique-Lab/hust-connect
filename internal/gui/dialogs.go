@@ -7,6 +7,7 @@ package gui
 import (
 	"context"
 	"image"
+	"slices"
 	"strings"
 
 	"fyne.io/fyne/v2"
@@ -15,7 +16,15 @@ import (
 	"fyne.io/fyne/v2/dialog"
 	"fyne.io/fyne/v2/widget"
 	"github.com/Unique-Lab/hust-connect/internal/controller"
+	"github.com/Unique-Lab/hust-connect/internal/platform"
 )
+
+func desktopModes() []controller.Mode {
+	if platform.Supported {
+		return []controller.Mode{controller.ModeManual, controller.ModeSystemProxy, controller.ModeTUN}
+	}
+	return []controller.Mode{controller.ModeManual, controller.ModeSystemProxy}
+}
 
 func (ui *sessionWindow) showSettings() {
 	if ui.closeSettings != nil {
@@ -33,11 +42,20 @@ func (ui *sessionWindow) showSettings() {
 	path.SetText(prefs.String(browserKey))
 	modeHelp := widget.NewLabel("")
 	modeHelp.Wrapping = fyne.TextWrapWord
-	modes := []string{manualMode, systemProxyMode}
-	if controller.DesktopTUNAvailable {
-		modes = append(modes, tunMode)
+	modes := desktopModes()
+	labels := make([]string, len(modes))
+	for i, mode := range modes {
+		labels[i] = networkModeLabel(mode)
 	}
-	network := widget.NewSelect(modes, func(selection string) {
+	socksAddr, httpAddr := widget.NewLabel(""), widget.NewLabel("")
+	network := widget.NewSelect(labels, func(selection string) {
+		if selection == tunMode {
+			socksAddr.SetText("Off")
+			httpAddr.SetText("Off")
+		} else {
+			socksAddr.SetText(controller.DefaultSOCKSAddr)
+			httpAddr.SetText(controller.DefaultHTTPAddr)
+		}
 		switch selection {
 		case systemProxyMode:
 			modeHelp.SetText("System proxy works only in apps that use the desktop's proxy settings.")
@@ -53,20 +71,19 @@ func (ui *sessionWindow) showSettings() {
 		widget.NewFormItem("Login method", login),
 		widget.NewFormItem("Browser", path),
 		widget.NewFormItem("Network mode", network),
-		widget.NewFormItem("SOCKS5 proxy", widget.NewLabel(controller.DefaultSOCKSAddr)),
-		widget.NewFormItem("HTTP proxy", widget.NewLabel(controller.DefaultHTTPAddr)),
+		widget.NewFormItem("SOCKS5 proxy", socksAddr),
+		widget.NewFormItem("HTTP proxy", httpAddr),
 	)
-	content := container.NewVBox(form, modeHelp)
-	if ui.stopping || session.Status != controller.Disconnected {
-		login.Disable()
-		path.Disable()
-		network.Disable()
-		settings := dialog.NewCustom("Settings", "Close", content, ui.window)
-		settings.Resize(fyne.NewSize(320, 280))
-		settings.Show()
-		return
+	if session.Status == controller.Connected && session.EffectiveMode != "" && session.EffectiveMode != session.Mode {
+		modeHelp.SetText("Requested " + networkModeLabel(session.Mode) + ". Using " + network.Selected + " for this session.")
 	}
-	settings := dialog.NewCustomConfirm("Settings", "Save", "Cancel", content, func(save bool) {
+	verification := "Not verified"
+	if ui.tunnelServerName != "" {
+		verification = "Required"
+	}
+	form.Append("Tunnel TLS", widget.NewLabel(verification))
+	content := container.NewVBox(form, modeHelp)
+	saveSettings := func(save bool) {
 		if !save || ui.stopping || ui.quitting || ui.controller.State().Status != controller.Disconnected {
 			return
 		}
@@ -76,16 +93,18 @@ func (ui *sessionWindow) showSettings() {
 		}
 		prefs.SetString(loginKey, mode)
 		prefs.SetString(browserKey, strings.TrimSpace(path.Text))
-		networkMode := controller.ModeManual
-		switch network.Selected {
-		case systemProxyMode:
-			networkMode = controller.ModeSystemProxy
-		case tunMode:
-			networkMode = controller.ModeTUN
-		}
-		prefs.SetString(networkModeKey, string(networkMode))
+		prefs.SetString(networkModeKey, string(modes[network.SelectedIndex()]))
 		ui.render()
-	}, ui.window)
+	}
+	var settings dialog.Dialog
+	if ui.stopping || session.Status != controller.Disconnected {
+		login.Disable()
+		path.Disable()
+		network.Disable()
+		settings = dialog.NewCustom("Settings", "Close", content, ui.window)
+	} else {
+		settings = dialog.NewCustomConfirm("Settings", "Save", "Cancel", content, saveSettings, ui.window)
+	}
 	ui.closeSettings = settings.Hide
 	settings.SetOnClosed(func() { ui.closeSettings = nil })
 	settings.Resize(fyne.NewSize(320, 280))
@@ -93,13 +112,9 @@ func (ui *sessionWindow) showSettings() {
 }
 
 func (ui *sessionWindow) preferredNetworkMode() controller.Mode {
-	switch controller.Mode(ui.app.Preferences().String(networkModeKey)) {
-	case controller.ModeSystemProxy:
-		return controller.ModeSystemProxy
-	case controller.ModeTUN:
-		if controller.DesktopTUNAvailable {
-			return controller.ModeTUN
-		}
+	mode := controller.Mode(ui.app.Preferences().String(networkModeKey))
+	if slices.Contains(desktopModes(), mode) {
+		return mode
 	}
 	return controller.ModeManual
 }
@@ -107,6 +122,9 @@ func (ui *sessionWindow) preferredNetworkMode() controller.Mode {
 func (ui *sessionWindow) networkMode(session controller.Snapshot) controller.Mode {
 	if session.Status == controller.Disconnected {
 		return ui.preferredNetworkMode()
+	}
+	if session.EffectiveMode != "" {
+		return session.EffectiveMode
 	}
 	return session.Mode
 }
@@ -152,7 +170,7 @@ func (ui *sessionWindow) showQR(ctx context.Context, qr image.Image) (func(), er
 	}
 	var modal *dialog.CustomDialog
 	ui.dispatch(func() {
-		if ctx.Err() != nil || ui.ctx.Err() != nil || ui.stopping || ui.quitting {
+		if ctx.Err() != nil || ui.stopping || ui.quitting {
 			return
 		}
 		ui.window.Show()
@@ -168,7 +186,7 @@ func (ui *sessionWindow) showQR(ctx context.Context, qr image.Image) (func(), er
 	})
 	return func() {
 		ui.dispatch(func() {
-			if modal != nil && ui.ctx.Err() == nil {
+			if modal != nil {
 				modal.Hide()
 				modal = nil
 			}

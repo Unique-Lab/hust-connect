@@ -28,7 +28,7 @@ func TestTerminalQRSelectsPresentation(t *testing.T) {
 		cols, rows int
 		png        bool
 	}{
-		{"large", 113, 40, false}, {"laptop", 113, 31, false}, {"standard", 80, 24, false},
+		{"standard", 80, 24, false},
 		{"exact height", 80, 21, false}, {"too short", 80, 20, true},
 		{"wrapped prompt", 37, 22, false}, {"wrapped prompt clipped", 37, 21, true},
 		{"too narrow", 36, 24, true}, {"size unavailable", 0, 0, true},

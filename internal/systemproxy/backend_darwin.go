@@ -111,6 +111,7 @@ import (
 	"net/netip"
 	"os"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"unsafe"
@@ -119,9 +120,9 @@ import (
 const darwinKey = "macos-proxies"
 
 type darwinProxy struct {
-	service     string
-	applied     bool
-	checkActive bool
+	primary func() (string, error)
+	service string
+	applied bool
 }
 
 var darwinProxyKeys = []string{
@@ -131,11 +132,19 @@ var darwinProxyKeys = []string{
 }
 
 func platformBackend() (backend, error) {
+	// Recovery selects the saved service even when there is no primary.
+	return &darwinProxy{}, nil
+}
+
+func (b *darwinProxy) selectService() error {
 	service, err := darwinActiveService()
 	if err != nil {
-		return nil, err
+		return err
 	}
-	return &darwinProxy{service: service}, nil
+	b.service = service
+	// Recovery is complete. A new transaction needs no notification before its first commit.
+	b.applied = true
+	return nil
 }
 
 func darwinActiveService() (string, error) {
@@ -149,7 +158,12 @@ func darwinActiveService() (string, error) {
 
 const darwinBackendPrefix = "macos:"
 
-func (b *darwinProxy) ID() string { return darwinBackendPrefix + b.service }
+func (b *darwinProxy) ID() string {
+	if b.service == "" {
+		return ""
+	}
+	return darwinBackendPrefix + b.service
+}
 
 func (*darwinProxy) recoveryBackend(id string) backend {
 	service, ok := strings.CutPrefix(id, darwinBackendPrefix)
@@ -159,22 +173,15 @@ func (*darwinProxy) recoveryBackend(id string) backend {
 	return &darwinProxy{service: service}
 }
 
-func (b *darwinProxy) ValidateApply(ctx context.Context) error {
-	if err := b.checkActiveService(ctx); err != nil {
-		return err
-	}
-	b.checkActive = true
-	// Prepare already handled recovery. A failure before the first commit
-	// leaves nothing in this transaction for Notify to apply.
-	b.applied = true
-	return nil
-}
-
 func (b *darwinProxy) checkActiveService(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	active, err := darwinActiveService()
+	primary := b.primary
+	if primary == nil {
+		primary = darwinActiveService
+	}
+	active, err := primary()
 	if err != nil {
 		return err
 	}
@@ -184,14 +191,14 @@ func (b *darwinProxy) checkActiveService(ctx context.Context) error {
 	return nil
 }
 
-func (*darwinProxy) Plan(host, port string) []setting {
+func (*darwinProxy) Plan(host, port string) []change {
 	fields := map[string]string{
 		"HTTPEnable": "1", "HTTPProxy": host, "HTTPPort": port,
 		"HTTPSEnable": "1", "HTTPSProxy": host, "HTTPSPort": port,
 		"SOCKSEnable": "0", "ProxyAutoConfigEnable": "0", "ProxyAutoDiscoveryEnable": "0",
 	}
 	text, _ := json.Marshal(fields)
-	return []setting{{Key: darwinKey, Value: value{Present: true, Text: string(text)}}}
+	return []change{set(darwinKey, string(text))}
 }
 
 func (b *darwinProxy) Read(ctx context.Context, key string) (snapshot value, err error) {
@@ -205,29 +212,20 @@ func (b *darwinProxy) Read(ctx context.Context, key string) (snapshot value, err
 	return snapshot, err
 }
 
-func (b *darwinProxy) Write(ctx context.Context, key string, next value) error {
-	current, err := b.Read(ctx, key)
-	if err != nil {
-		return err
-	}
-	return b.CompareAndSwap(ctx, key, current, next)
-}
-
-func (b *darwinProxy) CompareAndSwap(ctx context.Context, key string, expected, next value) error {
-	checkActive := b.checkActive
-	b.checkActive = false
+func (b *darwinProxy) Write(ctx context.Context, entry change, installing bool) error {
+	key, next := entry.Key, entry.After
 	var fields map[string]string
 	if key != darwinKey || !next.Present || json.Unmarshal([]byte(next.Text), &fields) != nil || fields == nil {
 		return errors.New("invalid macOS proxy settings")
 	}
 	for key := range fields {
-		if !darwinManagedKey(key) {
+		if !slices.Contains(darwinProxyKeys, key) {
 			return errors.New("unknown macOS proxy setting")
 		}
 	}
 
 	return b.preferences(ctx, true, func(prefs C.SCPreferencesRef, protocol C.SCNetworkProtocolRef, dict C.CFDictionaryRef) error {
-		if checkActive {
+		if installing {
 			if err := b.checkActiveService(ctx); err != nil {
 				return err
 			}
@@ -236,7 +234,7 @@ func (b *darwinProxy) CompareAndSwap(ctx context.Context, key string, expected, 
 		if err != nil {
 			return err
 		}
-		if current != expected {
+		if current != entry.Before {
 			return ErrConflict
 		}
 		updated := C.CFDictionaryCreateMutableCopy(0, 0, dict)
@@ -268,7 +266,6 @@ func (b *darwinProxy) CompareAndSwap(ctx context.Context, key string, expected, 
 }
 
 func (b *darwinProxy) Notify(ctx context.Context) error {
-	b.checkActive = false
 	if b.applied {
 		return ctx.Err()
 	}
@@ -329,7 +326,7 @@ func (b *darwinProxy) preferences(ctx context.Context, writable bool, use func(C
 		defer C.CFRelease(C.CFTypeRef(protocol))
 	}
 	if dict == 0 {
-		return fmt.Errorf("%w: macOS network service has no enabled proxy configuration", ErrUnavailable)
+		return fmt.Errorf("%w: macOS network service %q is missing or has no enabled proxy configuration", ErrUnavailable, b.service)
 	}
 	return use(prefs, protocol, dict)
 }
@@ -398,15 +395,6 @@ func darwinSet(dict C.CFMutableDictionaryRef, name C.CFStringRef, key, text stri
 		return errors.New("create macOS proxy number")
 	}
 	return nil
-}
-
-func darwinManagedKey(key string) bool {
-	for _, managed := range darwinProxyKeys {
-		if key == managed {
-			return true
-		}
-	}
-	return false
 }
 
 func darwinHostKey(key string) bool { return key == "HTTPProxy" || key == "HTTPSProxy" }

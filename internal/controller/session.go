@@ -12,6 +12,11 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"os"
+	"path/filepath"
+	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/Unique-Lab/hust-connect/internal/core"
 	"github.com/Unique-Lab/hust-connect/internal/core/atrust"
@@ -21,13 +26,13 @@ import (
 	"github.com/Unique-Lab/hust-connect/internal/platform"
 	"github.com/Unique-Lab/hust-connect/internal/state"
 	"github.com/Unique-Lab/hust-connect/internal/systemproxy"
+	"github.com/Unique-Lab/hust-connect/internal/tun"
 )
 
 const (
-	DefaultGateway      = "vpn1.hust.edu.cn:443"
-	DefaultSOCKSAddr    = "127.0.0.1:1080"
-	DefaultHTTPAddr     = "127.0.0.1:1081"
-	DesktopTUNAvailable = platform.Supported
+	DefaultGateway   = "vpn1.hust.edu.cn:443"
+	DefaultSOCKSAddr = "127.0.0.1:1080"
+	DefaultHTTPAddr  = "127.0.0.1:1081"
 )
 
 type Options struct {
@@ -43,11 +48,9 @@ type Options struct {
 	TUN              *TUNConfig
 }
 
-// TUNConfig contains the device and underlay supplied by the platform.
-// Open can supply the device after the gateway's resource routes are known.
+// TUNConfig supplies an underlay and opens the packet device once the
+// gateway routes are known. A nil config selects the desktop platform.
 type TUNConfig struct {
-	Device         core.PacketDevice
-	Network        core.TUNOptions
 	Open           func(context.Context, []netip.Prefix) (core.PacketDevice, core.TUNOptions, error)
 	UnderlayDialer atrust.UnderlayDialer
 	PublicDNS      netip.AddrPort
@@ -62,49 +65,47 @@ const (
 )
 
 var (
-	ErrSystemProxyUnavailable = systemproxy.ErrUnavailable
-	ErrSystemProxyActive      = systemproxy.ErrActive
-	ErrSystemProxyConflict    = systemproxy.ErrConflict
-	ErrSystemProxyPrepare     = errors.New("could not prepare the system proxy")
-	ErrSystemProxyApply       = errors.New("could not enable the system proxy")
-	ErrSystemProxyRestore     = errors.New("could not restore the system proxy")
-	ErrProxyRecoveryBlocked   = systemproxy.ErrRecoveryBlocked
-	ErrDesktopTUN             = platform.ErrDesktopTUN
+	ErrSystemProxyPrepare = errors.New("could not prepare the system proxy")
+	ErrSystemProxyApply   = errors.New("could not enable the system proxy")
+	ErrSystemProxyRestore = errors.New("could not restore the system proxy")
 )
-
-func RecoverSystemProxy(ctx context.Context) error { return systemproxy.Recover(ctx) }
-
-func RecoverSystemProxyOnStartup(ctx context.Context) error { return systemproxy.RecoverOnStartup(ctx) }
 
 type proxyRestoreError struct{ err error }
 
 func (e *proxyRestoreError) Error() string   { return "restore system proxy: " + e.err.Error() }
 func (e *proxyRestoreError) Unwrap() []error { return []error{ErrSystemProxyRestore, e.err} }
 
-// SessionStatus is the actual ingress ready to serve and any nonfatal proxy
-// issue. The requested mode remains in Options and Snapshot.
-type SessionStatus struct {
-	EffectiveMode Mode
-	ProxyIssue    error
-}
-
-// Run serves one session synchronously until it ends or ctx is canceled.
-// In TUN mode it owns the supplied packet device.
-func Run(ctx context.Context, opts Options) error {
-	return RunWithStatus(ctx, opts, nil)
-}
-
-// RunWithStatus is Run with a notification when the effective connection mode
-// is ready, including a manual proxy fallback when system proxy setup fails.
-func RunWithStatus(ctx context.Context, opts Options, ready func(SessionStatus)) error {
-	if opts.Mode == ModeTUN {
-		return runTUN(ctx, opts, func() {
-			if ready != nil {
-				ready(SessionStatus{EffectiveMode: ModeTUN})
-			}
-		})
+// Only desktop handlers participate. Embedded packet-device sessions have
+// their own network owner and must not inspect the desktop proxy journal.
+func checkDesktopProxy(ctx context.Context, opts Options, recoverProxy func(context.Context) error) (warning, fatal error) {
+	login, desktop := opts.ChallengeHandler.(interface{ UsesSystemProxy() bool })
+	if !desktop || opts.Mode == ModeSystemProxy {
+		return nil, nil
 	}
-	return runProxySession(ctx, opts, ready,
+	if err := recoverProxy(ctx); err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		issue := fmt.Errorf("%w (retry with --recover-system-proxy from the desktop): %w", systemproxy.ErrRecoveryBlocked, err)
+		if login.UsesSystemProxy() {
+			return nil, issue
+		}
+		return issue, nil
+	}
+	return nil, nil
+}
+
+// Run publishes the connected snapshot once on readiness, then whenever
+// health changes. Calls to publish are serialized and finish before Run returns.
+func Run(ctx context.Context, opts Options, publish func(Snapshot)) error {
+	warning, err := checkDesktopProxy(ctx, opts, systemproxy.RecoverOnStartup)
+	if err != nil {
+		return err
+	}
+	if opts.Mode == ModeTUN {
+		return runTUN(ctx, opts, warning, publish)
+	}
+	return runProxySession(ctx, opts, warning, publish,
 		func(ctx context.Context) (proxyTransaction, error) { return systemproxy.Prepare(ctx) },
 		func(ctx context.Context, options core.Options) (proxyConnection, error) {
 			return core.Connect(ctx, options)
@@ -112,20 +113,25 @@ func RunWithStatus(ctx context.Context, opts Options, ready func(SessionStatus))
 }
 
 type proxyTransaction interface {
+	Check(context.Context) error
 	Apply(context.Context, netip.AddrPort) error
 	Rollback() error
 	Close() error
 }
 
 type proxyConnection interface {
+	Health() core.HealthSnapshot
 	DialContext(context.Context, string, string) (net.Conn, error)
 	Done() <-chan struct{}
 	Err() error
 	Close() error
 }
 
-func runProxySession(ctx context.Context, opts Options, ready func(SessionStatus), prepare func(context.Context) (proxyTransaction, error), connect func(context.Context, core.Options) (proxyConnection, error)) (runErr error) {
-	status := SessionStatus{EffectiveMode: ModeManual}
+func runProxySession(ctx context.Context, opts Options, warning error, publish func(Snapshot),
+	prepare func(context.Context) (proxyTransaction, error),
+	connect func(context.Context, core.Options) (proxyConnection, error),
+) (runErr error) {
+	status := Snapshot{Status: Connected, Mode: opts.Mode, EffectiveMode: ModeManual, ProxyIssue: warning}
 	var proxy proxyTransaction
 	var endpoint netip.AddrPort
 	if opts.Mode == ModeSystemProxy {
@@ -143,87 +149,107 @@ func runProxySession(ctx context.Context, opts Options, ready func(SessionStatus
 				return ctx.Err()
 			}
 			status.ProxyIssue = fmt.Errorf("%w: %w", ErrSystemProxyPrepare, err)
-			if errors.Is(err, ErrProxyRecoveryBlocked) {
+			if errors.Is(err, systemproxy.ErrRecoveryBlocked) {
 				return status.ProxyIssue
 			}
 			proxy = nil
 		}
-		defer func() {
-			if proxy == nil {
-				return
-			}
-			if err := proxy.Close(); err != nil {
-				if ctx.Err() != nil && runErr == context.Canceled {
-					runErr = nil
-				}
-				runErr = errors.Join(runErr, &proxyRestoreError{err: err})
-			}
-		}()
 	} else if opts.Mode != "" && opts.Mode != ModeManual {
 		return fmt.Errorf("unsupported connection mode: %q", opts.Mode)
 	}
-	connection, err := connectionOptions(opts)
-	if err != nil {
-		return err
-	}
-	listeners, err := localproxy.Listen(opts.SOCKSAddr, opts.HTTPAddr)
-	if err != nil {
-		return err
-	}
-	defer listeners.Close()
+	// Stop can cancel login. After login the endpoints must remain available
+	// until the system proxy is restored, including on partial setup failure.
+	lifetime, cancelLifetime := context.WithCancel(context.WithoutCancel(ctx))
+	var workers sync.WaitGroup
+	var serveErr error
+	var listeners *localproxy.Listeners
+	var conn proxyConnection
+	defer func() {
+		if proxy != nil {
+			if err := proxy.Close(); err != nil {
+				runErr = errors.Join(runErr, &proxyRestoreError{err})
+			}
+		}
+		cancelLifetime()
+		workers.Wait()
+		if serveErr != nil {
+			runErr = errors.Join(runErr, serveErr)
+		}
+		if conn != nil {
+			conn.Close()
+		}
+		if listeners != nil {
+			listeners.Close()
+		}
+	}()
 
-	conn, err := connect(ctx, connection)
+	connection, err := connectionOptions(ctx, opts)
+	if err != nil {
+		return err
+	}
+	listeners, err = localproxy.Listen(opts.SOCKSAddr, opts.HTTPAddr)
+	if err != nil {
+		return err
+	}
+	stopLogin := context.AfterFunc(ctx, cancelLifetime)
+	connected, err := connect(lifetime, connection)
+	stopLogin()
 	if err != nil {
 		return fmt.Errorf("connect to aTrust gateway: %w", err)
 	}
-	defer conn.Close()
-
-	proxyCtx, cancelProxy := context.WithCancel(ctx)
-	defer cancelProxy()
-	go func() {
-		select {
-		case <-conn.Done():
-			cancelProxy()
-		case <-proxyCtx.Done():
-		}
-	}()
+	conn = connected
 	if err := conn.Err(); err != nil {
 		return err
 	}
-	if proxy != nil {
-		if err := proxy.Apply(proxyCtx, endpoint); err != nil {
-			status.ProxyIssue = fmt.Errorf("%w: %w", ErrSystemProxyApply, err)
-			if err := proxy.Rollback(); err != nil {
-				// Keep serving any local endpoint that still points here.
-				// Retain the journal and retry cleanup on session stop.
-				status.ProxyIssue = errors.Join(status.ProxyIssue, &proxyRestoreError{err: err})
-			} else {
-				if err := proxy.Close(); err != nil {
-					status.ProxyIssue = errors.Join(status.ProxyIssue, &proxyRestoreError{err: err})
-				}
-				proxy = nil
-			}
-		} else {
-			status.EffectiveMode = ModeSystemProxy
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	workers.Go(func() { serveErr = listeners.Serve(lifetime, conn.DialContext); cancel() })
+	workers.Go(func() {
+		select {
+		case <-conn.Done():
+			cancel()
+		case <-ctx.Done():
 		}
+	})
+	if proxy != nil {
+		proxy = status.applyProxy(ctx, proxy, endpoint)
 		if err := conn.Err(); err != nil {
 			return err
 		}
 	}
-	if err := proxyCtx.Err(); err != nil {
-		return err
-	}
-	if ready != nil {
-		ready(status)
-	}
-	if err := listeners.Serve(proxyCtx, conn.DialContext); err != nil {
-		return err
+	if ctx.Err() == nil {
+		publish(status)
+		status.observeProxy(ctx, conn, proxy, publish)
 	}
 	return conn.Err()
 }
 
-func connectionOptions(opts Options) (core.Options, error) {
-	clientData, err := state.Load(opts.StateFile)
+// Keep ownership after a failed rollback so shutdown can retry while
+// the local proxy is still serving. Otherwise release the lock now.
+func (status *Snapshot) applyProxy(ctx context.Context, proxy proxyTransaction, endpoint netip.AddrPort) proxyTransaction {
+	err := proxy.Apply(ctx, endpoint)
+	if err == nil {
+		status.EffectiveMode = ModeSystemProxy
+		return proxy
+	}
+	status.ProxyIssue = fmt.Errorf("%w: %w", ErrSystemProxyApply, err)
+	err = proxy.Rollback()
+	if err == nil {
+		err = proxy.Close()
+		proxy = nil
+	}
+	if err != nil {
+		status.ProxyIssue = errors.Join(status.ProxyIssue, &proxyRestoreError{err})
+	}
+	return proxy
+}
+
+func connectionOptions(ctx context.Context, opts Options) (core.Options, error) {
+	clientData, save, err := state.LoadSession(ctx, opts.StateFile)
 	if err != nil {
 		return core.Options{}, fmt.Errorf("load session state: %w", err)
 	}
@@ -234,15 +260,15 @@ func connectionOptions(opts Options) (core.Options, error) {
 		LoginMethod:      opts.LoginMethod,
 		ChallengeHandler: opts.ChallengeHandler,
 		ClientData:       clientData,
-		SaveClientData: func(data []byte) error {
-			return state.Save(opts.StateFile, data)
-		},
+		SaveClientData:   save,
 	}, nil
 }
 
-func runTUN(ctx context.Context, opts Options, ready func()) (runErr error) {
+func runTUN(ctx context.Context, opts Options, warning error, publish func(Snapshot)) error {
+	status := Snapshot{Status: Connected, Mode: ModeTUN, EffectiveMode: ModeTUN, ProxyIssue: warning}
 	config := opts.TUN
 	var desktop platform.Platform
+	var domainDir string
 	if config == nil {
 		var err error
 		desktop, err = platform.Prepare(ctx)
@@ -250,27 +276,24 @@ func runTUN(ctx context.Context, opts Options, ready func()) (runErr error) {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			return fmt.Errorf("%w: %w", ErrDesktopTUN, err)
+			return fmt.Errorf("%w: %w", platform.ErrDesktopTUN, err)
 		}
+		dir, err := os.UserConfigDir()
+		if err != nil {
+			return fmt.Errorf("%w: %w", platform.ErrDesktopTUN, err)
+		}
+		domainDir = filepath.Join(dir, "hust-connect")
 		config = &TUNConfig{UnderlayDialer: desktop.Dialer, PublicDNS: desktop.PublicDNS}
-	} else if config.Device == nil && config.Open == nil {
-		return errors.New("TUN mode requires a packet device")
+	} else if config.Open == nil {
+		return errors.New("TUN mode requires a device opener")
 	}
-	device := config.Device
-	defer func() {
-		if device != nil {
-			if err := device.Close(); err != nil {
-				runErr = errors.Join(runErr, fmt.Errorf("close TUN device: %w", err))
-			}
-		}
-	}()
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	if config.UnderlayDialer == nil || !config.PublicDNS.IsValid() {
 		return errors.New("TUN mode requires a bypass dialer and public DNS")
 	}
-	connection, err := connectionOptions(opts)
+	connection, err := connectionOptions(ctx, opts)
 	if err != nil {
 		return err
 	}
@@ -278,38 +301,82 @@ func runTUN(ctx context.Context, opts Options, ready func()) (runErr error) {
 	connection.PublicDNS = config.PublicDNS
 	conn, err := core.Connect(ctx, connection)
 	if err != nil {
-		if ctx.Err() != nil && errors.Is(err, context.Canceled) {
+		if ctx.Err() != nil && IsOnlyCanceled(err) {
 			return context.Canceled
 		}
 		return fmt.Errorf("connect to aTrust gateway: %w", err)
 	}
 	defer conn.Close()
-	network := config.Network
-	if device == nil {
-		prefixes, domains := conn.TUNCapture()
-		if config.Open != nil {
-			device, network, err = config.Open(ctx, prefixes)
-			if err != nil {
-				return err
-			}
-		} else {
-			var attachment platform.Attachment
-			attachment, err = desktop.Open(ctx, prefixes, domains)
-			if err == nil {
-				device = desktopPacketDevice{ReadWriteCloser: attachment.Packets, mtu: attachment.MTU}
-				network = core.TUNOptions{DNS: attachment.DNS, DomainPrefix: attachment.DomainPrefix}
-			}
-		}
+	prefixes, domains := conn.TUNCapture()
+	if opts.TUN != nil {
+		device, network, err := config.Open(ctx, prefixes)
 		if err != nil {
-			if err == context.Canceled || err == context.DeadlineExceeded {
-				return err
+			if device != nil {
+				return errors.Join(err, core.CloseTUNDevice(device))
 			}
-			return fmt.Errorf("%w: %w", ErrDesktopTUN, err)
+			return err
+		}
+		return conn.RunTUN(ctx, device, network, func() { publish(status) })
+	}
+
+	if err := desktop.Check(ctx); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return fmt.Errorf("%w: %w", platform.ErrDesktopTUN, err)
+	}
+	attachment, err := desktop.Open(ctx, prefixes, domains)
+	if err != nil {
+		return desktopOpenError(err)
+	}
+	ownedDevice := desktopPacketDevice{ReadWriteCloser: attachment.Packets, mtu: attachment.MTU}
+	network := core.TUNOptions{DNS: attachment.DNS, DomainPrefix: attachment.DomainPrefix, DomainStateDir: domainDir}
+	var full, writeFailed atomic.Bool
+	network.OnDomainError = func(err error) {
+		if errors.Is(err, tun.ErrDomainCapacity) {
+			full.Store(true)
+		} else {
+			writeFailed.Store(true)
 		}
 	}
-	ownedDevice := device
-	device = nil
-	return conn.RunTUN(ctx, ownedDevice, network, ready)
+	return status.runMonitoredTUN(ctx, desktop.Check, func() Health {
+		h := Health{HealthSnapshot: conn.Health()}
+		h.DomainFull = full.Load()
+		h.DomainWriteFailed = writeFailed.Load()
+		return h
+	}, publish, func(ctx context.Context, ready func()) error { return conn.RunTUN(ctx, ownedDevice, network, ready) })
+}
+
+func desktopOpenError(err error) error {
+	if errors.Is(err, platform.ErrTUNCleanup) {
+		return &core.TUNCloseError{Err: err}
+	}
+	if IsOnlyCanceled(err) || err == context.DeadlineExceeded {
+		return err
+	}
+	return fmt.Errorf("%w: %w", platform.ErrDesktopTUN, err)
+}
+
+// A bound dialer cannot be retargeted safely. End this attachment and let
+// the next explicit Connect rebuild policy, routes, DNS and the dialer.
+func (status Snapshot) runMonitoredTUN(ctx context.Context, check func(context.Context) error,
+	sample func() Health, publish func(Snapshot), run func(context.Context, func()) error,
+) error {
+	ctx, cancel := context.WithCancelCause(ctx)
+	var monitor sync.WaitGroup
+	defer monitor.Wait()
+	defer cancel(nil)
+	return run(ctx, func() {
+		publish(status)
+		monitor.Go(func() {
+			status.observe(ctx, 10*time.Second, func(ctx context.Context) Health {
+				if err := check(ctx); err != nil && ctx.Err() == nil {
+					cancel(fmt.Errorf("%w: %w: %w", platform.ErrDesktopTUN, platform.ErrTUNUplink, err))
+				}
+				return sample()
+			}, publish)
+		})
+	})
 }
 
 type desktopPacketDevice struct {

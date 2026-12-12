@@ -41,10 +41,16 @@ func (h *handler) qrOAuth2(ctx context.Context, challenge authchallenge.External
 	if err != nil {
 		return authchallenge.ExternalLoginResponse{}, errors.New("could not initialize the HUST QR login session")
 	}
+	// Before authentication the local proxy may already be listening
+	// but cannot serve requests. Keep all CAS exchanges direct.
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.Proxy = nil
+	defer transport.CloseIdleConnections()
 	session := &hustQRSession{
 		client: &http.Client{
-			Jar:     jar,
-			Timeout: 12 * time.Second,
+			Transport: transport,
+			Jar:       jar,
+			Timeout:   12 * time.Second,
 			CheckRedirect: func(*http.Request, []*http.Request) error {
 				return http.ErrUseLastResponse
 			},

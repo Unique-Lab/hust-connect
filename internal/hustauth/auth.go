@@ -11,19 +11,12 @@ import (
 	"fmt"
 	"image"
 	"io"
-	"os"
 	"time"
 
-	"github.com/Unique-Lab/hust-connect/internal/core/atrust/auth"
 	"github.com/Unique-Lab/hust-connect/internal/core/authchallenge"
-	"github.com/Unique-Lab/hust-connect/internal/hustauth/caslogin"
 	"github.com/Unique-Lab/hust-connect/internal/hustauth/qrdisplay"
 	"github.com/boombuler/barcode"
 )
-
-const DefaultDomain = caslogin.DefaultDomain
-
-func LoginMethod(domain string) auth.LoginMethod { return caslogin.LoginMethod(domain) }
 
 type handler struct {
 	authchallenge.UnsupportedHandler
@@ -31,75 +24,72 @@ type handler struct {
 	timeout           time.Duration
 	output            io.Writer
 	browserExecutable string
-	presentQR         func(context.Context, barcode.Barcode) (func(), error)
+	showQR            func(context.Context, image.Image) (func(), error)
 }
+
+func automaticLogin(desktop func() bool, browser func() string) string {
+	if desktop() && browser() != "" {
+		return "browser"
+	}
+	return "qr"
+}
+
+// UsesSystemProxy reports the resolved desktop login path, including auto mode.
+func (h *handler) UsesSystemProxy() bool { return h.mode != "qr" }
 
 // NewHandler uses a mode-specific timeout when timeout is zero.
 func NewHandler(mode string, timeout time.Duration, output io.Writer) (authchallenge.Handler, error) {
 	if mode == "auto" {
-		mode = "qr"
-		if os.Getenv("DISPLAY") != "" || os.Getenv("WAYLAND_DISPLAY") != "" {
-			mode = "browser"
-		}
-	}
-	if mode != "browser" && mode != "qr" {
-		return nil, fmt.Errorf("invalid login mode %q; choose auto, browser, or qr", mode)
-	}
-	h, err := newHandler(mode, timeout)
-	if err != nil {
-		return nil, err
+		mode = automaticLogin(desktopAvailable, findOAuth2Browser)
 	}
 	if output == nil {
 		output = io.Discard
 	}
-	h.output = output
-	h.presentQR = func(ctx context.Context, code barcode.Barcode) (func(), error) {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		return qrdisplay.PresentTerminal(output, code)
-	}
-	return h, nil
+	return newHandler(&handler{mode: mode, timeout: timeout, output: output})
 }
 
 // NewDesktopHandler creates an explicit browser or QR login handler. A QR
 // presenter runs on the authentication goroutine and can return a function
 // to dismiss its image when that challenge ends.
 func NewDesktopHandler(mode string, timeout time.Duration, browserExecutable string, presentQR func(context.Context, image.Image) (func(), error)) (authchallenge.Handler, error) {
-	if mode != "browser" && mode != "qr" {
-		return nil, fmt.Errorf("invalid login mode %q; choose browser or qr", mode)
+	return newHandler(&handler{mode: mode, timeout: timeout, browserExecutable: browserExecutable, showQR: presentQR})
+}
+
+func newHandler(h *handler) (authchallenge.Handler, error) {
+	if h.mode != "browser" && h.mode != "qr" {
+		choices := "browser or qr"
+		if h.output != nil {
+			choices = "auto, browser, or qr"
+		}
+		return nil, fmt.Errorf("invalid login mode %q; choose %s", h.mode, choices)
 	}
-	h, err := newHandler(mode, timeout)
-	if err != nil {
-		return nil, err
+	if h.timeout < 0 {
+		return nil, errors.New("login timeout must be non-negative")
 	}
-	if mode == "qr" && presentQR == nil {
+	if h.mode == "qr" && h.output == nil && h.showQR == nil {
 		return nil, errors.New("QR login requires an image presenter")
 	}
-	h.browserExecutable = browserExecutable
-	if presentQR != nil {
-		h.presentQR = func(ctx context.Context, code barcode.Barcode) (func(), error) {
-			img, err := qrdisplay.Render(code)
-			if err != nil {
-				return nil, err
-			}
-			return presentQR(ctx, img)
+	if h.timeout == 0 {
+		h.timeout = 10 * time.Minute
+		if h.mode == "qr" {
+			h.timeout = 3 * time.Minute
 		}
 	}
 	return h, nil
 }
 
-func newHandler(mode string, timeout time.Duration) (*handler, error) {
-	if timeout < 0 {
-		return nil, errors.New("login timeout must be non-negative")
+func (h *handler) presentQR(ctx context.Context, code barcode.Barcode) (func(), error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
-	if timeout == 0 {
-		timeout = 10 * time.Minute
-		if mode == "qr" {
-			timeout = 3 * time.Minute
-		}
+	if h.output != nil {
+		return qrdisplay.PresentTerminal(h.output, code)
 	}
-	return &handler{mode: mode, timeout: timeout}, nil
+	img, err := qrdisplay.Render(code)
+	if err != nil {
+		return nil, err
+	}
+	return h.showQR(ctx, img)
 }
 
 func (h *handler) HandleExternalLogin(challenge authchallenge.ExternalLoginChallenge) (authchallenge.ExternalLoginResponse, error) {

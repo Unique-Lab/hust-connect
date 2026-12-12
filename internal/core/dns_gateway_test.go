@@ -4,10 +4,9 @@ package core
 
 import (
 	"context"
-	"encoding/binary"
 	"errors"
-	"io"
 	"net"
+	"net/netip"
 	"slices"
 	"strings"
 	"sync"
@@ -22,7 +21,7 @@ type dnsTestStack struct {
 	unreachable string
 }
 
-func (s *dnsTestStack) dial(ctx context.Context, ip net.IP, port int, route Route) (net.Conn, error) {
+func (s *dnsTestStack) dial(ctx context.Context, ip netip.Addr, port int, route Route) (net.Conn, error) {
 	s.mu.Lock()
 	s.routes = append(s.routes, route)
 	s.mu.Unlock()
@@ -33,69 +32,30 @@ func (s *dnsTestStack) dial(ctx context.Context, ip net.IP, port int, route Rout
 		<-ctx.Done()
 		return nil, ctx.Err()
 	}
-	conn, server := net.Pipe()
-	go func() {
-		defer server.Close()
-		// A stream connection uses DNS-over-TCP framing even for the UDP lookup.
-		var size [2]byte
-		if _, err := io.ReadFull(server, size[:]); err != nil {
-			return
-		}
-		query := make([]byte, binary.BigEndian.Uint16(size[:]))
-		if _, err := io.ReadFull(server, query); err != nil {
-			return
-		}
-		if len(query) < 17 {
-			return
-		}
-		end := 12
-		for end < len(query) && query[end] != 0 {
-			end += 1 + int(query[end])
-		}
-		end += 5
-		if end > len(query) {
-			return
-		}
-		reply := append([]byte(nil), query[:end]...)
-		reply[2], reply[3] = 0x81, 0x80
-		binary.BigEndian.PutUint16(reply[10:12], 0)
-		if !s.noRecords {
-			binary.BigEndian.PutUint16(reply[6:8], 2)
-			for _, last := range []byte{7, 8} {
-				reply = append(reply, 0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, last)
-			}
-		}
-		binary.BigEndian.PutUint16(size[:], uint16(len(reply)))
-		_, _ = server.Write(append(size[:], reply...))
-	}()
-	return conn, nil
-}
-func (s *dnsTestStack) DialUDP(ctx context.Context, a *net.UDPAddr, r Route) (net.Conn, error) {
-	return s.dial(ctx, a.IP, a.Port, r)
-}
-func (s *dnsTestStack) DialL3TCP(ctx context.Context, a *net.TCPAddr, r Route) (net.Conn, error) {
-	return s.dial(ctx, a.IP, a.Port, r)
+	if s.noRecords {
+		return testDNSAnswers(), nil
+	}
+	return testDNSAnswers(netip.MustParseAddr("192.0.2.7"), netip.MustParseAddr("192.0.2.8")), nil
 }
 
-func (s *dnsTestStack) DialTCPTunnel(ctx context.Context, a *net.TCPAddr, r Route) (net.Conn, error) {
-	return s.dial(ctx, a.IP, a.Port, r)
+func (s *dnsTestStack) dialVPN(ctx context.Context, _ string, dest netip.AddrPort, d routeDecision) (net.Conn, error) {
+	return s.dial(ctx, dest.Addr(), int(dest.Port()), d.resource)
 }
 
 func TestGatewayDNSFailoverAndCachedAddressSet(t *testing.T) {
 	stack := &dnsTestStack{unreachable: "192.0.2.53"}
 	servers := []string{"192.0.2.53", "192.0.2.54"}
-	var ipRules []IPResource
+	var ipRules IPIndex
 	for _, server := range servers {
-		ip := net.ParseIP(server)
-		ipRules = append(ipRules, IPResource{AppID: server, IPMin: ip, IPMax: ip, Protocol: "all", PortMin: 53, PortMax: 53})
+		ipRules = append(ipRules, dnsResource(server, "all"))
 	}
-	r := newRouter(stack, servers, DomainResources{"resource.example": {{AppID: "vpn", Protocol: "tcp", PortMin: 443, PortMax: 443}}}, NewIPIndex(ipRules))
+	r := newRouter(stack, servers, DomainResources{"resource.example": {{policyRule: policyRule{AppID: "vpn", Protocol: "tcp", PortMin: 443, PortMax: 443}}}}, buildIPIndex(ipRules))
 	defer r.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), gatewayDNSFailoverDelay+2*time.Second)
 	defer cancel()
 	for range 2 {
 		ips, route, err := r.resolve(ctx, "resource.example", "tcp", 443)
-		if err != nil || route.AppID != "vpn" || len(ips) != 2 || !ips[0].Equal(net.ParseIP("192.0.2.7")) || !ips[1].Equal(net.ParseIP("192.0.2.8")) {
+		if err != nil || route.AppID != "vpn" || len(ips) != 2 || ips[0] != netip.MustParseAddr("192.0.2.7") || ips[1] != netip.MustParseAddr("192.0.2.8") {
 			t.Fatalf("result = %v, %+v, %v", ips, route, err)
 		}
 	}
@@ -132,23 +92,21 @@ func TestSplitDNSSelection(t *testing.T) {
 	} {
 		t.Run(tc.host, func(t *testing.T) {
 			stack, system := &dnsTestStack{}, &dnsTestStack{}
-			dynamic := DomainResource{AppID: "domain", Protocol: "tcp", PortMin: 80, PortMax: 80}
-			static := dynamic
-			static.Addresses = []net.IP{net.ParseIP("192.0.2.10")}
+			base := policyRule{AppID: "domain", Protocol: "tcp", PortMin: 80, PortMax: 80}
 			resources := DomainResources{
-				"dynamic.hust.edu.cn": {dynamic},
-				"static.hust.edu.cn":  {static},
-				"site.example":        {dynamic},
+				"dynamic.hust.edu.cn": {{policyRule: base}},
+				"static.hust.edu.cn":  {{policyRule: base, Addresses: []netip.Addr{netip.MustParseAddr("192.0.2.10")}}},
+				"site.example":        {{policyRule: base}},
 			}
-			router := newRouter(stack, []string{"192.0.2.53"}, resources, NewIPIndex([]IPResource{
+			router := newRouter(stack, []string{"192.0.2.53"}, resources, buildIPIndex(IPIndex{
 				dnsResource("202.114.0.131", "udp"), dnsResource("192.0.2.53", "udp"),
 			}))
 			defer router.Close()
 			router.system = &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, _, _ string) (net.Conn, error) {
-				return system.dial(ctx, net.ParseIP("192.0.2.1"), 53, Route{AppID: "192.0.2.1"})
+				return system.dial(ctx, netip.MustParseAddr("192.0.2.1"), 53, Route{policyRule: policyRule{AppID: "192.0.2.1"}})
 			}}
-			ips, route, err := router.resolve(context.Background(), tc.host, "tcp", 80)
-			if err != nil || !firstOrNil(ips).Equal(net.ParseIP(tc.wantIP)) ||
+			ips, route, err := router.resolve(context.Background(), NormalizeHostname(tc.host), "tcp", 80)
+			if err != nil || len(ips) == 0 || ips[0] != netip.MustParseAddr(tc.wantIP) ||
 				(tc.app == "" && route != nil) || (tc.app != "" && (route == nil || route.AppID != tc.app)) {
 				t.Fatalf("result = %v, %+v, %v", ips, route, err)
 			}
@@ -169,14 +127,14 @@ func TestSplitDNSSelection(t *testing.T) {
 
 func TestCampusDNSFailoverToAuthorizedTCP(t *testing.T) {
 	stack := &dnsTestStack{unreachable: "202.114.0.131"}
-	router := newRouter(stack, nil, nil, NewIPIndex([]IPResource{
+	router := newRouter(stack, nil, nil, buildIPIndex(IPIndex{
 		dnsResource("202.114.0.131", "udp"), dnsResource("202.114.0.242", "tcp"),
 	}))
 	defer router.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), gatewayDNSFailoverDelay+2*time.Second)
 	defer cancel()
 	ips, route, err := router.resolve(ctx, "test.hust.edu.cn", "tcp", 80)
-	if err != nil || route != nil || !firstOrNil(ips).Equal(net.ParseIP("192.0.2.7")) {
+	if err != nil || route != nil || len(ips) == 0 || ips[0] != netip.MustParseAddr("192.0.2.7") {
 		t.Fatalf("result = %v, %+v, %v", ips, route, err)
 	}
 	stack.mu.Lock()
@@ -190,14 +148,14 @@ func TestCampusDNSFailoverToAuthorizedTCP(t *testing.T) {
 func TestCampusDNSFailureDoesNotFallBack(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
-		resources []IPResource
+		resources IPIndex
 		want      string
 	}{
 		{"unauthorized", nil, "no VPN authorization for 202.114.0.131:53/udp or 202.114.0.131:53/tcp"},
-		{"no records", []IPResource{dnsResource("202.114.0.131", "udp")}, "no such host"},
+		{"no records", IPIndex{dnsResource("202.114.0.131", "udp")}, "no such host"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			router := newRouter(&dnsTestStack{noRecords: true}, nil, nil, NewIPIndex(tc.resources))
+			router := newRouter(&dnsTestStack{noRecords: true}, nil, nil, buildIPIndex(tc.resources))
 			defer router.Close()
 			router.system = nil
 			ips, route, err := router.resolve(context.Background(), "missing.hust.edu.cn", "tcp", 80)
@@ -209,7 +167,7 @@ func TestCampusDNSFailureDoesNotFallBack(t *testing.T) {
 	}
 }
 
-func dnsResource(server, protocol string) IPResource {
-	ip := net.ParseIP(server)
-	return IPResource{AppID: server, IPMin: ip, IPMax: ip, Protocol: protocol, PortMin: 53, PortMax: 53}
+func dnsResource(server, protocol string) indexedResource {
+	ip := netip.MustParseAddr(server)
+	return testIPRange(ip, ip, policyRule{AppID: server, Protocol: protocol, PortMin: 53, PortMax: 53})
 }

@@ -25,5 +25,5 @@ func (c *L3Conn) selectL3Resource(meta packetMeta, protocol string, port int) (L
 	if c.lookupL3Route == nil {
 		return L3Route{}, false
 	}
-	return c.lookupL3Route(meta.dstIP[:], protocol, port)
+	return c.lookupL3Route(key.dst.Addr(), protocol, port)
 }

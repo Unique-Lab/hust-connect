@@ -6,9 +6,11 @@
 package core
 
 import (
-	"bytes"
+	"encoding/binary"
 	"fmt"
-	"net"
+	stdlog "log"
+	"net/netip"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -16,12 +18,22 @@ import (
 	"github.com/Unique-Lab/hust-connect/internal/core/log"
 )
 
+// policySnapshot is built before the connection is published. The router and
+// TUN capture use the same policy for the attachment's lifetime. SID refreshes
+// are independent of this generation.
+type policySnapshot struct {
+	generation uint64
+	ip         IPIndex
+	domain     DomainIndex
+	dnsServers []string
+}
+
 type resourceRules struct {
-	ipResources     []IPResource
+	ipResources     IPIndex
 	domainResources DomainResources
 }
 
-func parsePolicyResource(clientResource *atrust.ClientResource) (*IPIndex, DomainResources) {
+func compileSessionPolicy(clientResource *atrust.ClientResource) (policySnapshot, error) {
 	generation := clientResource.Generation
 	trace := log.RouteDebugEnabled()
 	c := resourceRules{domainResources: make(DomainResources)}
@@ -37,20 +49,16 @@ func parsePolicyResource(clientResource *atrust.ClientResource) (*IPIndex, Domai
 		log.RouteDebugf("stage=policy_received generation=%d raw_apps=%d raw_addresses=%d", generation, apps, addresses)
 	}
 
-	var outcomes map[string]int
-	if trace {
-		outcomes = make(map[string]int)
-	}
+	outcomes := make(map[string]int)
 	appIndex, order := 0, 0
 	accepted, failed, filtered := 0, 0, 0
-	domainRules := 0
 	for _, group := range appInfo {
 		for _, app := range group.Apps {
 			appIndex++
 			if app.AccessModel != "L3VPN" {
+				filtered += len(app.AddressList)
+				outcomes["unsupported_access_model"] += len(app.AddressList)
 				if trace {
-					filtered += len(app.AddressList)
-					outcomes["unsupported_access_model"] += len(app.AddressList)
 					log.RouteDebugf("stage=policy_app generation=%d app_index=%d app=%s status=filtered reason=unsupported_access_model addresses=%d",
 						generation, appIndex, log.RouteTag(app.ID), len(app.AddressList))
 				}
@@ -66,17 +74,11 @@ func parsePolicyResource(clientResource *atrust.ClientResource) (*IPIndex, Domai
 				order++
 				source := resourceSource{generation: generation, appIndex: appIndex, addressIndex: addressIndex + 1, order: order}
 				kind, reason := c.parseResourceAddress(app, address, source, trace)
-				if !trace {
-					continue
-				}
 				status := "filtered"
 				switch reason {
 				case "":
 					accepted++
 					outcomes[kind]++
-					if kind == "domain" || kind == "wildcard_domain" {
-						domainRules++
-					}
 					continue
 				case "invalid_port", "invalid_port_range", "invalid_ip_range":
 					failed++
@@ -85,6 +87,9 @@ func parsePolicyResource(clientResource *atrust.ClientResource) (*IPIndex, Domai
 					filtered++
 				}
 				outcomes[reason]++
+				if !trace {
+					continue
+				}
 				log.RouteDebugf("stage=policy_address generation=%d app_index=%d address_index=%d status=%s reason=%s target=%s",
 					generation, appIndex, source.addressIndex, status, reason, log.RouteTag(address.Host))
 			}
@@ -92,10 +97,30 @@ func parsePolicyResource(clientResource *atrust.ClientResource) (*IPIndex, Domai
 	}
 
 	if trace {
-		log.RouteDebugf("stage=policy_parse generation=%d status=accepted addresses_accepted=%d addresses_failed=%d addresses_filtered=%d ip_rules=%d domain_rules=%d dns_servers=%d node_groups=%d outcomes=%v",
-			generation, accepted, failed, filtered, len(c.ipResources), domainRules, len(clientResource.DNSServers), clientResource.NodeGroupCount, outcomes)
+		status := "accepted"
+		if accepted == 0 && failed > 0 {
+			status = "failed"
+		}
+		log.RouteDebugf("stage=policy_parse generation=%d status=%s addresses_accepted=%d addresses_failed=%d addresses_filtered=%d ip_rules=%d domain_rules=%d dns_servers=%d node_groups=%d outcomes=%v",
+			generation, status, accepted, failed, filtered, len(c.ipResources), outcomes["domain"]+outcomes["wildcard_domain"], len(clientResource.DNSServers), clientResource.NodeGroupCount, outcomes)
 	}
-	return NewIPIndex(c.ipResources), c.domainResources
+	counts := fmt.Sprintf("accepted=%d filtered=%d failed=%d outcomes=%v", accepted, filtered, failed, outcomes)
+	switch {
+	case accepted == 0 && failed > 0:
+		return policySnapshot{}, &atrust.SetupError{Stage: atrust.SetupResources, Err: fmt.Errorf("no usable VPN routes after policy parse failure (%s)", counts)}
+	case failed > 0:
+		stdlog.Printf("Partial VPN policy (%s). Unmatched traffic may connect directly.", counts)
+	case accepted == 0:
+		stdlog.Printf("No VPN routes (%s). Unmatched traffic may connect directly.", counts)
+	default:
+		stdlog.Printf("VPN policy (%s)", counts)
+	}
+	return policySnapshot{
+		generation: clientResource.Generation,
+		ip:         buildIPIndex(c.ipResources),
+		domain:     newDomainIndex(c.domainResources),
+		dnsServers: slices.Clone(clientResource.DNSServers),
+	}, nil
 }
 
 func resourceAddrPretend(value any) bool {
@@ -144,12 +169,12 @@ func (c *resourceRules) parseResourceAddress(app atrust.ResourceApp, address atr
 	if reason != "" {
 		return "", reason
 	}
-	rule := IPResource{
-		TraceID: source.id(), IPMin: ipMin, IPMax: ipMax, PortMin: portMin, PortMax: portMax,
+	rule := policyRule{
+		TraceID: source.id(), PortMin: portMin, PortMax: portMax,
 		Protocol: address.Protocol, AppID: app.ID, NodeGroupID: app.NodeGroupID, EnableTCPPrefL3: app.EnableTCPPrefL3,
 	}
-	if ipMin != nil {
-		c.ipResources = append(c.ipResources, rule)
+	if kind != "domain" {
+		c.ipResources = append(c.ipResources, indexedResource{policyRule: rule, start: ipMin, end: ipMax})
 		if trace {
 			log.RouteDebugf("stage=policy_rule generation=%d resource=%s kind=%s target=%s protocol=%s port_min=%d port_max=%d",
 				source.generation, rule.TraceID, kind, log.RouteTag(address.Host), rule.Protocol, rule.PortMin, rule.PortMax)
@@ -164,23 +189,20 @@ func (c *resourceRules) parseResourceAddress(app atrust.ResourceApp, address atr
 	if strings.HasPrefix(domain, ".") {
 		kind = "wildcard_domain"
 	}
-	domainRule := DomainResource{
-		TraceID: rule.TraceID, Order: source.order, PortMin: portMin, PortMax: portMax, Protocol: address.Protocol,
-		AppID: app.ID, NodeGroupID: app.NodeGroupID, EnableTCPPrefL3: app.EnableTCPPrefL3, AddrPretend: resourceAddrPretend(app.AddrPretend),
-	}
+	domainRule := &DomainResource{policyRule: rule, Order: source.order, AddrPretend: resourceAddrPretend(app.AddrPretend)}
 	ipv4, invalid := 0, 0
 	for index, text := range address.IP {
-		ip := net.ParseIP(text)
-		if ip == nil {
+		ip := resourceIP(text)
+		if !ip.IsValid() {
 			invalid++
 			continue
 		}
 		domainRule.Addresses = append(domainRule.Addresses, ip)
-		if ip := ip.To4(); ip != nil {
+		if ip.Is4() {
 			ipv4++
 			rule.TraceID = fmt.Sprintf("%s-ip%d", domainRule.TraceID, index+1)
-			rule.IPMin, rule.IPMax = ip, ip
-			c.ipResources = append(c.ipResources, rule)
+			v := binary.BigEndian.Uint32(ip.AsSlice())
+			c.ipResources = append(c.ipResources, indexedResource{policyRule: rule, start: v, end: v})
 			if trace {
 				log.RouteDebugf("stage=policy_rule generation=%d resource=%s source=%s kind=domain_ipv4 target=%s protocol=%s port_min=%d port_max=%d",
 					source.generation, rule.TraceID, domainRule.TraceID, log.RouteTag(ip.String()), rule.Protocol, rule.PortMin, rule.PortMax)
@@ -196,37 +218,46 @@ func (c *resourceRules) parseResourceAddress(app atrust.ResourceApp, address atr
 	return kind, ""
 }
 
-func classifyResourceHost(host string) (ipMin, ipMax net.IP, kind, reason string) {
-	if ip := net.ParseIP(host); ip != nil {
-		if ip.To4() == nil {
-			return nil, nil, "", "unsupported_ipv6"
-		}
-		return ip, ip, "ipv4", ""
+func resourceIP(text string) netip.Addr {
+	ip, err := netip.ParseAddr(text)
+	if err != nil || ip.Zone() != "" {
+		return netip.Addr{}
 	}
-	if _, ipNet, err := net.ParseCIDR(host); err == nil {
-		ip4 := ipNet.IP.To4()
-		if ip4 == nil {
-			return nil, nil, "", "unsupported_ipv6_cidr"
+	return ip.Unmap()
+}
+
+func classifyResourceHost(host string) (start, end uint32, kind, reason string) {
+	if ip := resourceIP(host); ip.IsValid() {
+		if !ip.Is4() {
+			return 0, 0, "", "unsupported_ipv6"
 		}
-		ipMax4 := make(net.IP, len(ip4))
-		for i := range ip4 {
-			ipMax4[i] = ip4[i] | ^ipNet.Mask[i]
-		}
-		return ip4.To16(), ipMax4.To16(), "ipv4_cidr", ""
+		v := binary.BigEndian.Uint32(ip.AsSlice())
+		return v, v, "ipv4", ""
 	}
-	if parts := strings.Split(host, "-"); len(parts) == 2 {
-		ipMin, ipMax := net.ParseIP(parts[0]), net.ParseIP(parts[1])
-		if ipMin != nil && ipMax != nil {
-			if ipMin.To4() == nil || ipMax.To4() == nil {
-				return nil, nil, "", "unsupported_ipv6_range"
+	if prefix, err := netip.ParsePrefix(host); err == nil {
+		ip := prefix.Masked().Addr().Unmap()
+		if !ip.Is4() {
+			return 0, 0, "", "unsupported_ipv6_cidr"
+		}
+		// Count host bits before unmapping so both IPv4 /24 and mapped /120 cover 256 addresses.
+		hostBits := prefix.Addr().BitLen() - prefix.Bits()
+		start = binary.BigEndian.Uint32(ip.AsSlice())
+		return start, start | (uint32(1)<<hostBits - 1), "ipv4_cidr", ""
+	}
+	if left, right, ok := strings.Cut(host, "-"); ok {
+		lo, hi := resourceIP(left), resourceIP(right)
+		if lo.IsValid() && hi.IsValid() {
+			if !lo.Is4() || !hi.Is4() {
+				return 0, 0, "", "unsupported_ipv6_range"
 			}
-			if bytes.Compare(ipMin.To4(), ipMax.To4()) > 0 {
-				return nil, nil, "", "invalid_ip_range"
+			start, end = binary.BigEndian.Uint32(lo.AsSlice()), binary.BigEndian.Uint32(hi.AsSlice())
+			if start > end {
+				return 0, 0, "", "invalid_ip_range"
 			}
-			return ipMin, ipMax, "ipv4_range", ""
+			return start, end, "ipv4_range", ""
 		}
 	}
-	return nil, nil, "domain", ""
+	return 0, 0, "domain", ""
 }
 
 func normalizePolicyDomain(domain string) string {
@@ -240,7 +271,7 @@ func normalizePolicyDomain(domain string) string {
 	return domain
 }
 
-func matchL3IPResource(index *IPIndex, destination net.IP, protocol string, port int) (atrust.L3Route, bool) {
-	resource, ok := index.match(destination, ipMatch{network: protocol, port: port, l3Only: true})
+func matchL3IPResource(index IPIndex, destination netip.Addr, protocol string, port int) (atrust.L3Route, bool) {
+	resource, ok := index.match(destination, selector{network: protocol, port: port, l3Only: true})
 	return atrust.L3Route{AppID: resource.AppID, NodeGroupID: resource.NodeGroupID}, ok
 }

@@ -5,18 +5,17 @@
 package core
 
 import (
-	"net"
 	"net/netip"
 	"slices"
 	"testing"
 )
 
 func TestTUNPrefixes(t *testing.T) {
-	index := NewIPIndex([]IPResource{
-		{IPMin: net.ParseIP("192.0.2.6"), IPMax: net.ParseIP("192.0.2.10"), Protocol: "tcp"},
-		{IPMin: net.ParseIP("192.0.2.4"), IPMax: net.ParseIP("192.0.2.7"), Protocol: "udp"},
-		{IPMin: net.ParseIP("192.0.2.11"), IPMax: net.ParseIP("192.0.2.11"), Protocol: "icmp"},
-		{IPMin: net.ParseIP("255.255.255.255"), IPMax: net.ParseIP("255.255.255.255"), Protocol: "all"},
+	index := buildIPIndex(IPIndex{
+		testIPRange(netip.MustParseAddr("192.0.2.6"), netip.MustParseAddr("192.0.2.10"), policyRule{Protocol: "tcp"}),
+		testIPRange(netip.MustParseAddr("192.0.2.4"), netip.MustParseAddr("192.0.2.7"), policyRule{Protocol: "udp"}),
+		testIPRange(netip.MustParseAddr("192.0.2.11"), netip.MustParseAddr("192.0.2.11"), policyRule{Protocol: "icmp"}),
+		testIPRange(netip.MustParseAddr("255.255.255.255"), netip.MustParseAddr("255.255.255.255"), policyRule{Protocol: "all"}),
 	})
 	want := []netip.Prefix{
 		netip.MustParsePrefix("192.0.2.4/30"),

@@ -10,6 +10,7 @@ import (
 	"errors"
 	"image"
 	"io"
+	"net"
 	"net/http"
 	"net/http/cookiejar"
 	"net/url"
@@ -17,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Unique-Lab/hust-connect/internal/core/authchallenge"
 	"github.com/Unique-Lab/hust-connect/internal/hustauth/caslogin"
 	"github.com/boombuler/barcode/qr"
 )
@@ -172,5 +174,30 @@ func TestHUSTQRWaitTimeout(t *testing.T) {
 	callback, err := session.waitForQR(ctx, nil, "mock-uuid")
 	if callback != "" || !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("timed out QR returned %q, %v", callback, err)
+	}
+}
+
+func TestQRBypassesLocalProxy(t *testing.T) {
+	original := http.DefaultTransport
+	defer func() { http.DefaultTransport = original }()
+	login := hustCASEndpoint + "/login?service=" + url.QueryEscape(hustCASEndpoint+"/oauth2.0/authorize?redirect_uri="+url.QueryEscape(hustVPNCallback))
+	for _, addr := range []string{"127.0.0.1:1081", "127.0.0.1:9080", "external.test:3128"} {
+		tr := original.(*http.Transport).Clone()
+		tr.Proxy = http.ProxyURL(&url.URL{Scheme: "http", Host: addr})
+		dialed := make(chan string, 1)
+		tr.DialContext = func(ctx context.Context, network, target string) (net.Conn, error) {
+			dialed <- target
+			return nil, errors.New("offline")
+		}
+		http.DefaultTransport = tr
+		_, err := new(handler).qrOAuth2(t.Context(), authchallenge.ExternalLoginChallenge{LoginURL: login, CallbackURL: hustVPNCallback})
+		select {
+		case target := <-dialed:
+			if target != "pass.hust.edu.cn:443" {
+				t.Fatalf("proxy %s: dialed %s", addr, target)
+			}
+		default:
+			t.Fatalf("no CAS dial: %v", err)
+		}
 	}
 }

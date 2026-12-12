@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"slices"
 	"strings"
 	"sync"
@@ -17,19 +18,21 @@ import (
 	"time"
 
 	"github.com/Unique-Lab/hust-connect/internal/core/log"
+	"github.com/Unique-Lab/hust-connect/internal/tun"
 )
 
 type Router struct {
-	stack  Stack
+	stack  vpnDialer
 	policy policySnapshot
 	direct func(context.Context, string, string) (net.Conn, error)
 
-	gateways     []gatewayDNS
-	campusDNS    []gatewayDNS
-	system       *net.Resolver
-	staticCursor sync.Map
+	gateways  []gatewayDNS
+	campusDNS []gatewayDNS
+	system    *net.Resolver
+	dnsFailed atomic.Bool
 
 	resolutionMu     sync.Mutex
+	resolutionTasks  sync.WaitGroup
 	resolutions      map[string]*sharedResolution
 	resolutionClosed bool
 	resolutionSweep  time.Time
@@ -41,36 +44,41 @@ type sharedResolution struct {
 	waiters int
 	// A nonzero expiry marks a completed result in the cache.
 	expiresAt time.Time
-	ips       []net.IP
+	ips       []netip.Addr
 	err       error
 }
 
-func (r *Router) resolve(ctx context.Context, host, network string, port int) ([]net.IP, *Route, error) {
-	host = NormalizeHostname(host)
+// resolve accepts a normalized hostname and returns read-only shared answers.
+func (r *Router) resolve(ctx context.Context, host, network string, port int) ([]netip.Addr, *DomainResource, error) {
 	rules := r.policy.domain.Match(host)
 	report, emit := traceCandidates(ctx, "domain", host)
-	rule, matched := SelectDomainTunnel(rules, network, port, report)
+	rule := SelectDomainTunnel(rules, network, port, report)
 	emit()
-	var route *Route
-	if matched {
-		selected := rule.Route(host)
-		route = &selected
-	}
-	ips, err := r.resolveHost(ctx, host, host, rule, matched)
-	return ips, route, err
+	ips, err := r.resolveHost(ctx, host, rule, false)
+	return ips, rule, err
 }
 
 // LookupTUNHost resolves before the client selects a transport or port. The
-// first domain rule supplies the DNS view. Each resulting flow matches again.
-func (r *Router) LookupTUNHost(ctx context.Context, host string) ([]net.IP, bool, error) {
+// synthetic reply only needs one usable IPv4. Never borrow that rule's
+// addresses or privileges when selecting the route for a subsequent flow.
+func (r *Router) LookupTUNHost(ctx context.Context, host string) ([]netip.Addr, bool, error) {
 	host = NormalizeHostname(host)
-	rules := r.policy.domain.Match(host)
-	var rule DomainResource
-	if len(rules) != 0 {
-		rule = rules[0]
+	var rule *DomainResource
+choose:
+	for _, candidate := range r.policy.domain.Match(host) {
+		// Prefer live DNS over a static IPv6-only rule if no static IPv4 exists.
+		if rule == nil || len(rule.Addresses) > 0 && len(candidate.Addresses) == 0 {
+			rule = candidate
+		}
+		for _, ip := range candidate.Addresses {
+			if ip.Is4() {
+				rule = candidate
+				break choose
+			}
+		}
 	}
-	ips, err := r.resolveHost(ctx, host, host+".", rule, len(rules) != 0)
-	return ips, len(rules) != 0, err
+	ips, err := r.resolveHost(ctx, host, rule, true)
+	return ips, rule != nil, err
 }
 
 func isCampusHost(host string) bool {
@@ -79,37 +87,38 @@ func isCampusHost(host string) bool {
 	})
 }
 
-func (r *Router) resolveHost(ctx context.Context, host, systemHost string, rule DomainResource, matched bool) (answers []net.IP, retErr error) {
+func (r *Router) resolveHost(ctx context.Context, host string, rule *DomainResource, forTUN bool) (answers []netip.Addr, retErr error) {
 	source := "static"
 	if log.RouteTraceEnabled(ctx) {
+		var id string
+		if rule != nil {
+			id = rule.TraceID
+		}
 		defer func() {
 			sourceTag := strings.ReplaceAll(source, " ", "_")
-			log.RouteTracef(ctx, "stage=resolve dns_source=%s host=%s resource=%s answers=%d result=%s", sourceTag, log.RouteTag(host), rule.TraceID, len(answers), dialResult(retErr))
+			log.RouteTracef(ctx, "stage=resolve dns_source=%s host=%s resource=%s answers=%d result=%s", sourceTag, log.RouteTag(host), id, len(answers), dialResult(retErr))
 		}()
 	}
-	if matched && len(rule.Addresses) != 0 {
-		// The cursor belongs to a policy rule, including for wildcard names.
-		counter, _ := r.staticCursor.LoadOrStore(rule.Order, &atomic.Uint64{})
-		offset := int((counter.(*atomic.Uint64).Add(1) - 1) % uint64(len(rule.Addresses)))
-		ips := make([]net.IP, 0, len(rule.Addresses))
-		ips = append(ips, rule.Addresses[offset:]...)
-		ips = append(ips, rule.Addresses[:offset]...)
-		return ips, nil
+	if rule != nil && len(rule.Addresses) != 0 {
+		return rule.Addresses, nil
 	}
 
 	var servers []gatewayDNS
 	switch {
 	case isCampusHost(host):
 		source, servers = "campus DNS", r.campusDNS
-	case matched:
+	case rule != nil:
 		source, servers = "gateway DNS", r.gateways
 	default:
 		source = "system DNS"
-		return r.system.LookupIP(ctx, "ip", systemHost)
+		if forTUN {
+			host += "."
+		}
+		return r.system.LookupNetIP(ctx, "ip", host)
 	}
 
 	// The DNS source for a hostname is fixed whenever it enters this cache.
-	ips, err := r.resolveCoordinated(ctx, host, func(ctx context.Context) ([]net.IP, error) {
+	ips, err := r.resolveCoordinated(ctx, host, func(ctx context.Context) ([]netip.Addr, error) {
 		if len(servers) == 0 {
 			return nil, fmt.Errorf("no %s server configured", source)
 		}
@@ -139,10 +148,10 @@ func (r *Router) resolveHost(ctx context.Context, host, systemHost string, rule 
 	if err != nil {
 		return nil, fmt.Errorf("resolve %s via %s: %w", host, source, err)
 	}
-	return slices.Clone(ips), nil
+	return ips, nil
 }
 
-func (r *Router) resolveCoordinated(ctx context.Context, host string, lookup func(context.Context) ([]net.IP, error)) ([]net.IP, error) {
+func (r *Router) resolveCoordinated(ctx context.Context, host string, lookup func(context.Context) ([]netip.Addr, error)) ([]netip.Addr, error) {
 	r.resolutionMu.Lock()
 	if r.resolutionClosed {
 		r.resolutionMu.Unlock()
@@ -164,7 +173,7 @@ func (r *Router) resolveCoordinated(ctx context.Context, host string, lookup fun
 			r.resolutions = make(map[string]*sharedResolution)
 		}
 		r.resolutions[host] = call
-		go r.runResolution(lookupCtx, host, call, lookup)
+		r.resolutionTasks.Go(func() { r.runResolution(lookupCtx, host, call, lookup) })
 	}
 	call.waiters++
 	r.resolutionMu.Unlock()
@@ -175,6 +184,10 @@ func (r *Router) resolveCoordinated(ctx context.Context, host string, lookup fun
 		if r.resolutions[host] == call && call.expiresAt.IsZero() {
 			call.waiters--
 			if call.waiters == 0 {
+				// The detached lookup cannot publish its result after removal.
+				if ctx.Err() == context.DeadlineExceeded {
+					r.dnsFailed.Store(true)
+				}
 				delete(r.resolutions, host)
 				call.cancel()
 			}
@@ -186,16 +199,21 @@ func (r *Router) resolveCoordinated(ctx context.Context, host string, lookup fun
 	}
 }
 
-func (r *Router) runResolution(ctx context.Context, host string, call *sharedResolution, lookup func(context.Context) ([]net.IP, error)) {
+func (r *Router) runResolution(ctx context.Context, host string, call *sharedResolution, lookup func(context.Context) ([]netip.Addr, error)) {
 	call.ips, call.err = lookup(ctx)
 	call.cancel()
 	r.resolutionMu.Lock()
 	defer r.resolutionMu.Unlock()
 	defer close(call.done)
 
+	if r.resolutionClosed {
+		call.ips, call.err = nil, net.ErrClosed
+		return
+	}
 	if r.resolutions[host] != call {
 		return
 	}
+	r.dnsFailed.Store(call.err != nil && !tun.IsNegativeAnswer(call.err))
 	if call.err != nil || len(call.ips) == 0 {
 		delete(r.resolutions, host)
 		return
@@ -213,9 +231,10 @@ func (r *Router) runResolution(ctx context.Context, host string, call *sharedRes
 	}
 }
 
+// Close seals admission before waiting. Even lookups detached by the
+// last waiter must finish before the router releases its dependencies.
 func (r *Router) Close() {
 	r.resolutionMu.Lock()
-	defer r.resolutionMu.Unlock()
 	r.resolutionClosed = true
 	for _, call := range r.resolutions {
 		if call.expiresAt.IsZero() {
@@ -223,4 +242,6 @@ func (r *Router) Close() {
 		}
 	}
 	clear(r.resolutions)
+	r.resolutionMu.Unlock()
+	r.resolutionTasks.Wait()
 }

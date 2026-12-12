@@ -19,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Unique-Lab/hust-connect/internal/core/atrust/auth"
@@ -41,8 +42,10 @@ type SetupOptions struct {
 	BestNodesRefreshInterval time.Duration
 	ChallengeHandler         authchallenge.Handler
 	SessionRefreshInterval   time.Duration
-	SaveClientData           func([]byte) error
+	SaveClientData           func(data []byte, resumed bool) error
 }
+
+var ErrInvalidClientData = errors.New("invalid saved session format. Move the session file aside and sign in again")
 
 type SetupStage string
 
@@ -65,19 +68,20 @@ func (e *SetupError) Unwrap() error { return e.Err }
 // Control owns authentication, saved state and immutable transport snapshots.
 type Control struct {
 	publicationMu sync.Mutex // serializes gateway snapshot writers with local transport publication
-	snapshotMu    sync.RWMutex
-	current       gatewaySnapshot
+	current       atomic.Pointer[gatewaySnapshot]
 	nodesChanged  chan struct{}
 
-	lifecycleCtx     context.Context
-	lifecycleCancel  context.CancelCauseFunc
-	setupMu          sync.Mutex
-	ready            bool
-	refreshDone      chan struct{}
-	nodesDone        chan struct{}
-	underlayDialer   UnderlayDialer
-	rootCAs          *x509.CertPool
-	tunnelServerName string
+	lifecycleCtx       context.Context
+	lifecycleCancel    context.CancelCauseFunc
+	setupMu            sync.Mutex
+	ready              bool
+	workers            sync.WaitGroup
+	refreshCount       atomic.Uint64
+	refreshFailed      atomic.Bool
+	gatewayCheckFailed atomic.Bool
+	underlayDialer     UnderlayDialer
+	rootCAs            *x509.CertPool
+	tunnelServerName   string
 }
 
 func NewControl(options ControlOptions) *Control {
@@ -104,12 +108,7 @@ func (c *Control) Close() {
 	c.lifecycleCancel(context.Canceled)
 	c.setupMu.Lock()
 	defer c.setupMu.Unlock()
-	if c.refreshDone != nil {
-		<-c.refreshDone
-	}
-	if c.nodesDone != nil {
-		<-c.nodesDone
-	}
+	c.workers.Wait()
 }
 
 func (c *Control) SetupContext(ctx context.Context, options SetupOptions) (*ClientResource, *TransportSetup, error) {
@@ -134,10 +133,11 @@ func (c *Control) SetupContext(ctx context.Context, options SetupOptions) (*Clie
 
 	var clientAuthData auth.ClientAuthData
 	if options.ClientData != nil {
-		if err := json.Unmarshal(options.ClientData, &clientAuthData); err != nil {
-			log.Println("Error parsing client data:", err)
-			return nil, nil, err
+		var saved *auth.ClientAuthData
+		if err := json.Unmarshal(options.ClientData, &saved); err != nil || saved == nil {
+			return nil, nil, ErrInvalidClientData
 		}
+		clientAuthData = *saved
 	}
 	var authServerHost string
 	if options.ServerPort == 443 {
@@ -150,6 +150,7 @@ func (c *Control) SetupContext(ctx context.Context, options SetupOptions) (*Clie
 	}
 	clientAuthData = scopeClientAuthData(clientAuthData, authServerHost)
 	sess := auth.NewSessionContext(setupCtx, authServerHost, c.rootCAs, c.underlayDialer.DialContext)
+	defer func() { sess.CloseIdleConnections() }()
 	serverVersionInfo, manifestErr := sess.ServerVersionInfo()
 	serverVersionInfo, err := resolveServerVersionInfo(clientAuthData.ServerVersionInfo, serverVersionInfo, manifestErr)
 	if err != nil {
@@ -178,6 +179,7 @@ func (c *Control) SetupContext(ctx context.Context, options SetupOptions) (*Clie
 	login, prepared, err := c.loginAndPrepare(setupCtx, sess, options, clientAuthData, tls)
 	if login.Resumed && len(clientAuthData.Cookies) > 0 && options.LoginMethod != nil && errors.Is(err, auth.ErrSessionInvalid) {
 		log.Println("Saved aTrust session rejected during startup; starting a new login")
+		sess.CloseIdleConnections()
 		sess = auth.NewSessionContext(setupCtx, authServerHost, c.rootCAs, c.underlayDialer.DialContext)
 		clientAuthData.Cookies = nil
 		login, prepared, err = c.loginAndPrepare(setupCtx, sess, options, clientAuthData, tls)
@@ -190,23 +192,18 @@ func (c *Control) SetupContext(ctx context.Context, options SetupOptions) (*Clie
 	}
 
 	clientAuthData.Cookies = login.Cookies
-	if options.SaveClientData != nil {
-		authData, err := json.Marshal(clientAuthData)
-		if err == nil {
-			err = options.SaveClientData(authData)
-		}
-		if err != nil {
-			return nil, nil, fmt.Errorf("failed to save client data: %w", err)
-		}
+	if err := saveSession(clientAuthData, options.SaveClientData, login.Resumed); err != nil {
+		return nil, nil, fmt.Errorf("failed to save client data: %w", err)
 	}
-	c.setSessionSID(prepared.sid, nil)
-	c.publishNodes(prepared.nodes)
+	// Setup owns the first publication. No transport or refresh worker can
+	// see a ticket before its corresponding nodes are available.
+	c.current.Store(&gatewaySnapshot{ticket: sessionTicket{prepared.sid, 1}, nodes: prepared.nodes})
 	if options.SessionRefreshInterval > 0 {
 		c.startSessionRefresh(sess.Refresh, clientAuthData, options.SaveClientData, options.SessionRefreshInterval)
 	}
 
 	if options.BestNodesRefreshInterval > 0 {
-		c.startNodeRefresh(prepared.catalog, tls, options.BestNodesRefreshInterval)
+		c.startNodeRefresh(prepared.resources.nodes, tls, options.BestNodesRefreshInterval)
 	}
 	c.ready = true
 	return prepared.resources, &TransportSetup{
@@ -222,10 +219,11 @@ type preparedSession struct {
 	vip       net.IP
 	sid       string
 	nodes     nodeSnapshot
-	catalog   nodeCatalog
 }
 
 func (c *Control) loginAndPrepare(ctx context.Context, sess *auth.Session, options SetupOptions, data auth.ClientAuthData, tunnelTLS *tls.Config) (auth.LoginResult, preparedSession, error) {
+	// Retain the warning through retries and refreshes for this connection.
+	sess.OnGatewayCheckFailure = func() { c.gatewayCheckFailed.Store(true) }
 	login, err := sess.Login(options.LoginMethod, auth.LoginOptions{
 		DeviceID:         data.DeviceID,
 		MACAddresses:     data.MACAddresses,
@@ -249,7 +247,7 @@ func (c *Control) loginAndPrepare(ctx context.Context, sess *auth.Session, optio
 		return login, preparedSession{}, &SetupError{Stage: SetupResources, Err: err}
 	}
 	catalog := resources.nodes
-	nodes, failures := getBestNodes(ctx, catalog.groups, c.underlayDialer, tunnelTLS)
+	nodes, failures := c.probeNodes(ctx, catalog, tunnelTLS, nil)
 	if err := ctx.Err(); err != nil {
 		return login, preparedSession{}, err
 	}
@@ -263,7 +261,7 @@ func (c *Control) loginAndPrepare(ctx context.Context, sess *auth.Session, optio
 	}
 	identity := tunnelIdentity{username: login.Username, deviceID: data.DeviceID, connectionID: buildConnectionID(data.DeviceID)}
 	rand.Read(identity.signKey[:])
-	return login, preparedSession{resources: resources, identity: identity, vip: vip, sid: snapshot.SID, nodes: selected, catalog: catalog}, nil
+	return login, preparedSession{resources: resources, identity: identity, vip: vip, sid: snapshot.SID, nodes: selected}, nil
 }
 
 func resolveServerVersionInfo(cached, fetched []byte, fetchErr error) ([]byte, error) {
@@ -283,9 +281,7 @@ func buildConnectionID(deviceID string) string {
 
 func randMACAddress() string {
 	mac := make([]byte, 6)
-	if _, err := rand.Read(mac); err != nil {
-		panic(err)
-	}
+	rand.Read(mac)
 	mac[0] = mac[0]&0xfe | 0x02 // locally administered, unicast
 	return net.HardwareAddr(mac).String()
 }

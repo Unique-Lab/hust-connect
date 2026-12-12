@@ -77,108 +77,65 @@ func (e *NodeProbeError) record(err error) {
 	}
 }
 
-func getBestNodes(ctx context.Context, nodeGroups map[string]NodeGroup, dialContext UnderlayDialer, tlsConfig *tls.Config) (map[string]string, *NodeProbeError) {
-	return getPreferredNodes(ctx, nodeGroups, dialContext, tlsConfig, nil)
-}
-
-func getPreferredNodes(ctx context.Context, nodeGroups map[string]NodeGroup, dialContext UnderlayDialer, tlsConfig *tls.Config, incumbent map[string]string) (map[string]string, *NodeProbeError) {
-	var failures NodeProbeError
-	nodes := selectBestNodes(nodeGroups, func(nodeGroups map[string][]string) map[string]string {
-		return getBestReachableNodes(ctx, nodeGroups, dialContext, tlsConfig, &failures, incumbent)
+func (c *Control) probeNodes(ctx context.Context, catalog nodeCatalog, config *tls.Config, incumbent map[string]string) (map[string]string, *NodeProbeError) {
+	return selectBestNodes(ctx, catalog.groups, incumbent, func(addr string) nodeProbeResult {
+		return probeNode(ctx, addr, c.underlayDialer, config)
 	})
-	return nodes, &failures
 }
 
-func selectBestNodes(nodeGroups map[string]NodeGroup, probe func(map[string][]string) map[string]string) map[string]string {
-	wanNodeGroups := make(map[string][]string, len(nodeGroups))
-	for group, nodes := range nodeGroups {
-		wanNodeGroups[group] = nodes.WAN
+// Limit concurrent groups while probing the addresses in each class together.
+// Each group can fall back to LAN as soon as its own WAN probes finish.
+func selectBestNodes(ctx context.Context, groups map[string]NodeGroup, incumbent map[string]string, probe func(string) nodeProbeResult) (map[string]string, *NodeProbeError) {
+	queue := make(chan string, len(groups))
+	for id := range groups {
+		queue <- id
 	}
-	bestNodes := probe(wanNodeGroups)
-
-	fallbackNodeGroups := make(map[string][]string)
-	for group, nodes := range nodeGroups {
-		if bestNodes[group] == "" && len(nodes.LAN) > 0 {
-			fallbackNodeGroups[group] = nodes.LAN
-		}
-	}
-
-	if len(fallbackNodeGroups) == 0 {
-		return bestNodes
-	}
-	for group, node := range probe(fallbackNodeGroups) {
-		bestNodes[group] = node
-	}
-	return bestNodes
-}
-
-func getBestReachableNodes(ctx context.Context, nodeGroups map[string][]string, dialContext UnderlayDialer, tlsConfig *tls.Config, failures *NodeProbeError, incumbent map[string]string) map[string]string {
-	type groupProbe struct {
-		group string
-		nodes []string
-	}
-	groups := make(chan groupProbe, len(nodeGroups))
-	for group, nodes := range nodeGroups {
-		if len(nodes) > 0 {
-			groups <- groupProbe{group, nodes}
-		}
-	}
-	close(groups)
+	close(queue)
 
 	var workers sync.WaitGroup
-	var resultMu sync.Mutex
-	bestNodes := make(map[string]string)
+	var mu sync.Mutex
+	var failures NodeProbeError
+	best := make(map[string]string)
 	for range min(4, len(groups)) {
 		workers.Go(func() {
-			for group := range groups {
-				if ctx.Err() != nil {
-					return
-				}
-				node, score, failed := probeNodeGroup(ctx, group.nodes, dialContext, tlsConfig, incumbent[group.group])
-				resultMu.Lock()
-				failures.dns += failed.dns
-				failures.tcp += failed.tcp
-				failures.tls += failed.tls
-				failures.certName += failed.certName
-				failures.certTrust += failed.certTrust
-				failures.certValidity += failed.certValidity
-				failures.certOther += failed.certOther
-				if node != "" {
-					bestNodes[group.group] = node
-				}
-				resultMu.Unlock()
-				if node != "" {
-					log.Printf("Best node in group %s: %s with quality score %d ms", group.group, node, score.Milliseconds())
+			for id := range queue {
+				group := groups[id]
+				for _, addresses := range [][]string{group.WAN, group.LAN} {
+					if ctx.Err() != nil {
+						return
+					}
+					if len(addresses) == 0 {
+						continue
+					}
+					// The catalog contains only normalized host:port pairs.
+					results := make([]nodeProbeResult, len(addresses))
+					var probes sync.WaitGroup
+					for i, addr := range addresses {
+						probes.Go(func() { results[i] = probe(addr) })
+					}
+					probes.Wait()
+					mu.Lock()
+					node, score := pickProbedNode(addresses, results, incumbent[id], &failures)
+					if node != "" {
+						best[id] = node
+					}
+					mu.Unlock()
+					if node != "" {
+						log.Printf("Best node in group %s: %s with quality score %d ms", id, node, score.Milliseconds())
+						break
+					}
 				}
 			}
 		})
 	}
 	workers.Wait()
-	return bestNodes
+	return best, &failures
 }
 
-func probeNodeGroup(ctx context.Context, nodes []string, dial UnderlayDialer, tlsConfig *tls.Config, incumbent string) (string, time.Duration, NodeProbeError) {
-	results := make([]nodeProbeResult, len(nodes))
-	var workers sync.WaitGroup
-	for i, address := range nodes {
-		host, portText, err := net.SplitHostPort(address)
-		port, portErr := strconv.ParseUint(portText, 10, 16)
-		if err != nil || host == "" || portErr != nil || port == 0 {
-			continue
-		}
-		workers.Go(func() {
-			results[i] = probeNode(ctx, address, dial, tlsConfig)
-		})
-	}
-	workers.Wait()
-	return pickProbedNode(nodes, results, incumbent)
-}
-
-func pickProbedNode(nodes []string, results []nodeProbeResult, incumbent string) (string, time.Duration, NodeProbeError) {
+func pickProbedNode(nodes []string, results []nodeProbeResult, incumbent string, failures *NodeProbeError) (string, time.Duration) {
 	var bestNode string
 	var bestScore, incumbentScore time.Duration
 	var incumbentReachable bool
-	var failures NodeProbeError
 	for i, result := range results {
 		score, reachable := nodeProbeScore(result)
 		if !reachable {
@@ -195,9 +152,9 @@ func pickProbedNode(nodes []string, results []nodeProbeResult, incumbent string)
 	// Within the selected WAN or LAN class, switch only for a meaningful gain.
 	// This avoids a full tunnel handshake on ordinary probe jitter.
 	if incumbentReachable && incumbentScore-bestScore < max(20*time.Millisecond, incumbentScore/5) {
-		return incumbent, incumbentScore, failures
+		return incumbent, incumbentScore
 	}
-	return bestNode, bestScore, failures
+	return bestNode, bestScore
 }
 
 func normalizeNodeAddress(address string) (string, bool) {
@@ -244,9 +201,9 @@ func (n nodeSnapshot) nodeForGroup(group string) string {
 func (c *Control) publishNodes(nodes nodeSnapshot) {
 	nodes.addresses = maps.Clone(nodes.addresses)
 	c.publicationMu.Lock()
-	c.snapshotMu.Lock()
-	c.current.nodes = nodes
-	c.snapshotMu.Unlock()
+	next := c.snapshot()
+	next.nodes = nodes
+	c.current.Store(&next)
 	c.publicationMu.Unlock()
 	select {
 	case c.nodesChanged <- struct{}{}:
@@ -255,9 +212,7 @@ func (c *Control) publishNodes(nodes nodeSnapshot) {
 }
 
 func (c *Control) startNodeRefresh(catalog nodeCatalog, config *tls.Config, interval time.Duration) {
-	c.nodesDone = make(chan struct{})
-	go func() {
-		defer close(c.nodesDone)
+	c.workers.Go(func() {
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
 		for {
@@ -267,7 +222,7 @@ func (c *Control) startNodeRefresh(catalog nodeCatalog, config *tls.Config, inte
 			case <-ticker.C:
 			}
 			previous := c.snapshot().nodes
-			nodes, _ := getPreferredNodes(c.Context(), catalog.groups, c.underlayDialer, config, previous.addresses)
+			nodes, _ := c.probeNodes(c.Context(), catalog, config, previous.addresses)
 			if c.Context().Err() != nil {
 				return
 			}
@@ -276,7 +231,7 @@ func (c *Control) startNodeRefresh(catalog nodeCatalog, config *tls.Config, inte
 				c.publishNodes(next)
 			}
 		}
-	}()
+	})
 }
 
 // A probe round can fail transiently. Keep each last-known address as long as

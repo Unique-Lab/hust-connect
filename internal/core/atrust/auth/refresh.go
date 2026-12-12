@@ -28,6 +28,7 @@ func (s *Session) Snapshot() (LoginResult, error) {
 // Refresh maintains an existing session; it never starts an interactive login.
 // Calls on the same Session must be serialized with login and other requests.
 func (s *Session) Refresh(ctx context.Context) (LoginResult, error) {
+	defer s.CloseIdleConnections()
 	if _, _, err := s.authConfig(ctx, authRefresh); err != nil {
 		return LoginResult{}, err
 	}

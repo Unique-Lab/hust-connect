@@ -15,21 +15,23 @@
 
 ## 桌面使用
 
-GUI 点击 **Connect**。CLI 运行 `hust-connect`（Windows 使用 `hust-connect.exe`），用 `--help` 查看参数。默认网关为 `vpn1.hust.edu.cn:443`。浏览器登录使用 Chrome 或 Chromium。
+GUI 点击 **Connect**。CLI 运行 `hust-connect`（Windows 使用 `hust-connect.exe`），用 `--help` 查看参数。默认网关为 `vpn1.hust.edu.cn:443`。浏览器登录使用 Chrome 或 Chromium。Linux GUI 优先使用 Wayland，可用 `FYNE_PLATFORM=x11 ./hust-connect-gui` 指定 X11。
 
 使用 `--login=qr` 时，用企业微信扫描终端中的二维码。窗口过小、无法获取尺寸或标准错误被重定向时，CLI 会给出临时 PNG 路径，并在扫码等待结束后删除文件。如果方块字符显示异常或扫码困难，可设置 `TERM=dumb` 强制使用 PNG。
 
-- **Manual proxy**（默认）使用 HTTP `127.0.0.1:1081` 或 SOCKS5 `127.0.0.1:1080`。CLI 与 GUI 共用这两个默认端口。
+- **Manual proxy**（默认）使用 HTTP `127.0.0.1:1081` 或 SOCKS5 `127.0.0.1:1080`。CLI 监听非回环地址需加 `--allow-lan`。两种代理均无身份验证，请只向可信设备开放。
 - **System proxy** 在 Settings 中切换，CLI 使用 `--mode system-proxy`。断开时恢复原设置，异常退出后可运行 `hust-connect --recover-system-proxy`。Linux 支持 KDE Plasma 6 和 GNOME，macOS 修改设置时需要系统授权。
-- **TUN** 目前适用于 Linux。需要 `/dev/net/tun`、iproute2、polkit（含桌面授权代理）和已启用 `127.0.0.53` stub 的 systemd-resolved。安装发布包中的 helper 后，在 Settings 选择 **TUN**，或运行 `hust-connect --mode tun`。
+- **TUN** 目前仅支持 Linux IPv4。需要 `/dev/net/tun`、iproute2、polkit（含桌面授权代理）和已启用 `127.0.0.53` stub 的 systemd-resolved。安装发布包中的 helper 后，在 Settings 选择 **TUN**，或运行 `hust-connect --mode tun`。
 
 ```sh
 sudo install -D -o root -g root -m 0755 hust-connect-tun /usr/libexec/hust-connect-tun
 ```
 
-升级 Linux 版时请同时替换安装在 `/usr/libexec` 的 TUN helper。真机检查见[回归清单](docs/device-regression.md)。
+升级 Linux 版时请同时替换安装在 `/usr/libexec` 的 TUN helper。可用 `hust-connect --check-tun` 检查本地依赖。
 
-aTrust 数据隧道默认跳过节点证书校验。用 `--tunnel-server-name` 启用校验，CLI 还可用 `--ca-file` 加载管理员提供的 CA。登录网关始终校验证书。
+断开连接会保留登录会话。
+
+aTrust 数据隧道默认跳过节点证书校验。用 `--tunnel-server-name` 启用校验，CLI 用 `--ca-file` 加载管理员提供的 CA 也会启用节点校验。登录网关始终校验证书。
 
 ## Android 使用
 
@@ -42,7 +44,9 @@ aTrust 数据隧道默认跳过节点证书校验。用 `--tunnel-server-name` �
 需要 Go 1.27.4 或更高版本。Linux GUI 需要 GCC、`pkg-config`、`libgl1-mesa-dev`、`libwayland-dev`、`libxkbcommon-dev` 和 `xorg-dev`。
 
 ```sh
-GOWORK=off CGO_ENABLED=0 go build ./cmd/hust-connect
+GOWORK=off go build ./cmd/hust-connect  # macOS 系统代理需要启用 cgo
+# 仅 Linux TUN 需要
+GOWORK=off CGO_ENABLED=0 go build ./cmd/hust-connect-tun
 GOWORK=off CGO_ENABLED=1 go build -tags no_emoji ./cmd/hust-connect-gui
 GOWORK=off go test -race -tags ci,no_emoji ./...
 ```

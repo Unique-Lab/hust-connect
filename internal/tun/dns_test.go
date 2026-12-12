@@ -6,13 +6,95 @@ package tun
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"net"
 	"net/netip"
+	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"golang.org/x/net/dns/dnsmessage"
 )
+
+func TestLookupRCode(t *testing.T) {
+	missing := &DNSNegative{Code: dnsmessage.RCodeNameError, Err: &net.DNSError{IsNotFound: true}}
+	for _, tc := range []struct {
+		name string
+		err  error
+		want dnsmessage.RCode
+	}{
+		{"agreed", errors.Join(missing, missing), dnsmessage.RCodeNameError},
+		{"timeout", context.DeadlineExceeded, dnsmessage.RCodeServerFailure},
+		{"timeout and negative", errors.Join(missing, context.DeadlineExceeded), dnsmessage.RCodeServerFailure},
+		{"unauthorized and negative", errors.Join(errors.New("not authorized"), missing), dnsmessage.RCodeServerFailure},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := lookupRCode(fmt.Errorf("resolve via campus DNS: %w", tc.err)); got != tc.want {
+				t.Fatalf("got %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestDNSCapacityReleasedOnCancel(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	started := make(chan struct{}, 2)
+	dns := newTUNDNS(netip.MustParsePrefix("198.18.0.0/24"), func(ctx context.Context, _ string) ([]netip.Addr, bool, error) {
+		started <- struct{}{}
+		<-ctx.Done()
+		return nil, false, ctx.Err()
+	})
+	dns.slots = make(chan struct{}, 2)
+	msg := dnsmessage.Message{Questions: []dnsmessage.Question{{Name: dnsmessage.MustNewName("slow.example."), Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET}}}
+	packet, err := msg.Pack()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var workers sync.WaitGroup
+	tcp := make(chan struct{}, 1)
+	for _, pending := range []chan struct{}{nil, tcp} {
+		dns.start(ctx, &workers, packet, pending, func([]byte) {})
+		select {
+		case <-started:
+		case <-time.After(time.Second):
+			t.Fatal("lookup not started")
+		}
+	}
+	if len(dns.slots) != cap(dns.slots) {
+		t.Fatal("active queries missing from shared budget")
+	}
+	cancel()
+	workers.Wait()
+	if len(dns.slots)+len(dns.tcpSlots)+len(tcp) != 0 {
+		t.Fatal("DNS budget leaked on cancellation")
+	}
+}
+
+func TestCancelWhileWaitingForSharedDNSSlot(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		dns := newTUNDNS(netip.Prefix{}, nil)
+		for range cap(dns.slots) {
+			dns.slots <- struct{}{}
+		}
+		tcp := make(chan struct{}, 1)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		var workers sync.WaitGroup
+		workers.Go(func() { dns.start(ctx, &workers, nil, tcp, func([]byte) { t.Error("unexpected DNS reply") }) })
+		synctest.Wait()
+		if len(tcp) != 1 || len(dns.tcpSlots) != 1 {
+			t.Fatal("query not waiting for shared capacity")
+		}
+		cancel()
+		workers.Wait()
+		if len(tcp)+len(dns.tcpSlots) != 0 || len(dns.slots) != cap(dns.slots) {
+			t.Fatal("cancellation did not release exactly the acquired slots")
+		}
+	})
+}
 
 func TestDNSBlockedPublicQueries(t *testing.T) {
 	for _, network := range []string{"tcp", "udp"} {
@@ -21,13 +103,14 @@ func TestDNSBlockedPublicQueries(t *testing.T) {
 			defer cancel()
 			udp := network == "udp"
 			const campus = "gcxl.hust.edu.cn"
-			dns := newTUNDNS(netip.MustParsePrefix("198.18.0.0/20"), func(name string) bool { return name == campus },
-				func(_ context.Context, host string) ([]net.IP, bool, error) {
+			dns := newTUNDNS(netip.MustParsePrefix("198.18.0.0/20"),
+				func(_ context.Context, host string) ([]netip.Addr, bool, error) {
 					if host != campus {
 						t.Errorf("unexpected local lookup %s", host)
 					}
-					return []net.IP{net.IPv4(192, 0, 2, 1)}, false, nil
+					return []netip.Addr{netip.MustParseAddr("192.0.2.1")}, false, nil
 				})
+			dns.isCampusHost = func(name string) bool { return name == campus }
 			client, server := net.Pipe()
 			defer client.Close()
 			defer server.Close()
@@ -36,7 +119,7 @@ func TestDNSBlockedPublicQueries(t *testing.T) {
 			started := make(chan struct{}, maxDNSPerConn)
 			go func() {
 				defer close(done)
-				dns.serve(ctx, network, server, func(ctx context.Context) (net.Conn, error) {
+				dns.serveFallback(ctx, network, server, func(ctx context.Context) (net.Conn, error) {
 					started <- struct{}{}
 					<-ctx.Done()
 					return nil, ctx.Err()
@@ -85,26 +168,26 @@ func TestDNSBlockedPublicQueries(t *testing.T) {
 			case <-time.After(time.Second):
 				t.Fatal("DNS workers outlived the session")
 			}
-			if dns.active != 0 {
-				t.Fatalf("leaked %d slots", dns.active)
+			if len(dns.slots)+len(dns.tcpSlots) != 0 {
+				t.Fatalf("leaked %d slots", len(dns.slots)+len(dns.tcpSlots))
 			}
 		})
 	}
 }
 
 func TestDNSGlobalLimit(t *testing.T) {
-	var dns tunDNS
+	dns := newTUNDNS(netip.Prefix{}, nil)
 	var flows [maxDNSPerTUN]int
 	for i := range flows {
-		if i >= maxDNSPerTUN-16 && dns.admit(&flows[i], false) {
+		if i >= maxDNSPerTUN-16 && dns.admit(&flows[i], false, true) {
 			t.Fatal("public request consumed campus reserve")
 		}
-		if !dns.admit(&flows[i], i >= maxDNSPerTUN-16) {
+		if !dns.admit(&flows[i], i >= maxDNSPerTUN-16, true) {
 			t.Fatalf("unexpected rejection at %d", i)
 		}
 	}
 	var extra int
-	if dns.admit(&extra, true) {
+	if dns.admit(&extra, true, true) {
 		t.Fatal("exceeded TUN budget")
 	}
 }

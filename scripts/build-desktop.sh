@@ -17,12 +17,34 @@ if [[ ! $build_id =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]*$ ]]; then
   exit 2
 fi
 
+# Source archives have no revision metadata. Never silently drop it in a checkout.
+commit=
+buildvcs=false
+if [[ -e .git ]]; then
+  commit=$(git rev-parse HEAD)
+  buildvcs=true
+elif [[ ${GITHUB_REF_TYPE:-} == tag ]]; then
+  echo "Release binaries require a Git checkout." >&2
+  exit 1
+fi
+
+gui_tags=no_emoji
+if [[ $GOOS == linux ]]; then
+  gui_tags=${HUST_CONNECT_LINUX_GUI_TAGS:-no_emoji}
+  if [[ $gui_tags != no_emoji && ( $gui_tags != wayland,no_emoji || ${GITHUB_REF_TYPE:-} == tag ) ]]; then
+    echo "Use no_emoji for releases or wayland,no_emoji for Wayland testing." >&2
+    exit 2
+  fi
+fi
+
 name="hust-connect-$build_id-$GOOS-$GOARCH"
 build_dir=$(mktemp -d)
 trap 'rm -rf -- "$build_dir"' EXIT
 bundle="$build_dir/$name"
 mkdir -p "$bundle" dist
 cp README.md LICENSE "$bundle"
+cp -R LICENSES "$bundle/"
+cp internal/gui/fonts/OFL.txt "$bundle/LICENSES/"
 
 cli="$bundle/hust-connect"
 gui="$bundle/hust-connect-gui"
@@ -42,23 +64,27 @@ case "$GOOS" in
     ;;
 esac
 
-CGO_ENABLED="$cli_cgo" go build -mod=readonly -trimpath -buildvcs=true \
+CGO_ENABLED="$cli_cgo" go build -mod=readonly -trimpath -buildvcs="$buildvcs" \
   -ldflags "-s -w -X main.version=$build_id" -o "$cli" ./cmd/hust-connect
-CGO_ENABLED=1 go build -mod=readonly -trimpath -buildvcs=true -tags no_emoji \
+CGO_ENABLED=1 go build -mod=readonly -trimpath -buildvcs="$buildvcs" -tags "$gui_tags" \
   -ldflags "$gui_linker_flags" -o "$gui" ./cmd/hust-connect-gui
 binaries=("$cli" "$gui")
 
 if [[ $GOOS == linux ]]; then
   helper="$bundle/hust-connect-tun"
-  CGO_ENABLED=0 go build -mod=readonly -trimpath -buildvcs=true \
+  CGO_ENABLED=0 go build -mod=readonly -trimpath -buildvcs="$buildvcs" \
     -ldflags '-s -w' -o "$helper" ./cmd/hust-connect-tun
   binaries+=("$helper")
 fi
 
-commit=$(git rev-parse HEAD)
+settings=("GOOS=$GOOS" "GOARCH=$GOARCH")
+if [[ -n $commit ]]; then
+  settings+=("vcs.revision=$commit")
+fi
 for binary in "${binaries[@]}"; do
   metadata=$(go version -m "$binary")
-  for setting in "GOOS=$GOOS" "GOARCH=$GOARCH" "vcs.revision=$commit"; do
+  awk '$1=="dep" {print $2}' <<< "$metadata" >> "$build_dir/modules"
+  for setting in "${settings[@]}"; do
     if ! grep -Fq "$setting" <<< "$metadata"; then
       printf 'Missing %s in build metadata:\n%s\n' "$setting" "$metadata" >&2
       exit 1
@@ -69,6 +95,36 @@ for binary in "${binaries[@]}"; do
     exit 1
   fi
 done
+
+# Only include modules linked into the packaged binaries. Keep module cache
+# paths out of the resulting notice, including when the cache path has spaces.
+LC_ALL=C sort -u "$build_dir/modules" | xargs go list -mod=readonly -m \
+  -f '{{.Path}} {{.Version}} {{.Dir}}' > "$build_dir/licensed-modules"
+{
+  printf 'Go standard library (%s)\n' "$(go env GOVERSION)"
+  go_license="$(go env GOROOT)/LICENSE"
+  if [[ ! -s $go_license ]]; then
+    # Debian packages the toolchain notices separately.
+    go_license="/usr/share/doc/golang-$(go env GOVERSION | cut -c3- | cut -d. -f1-2)-go/copyright"
+  fi
+  cat "$go_license"
+  while read -r module version dir; do
+    [[ -n $dir && -d $dir ]]
+    printf '\n\n%s %s\n' "$module" "$version"
+    found=false
+    for file in LICENSE LICENSE.txt LICENSE.md COPYING COPYING.txt NOTICE NOTICE.txt glfw/LICENSE.md; do
+      if [[ -s "$dir/$file" ]]; then
+        printf '\n%s\n' "$file"
+        cat "$dir/$file"
+        found=true
+      fi
+    done
+    if [[ $found == false ]]; then
+      echo "Missing third-party notice for $module" >&2
+      exit 1
+    fi
+  done < "$build_dir/licensed-modules"
+} > "$bundle/LICENSES/Go-dependencies.txt"
 
 if [[ $GOOS/$GOARCH == "$(go env GOHOSTOS)/$(go env GOHOSTARCH)" ]]; then
   test "$("$cli" --version)" = "hust-connect $build_id"
@@ -106,5 +162,19 @@ else
   archive="$name.tar.gz"
   COPYFILE_DISABLE=1 tar -C "$build_dir" -czf "$build_dir/$archive" "$name"
 fi
+# Check the files in the extracted archive.
+verify="$build_dir/verify"
+mkdir "$verify"
+if [[ $GOOS == windows ]]; then
+  unzip -q "$build_dir/$archive" -d "$verify"
+else
+  tar -xzf "$build_dir/$archive" -C "$verify"
+fi
+for path in README.md LICENSE LICENSES/node-probe-MIT.txt LICENSES/OFL.txt LICENSES/Go-dependencies.txt; do
+  test -s "$verify/$name/$path"
+done
+for binary in "${binaries[@]}"; do
+  cmp "$binary" "$verify/${binary#"$build_dir/"}"
+done
 mv "$build_dir/$archive" "dist/$archive"
 printf 'dist/%s\n' "$archive"

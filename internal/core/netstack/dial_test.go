@@ -68,10 +68,10 @@ func TestGVisorBindsEachRouteBeforeFirstPacket(t *testing.T) {
 			t.Fatal("no packet")
 		}
 	}
-	addr := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 88), Port: 443}
+	addr := netip.MustParseAddrPort("192.0.2.88:443")
 	var sockets []net.Conn
 	for _, app := range []string{"alpha", "beta"} {
-		conn, err := stack.DialUDP(context.Background(), addr, link.bindApp(app))
+		conn, err := stack.DialL3(context.Background(), "udp", addr, link.bindApp(app))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -91,7 +91,7 @@ func TestGVisorBindsEachRouteBeforeFirstPacket(t *testing.T) {
 	defer cancel()
 	done := make(chan error, 1)
 	go func() {
-		_, err := stack.DialL3TCP(ctx, &net.TCPAddr{IP: addr.IP, Port: addr.Port}, link.bindApp("tcp"))
+		_, err := stack.DialL3(ctx, "tcp", addr, link.bindApp("tcp"))
 		done <- err
 	}()
 	receive("tcp")

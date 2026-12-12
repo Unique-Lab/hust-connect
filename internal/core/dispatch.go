@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"net/netip"
 	"sort"
 	"time"
 
@@ -36,36 +37,27 @@ func (r *Router) vpnDecision(protocol, matchSource string, route Route) routeDec
 	return decision
 }
 
-func (r *Router) dispatch(ctx context.Context, decision routeDecision, network, address string, ip net.IP, port int) (conn net.Conn, err error) {
+func (r *Router) dispatch(ctx context.Context, decision routeDecision, network string, dst netip.AddrPort) (conn net.Conn, err error) {
 	if log.RouteTraceEnabled(ctx) {
 		start := time.Now()
 		resourceTag := decision.resource.TraceID
 		if resourceTag == "" && decision.resource.AppID != "" {
 			resourceTag = log.RouteTag(decision.resource.AppID)
 		}
-		var family int
-		if ip.To4() != nil {
+		family := 6
+		if dst.Addr().Is4() {
 			family = 4
-		} else if ip.To16() != nil {
-			family = 6
 		}
-		log.RouteTracef(ctx, "stage=decision transport=%s reason=%s resource=%s target=%s family=%d", decision.kind, decision.reason, resourceTag, log.RouteTag(address), family)
+		log.RouteTracef(ctx, "stage=decision transport=%s reason=%s resource=%s target=%s family=%d", decision.kind, decision.reason, resourceTag, log.RouteTag(dst.String()), family)
 		defer func() {
 			log.RouteTracef(ctx, "stage=execute transport=%s result=%s elapsed_us=%d", decision.kind, dialResult(err), time.Since(start).Microseconds())
 		}()
 	}
 	switch decision.kind {
 	case routeDirect:
-		return r.direct(ctx, network, address)
-	case routeTCP:
-		return r.stack.DialTCPTunnel(ctx, &net.TCPAddr{IP: ip.To4(), Port: port}, decision.resource)
-	case routeL3:
-		switch network {
-		case "tcp", "tcp4", "tcp6":
-			return r.stack.DialL3TCP(ctx, &net.TCPAddr{IP: ip.To4(), Port: port}, decision.resource)
-		default:
-			return r.stack.DialUDP(ctx, &net.UDPAddr{IP: ip.To4(), Port: port}, decision.resource)
-		}
+		return r.direct(ctx, network, dst.String())
+	case routeTCP, routeL3:
+		return r.stack.dialVPN(ctx, network, dst, decision)
 	case routeReject:
 		return nil, decision.reject
 	default:
@@ -136,7 +128,7 @@ func traceCandidates(ctx context.Context, source, target string) (func(Candidate
 				protocol = "other"
 			}
 			log.RouteTracef(ctx, "stage=candidate rule_kind=%s target=%s resource=%s result=%s rule_order=%d match_order=%d tcp_pref_l3=%t tunnel_priority=%d pick_order=%d protocol=%s port_min=%d port_max=%d ip_width=%d",
-				source, targetTag, candidate.TraceID, candidate.Result, candidate.RuleOrder, candidate.Rank.Order, candidate.TCPPrefL3, candidate.Rank.TunnelPriority, pickOrder,
+				source, targetTag, candidate.TraceID, candidate.Result, candidate.RuleOrder, candidate.Rank.Order, candidate.EnableTCPPrefL3, candidate.Rank.TunnelPriority, pickOrder,
 				protocol, candidate.PortMin, candidate.PortMax, candidate.IPWidth)
 		}
 	}

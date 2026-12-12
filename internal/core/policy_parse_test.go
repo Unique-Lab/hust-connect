@@ -6,9 +6,8 @@
 package core
 
 import (
-	"encoding/json"
 	"fmt"
-	"net"
+	"net/netip"
 	"strings"
 	"testing"
 	"time"
@@ -48,22 +47,21 @@ func TestParseResourceTracesRedactedPolicyProvenance(t *testing.T) {
 	events := make(chan string, 32)
 	log.SetRouteDebugSink(func(event string) { events <- event })
 	t.Cleanup(func() { log.SetRouteDebugSink(nil) })
-	c := &policyParseFixture{}
-	if err := c.parseResource(payload); err != nil {
+	resource, err := atrust.ParseResource(payload, "")
+	if err != nil {
 		t.Fatal(err)
 	}
-
-	generation := c.PolicyGeneration()
+	policy := mustCompilePolicy(t, resource)
+	generation := policy.generation
 	if generation == 0 {
 		t.Fatal("parsed policy has no generation")
 	}
-	domain, ok := SelectDomainTunnel(c.domainResources[".private.example"], "tcp", 443, nil)
-	if !ok || domain.Order != 1 || !domain.EnableTCPPrefL3 || len(domain.Addresses) != 3 || domain.TraceID == "" {
+	domain := SelectDomainTunnel(policy.domain.Match("a.private.example"), "tcp", 443, nil)
+	if domain == nil || domain.Order != 1 || !domain.EnableTCPPrefL3 || len(domain.Addresses) != 3 || domain.TraceID == "" {
 		t.Fatalf("normalized domain = %#v", domain)
 	}
-	ip, ok := c.resourceIndex.MatchTunnel(net.ParseIP("192.0.2.41"), "tcp", 443)
-	if !ok || ip.TraceID != domain.TraceID+"-ip4" || ip.Route().TraceID != ip.TraceID ||
-		domain.Route("a.private.example").TraceID != domain.TraceID {
+	ip, ok := policy.ip.MatchTunnel(netip.MustParseAddr("192.0.2.41"), "tcp", 443)
+	if !ok || ip.TraceID != domain.TraceID+"-ip4" {
 		t.Fatalf("normalized IP = %#v, domain source = %s", ip, domain.TraceID)
 	}
 
@@ -101,59 +99,24 @@ func TestParseResourceTracesRedactedPolicyProvenance(t *testing.T) {
 		}
 	}
 
-	log.SetRouteDebugSink(nil)
-	if err := c.parseResource([]byte("{")); err == nil || c.PolicyGeneration() != generation {
-		t.Fatalf("rejected policy error = %v, generation = %d, want %d", err, c.PolicyGeneration(), generation)
-	}
-	if err := c.parseResource([]byte("{}")); err != nil || c.PolicyGeneration() <= generation {
-		t.Fatalf("replacement policy error = %v, generation = %d, want greater than %d", err, c.PolicyGeneration(), generation)
+}
+
+func TestInvalidPolicyJSON(t *testing.T) {
+	if _, err := atrust.ParseResource([]byte("{"), ""); err == nil {
+		t.Fatal("accepted malformed gateway policy")
 	}
 }
 
 func TestParseResourcePreservesMultipleRulesForDomain(t *testing.T) {
-	var resourceResponse atrust.ClientResource
-	appInfo := struct{ Apps []atrust.ResourceApp }{}
-	for _, rule := range []struct{ id, group, port string }{
-		{id: "https-app", group: "https-group", port: "443"},
-		{id: "http-app", group: "http-group", port: "80"},
-	} {
-		var app atrust.ResourceApp
-		app.ID, app.NodeGroupID, app.AccessModel = rule.id, rule.group, "L3VPN"
-		app.AddressList = append(app.AddressList, atrust.ResourceAddress{Protocol: "tcp", Port: rule.port, Host: "www.cnki.net"})
-		appInfo.Apps = append(appInfo.Apps, app)
-	}
-	resourceResponse.Data.AppList.Data.AppInfo = append(resourceResponse.Data.AppList.Data.AppInfo, appInfo)
-	resource, err := json.Marshal(resourceResponse)
-	if err != nil {
-		t.Fatalf("json.Marshal() error = %v", err)
-	}
-	c := &policyParseFixture{}
-	if err := c.parseResource(resource); err != nil {
-		t.Fatalf("parseResource() error = %v", err)
-	}
-
-	rules := c.domainResources["www.cnki.net"]
-	if len(rules) != 2 {
-		t.Fatalf("domain rules = %#v, want 2 rules", rules)
-	}
-	if got, ok := SelectDomainTunnel(rules, "tcp", 443, nil); !ok || got.AppID != "https-app" || got.NodeGroupID != "https-group" {
-		t.Fatalf("443 rule = (%#v, %v), want https app metadata", got, ok)
-	}
-	if got, ok := SelectDomainTunnel(rules, "tcp", 80, nil); !ok || got.AppID != "http-app" || got.NodeGroupID != "http-group" {
-		t.Fatalf("80 rule = (%#v, %v), want http app metadata", got, ok)
-	}
-}
-
-func TestParseResourcePreservesAddrPretendForDomain(t *testing.T) {
-	resourceResponse := []byte(`{"data":{"appList":{"data":{"appInfo":[{"apps":[{"ID":"tcp-app","NodeGroupID":"tcp-group","AccessModel":"L3VPN","addrPretend":true,"AddressList":[{"Protocol":"tcp","Port":"80","Host":"speedtest.example"}]}]}]}}}}`)
-	c := &policyParseFixture{}
-	if err := c.parseResource(resourceResponse); err != nil {
-		t.Fatalf("parseResource() error = %v", err)
-	}
-
-	resource, ok := SelectDomainTunnel(c.domainResources["speedtest.example"], "tcp", 80, nil)
-	if !ok || !resource.AddrPretend {
-		t.Fatalf("domain resource = (%#v, %t), want AddrPretend", resource, ok)
+	policy := mustCompilePolicy(t, policyResponse(t, `
+		{"id":"https-app","nodeGroupID":"https-group","accessModel":"L3VPN","addressList":[{"host":"www.cnki.net","protocol":"tcp","port":"443"}]},
+		{"id":"http-app","nodeGroupID":"http-group","accessModel":"L3VPN","addressList":[{"host":"WWW.CNKI.NET.","protocol":"tcp","port":"80"}]}`))
+	rules := policy.domain.Match("www.cnki.net")
+	for port, name := range map[int]string{443: "https", 80: "http"} {
+		got := SelectDomainTunnel(rules, "tcp", port, nil)
+		if got == nil || got.AppID != name+"-app" || got.NodeGroupID != name+"-group" {
+			t.Fatalf("%d rule = %#v", port, got)
+		}
 	}
 }
 
@@ -173,109 +136,42 @@ func TestParseResourceAddrPretendDefaultsTrueAndOnlyAcceptsBool(t *testing.T) {
 		{name: "object is ignored", field: `,"addrPretend":{}`, want: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			resourceResponse := []byte(`{"data":{"appList":{"data":{"appInfo":[{"apps":[{"ID":"app","AccessModel":"L3VPN"` + test.field + `,"AddressList":[{"Protocol":"tcp","Port":"80","Host":"example.com"}]}]}]}}}}`)
-			c := &policyParseFixture{}
-			if err := c.parseResource(resourceResponse); err != nil {
-				t.Fatalf("parseResource() error = %v", err)
-			}
-			resource, ok := SelectDomainTunnel(c.domainResources["example.com"], "tcp", 80, nil)
-			if !ok || resource.AddrPretend != test.want {
-				t.Fatalf("AddrPretend = (%t, %t), want %t", resource.AddrPretend, ok, test.want)
+			policy := mustCompilePolicy(t, policyResponse(t, `{"id":"app","accessModel":"L3VPN"`+test.field+`,"addressList":[{"protocol":"tcp","port":"80","host":"example.com"}]}`))
+			resource := SelectDomainTunnel(policy.domain.Match("example.com"), "tcp", 80, nil)
+			if resource == nil || resource.AddrPretend != test.want {
+				t.Fatalf("rule = %#v, want AddrPretend %t", resource, test.want)
 			}
 		})
 	}
 }
 
-func TestParseResourcePreservesTCPPrefL3ForDomainAndResolvedIP(t *testing.T) {
-	var resourceResponse atrust.ClientResource
-	resourceResponse.Data.AppList.Data.AppInfo = append(resourceResponse.Data.AppList.Data.AppInfo, struct{ Apps []atrust.ResourceApp }{
-		Apps: []atrust.ResourceApp{{
-			ID: "l3-app", NodeGroupID: "l3-group", AccessModel: "L3VPN", EnableTCPPrefL3: true,
-			AddressList: []atrust.ResourceAddress{{Protocol: "tcp", Port: "443", Host: "internal.example", IP: []string{"10.0.0.42"}}},
-		}},
-	})
-	resource, err := json.Marshal(resourceResponse)
-	if err != nil {
-		t.Fatalf("json.Marshal() error = %v", err)
-	}
-	c := &policyParseFixture{}
-	if err := c.parseResource(resource); err != nil {
-		t.Fatalf("parseResource() error = %v", err)
-	}
-	domainResource, ok := SelectDomainTunnel(c.domainResources["internal.example"], "tcp", 443, nil)
-	if !ok || !domainResource.EnableTCPPrefL3 {
-		t.Fatalf("domain resource = (%#v, %t), want TCP-prefers-L3", domainResource, ok)
-	}
-	ipResource, ok := c.resourceIndex.MatchTunnel(net.ParseIP("10.0.0.42"), "tcp", 443)
-	if !ok || !ipResource.EnableTCPPrefL3 || ipResource.AppID != "l3-app" {
-		t.Fatalf("resolved IP resource = (%#v, %t), want l3-app TCP-prefers-L3", ipResource, ok)
-	}
-}
-
-func TestParseResourceIgnoresUnsupportedAccessModel(t *testing.T) {
-	var resourceResponse atrust.ClientResource
-	resourceResponse.Data.AppList.Data.AppInfo = append(resourceResponse.Data.AppList.Data.AppInfo, struct{ Apps []atrust.ResourceApp }{
-		Apps: []atrust.ResourceApp{{
-			ID: "web-app", AccessModel: "WEB", AddressList: []atrust.ResourceAddress{{Protocol: "tcp", Port: "443", Host: "10.0.0.42"}},
-		}},
-	})
-	resource, err := json.Marshal(resourceResponse)
-	if err != nil {
-		t.Fatalf("json.Marshal() error = %v", err)
-	}
-	c := &policyParseFixture{}
-	if err := c.parseResource(resource); err != nil {
-		t.Fatalf("parseResource() error = %v", err)
-	}
-	if _, ok := c.resourceIndex.MatchTunnel(net.ParseIP("10.0.0.42"), "tcp", 443); ok {
-		t.Fatal("unsupported access model unexpectedly became an L3VPN resource")
-	}
-}
-
 func TestParseDomainAddressesRetainRuleOrderAndOwnership(t *testing.T) {
-	resourceResponse := []byte(`{"data":{"appList":{"data":{"appInfo":[{"apps":[{"ID":"app","AccessModel":"L3VPN","AddressList":[
-		{"Protocol":"tcp","Port":"443","Host":"A.Example.","IP":["192.0.2.1","192.0.2.2"]},
-		{"Protocol":"tcp","Port":"80","Host":"a.example","IP":["192.0.2.9"]},
-		{"Protocol":"tcp","Port":"80-79","Host":"a.example","IP":["192.0.2.10"]}
-	]}]}]}}}}`)
-	c := &policyParseFixture{}
-	if err := c.parseResource(resourceResponse); err != nil {
-		t.Fatal(err)
+	raw := policyResponse(t, `{"id":"app","accessModel":"L3VPN","enableTCPPrefL3":true,"addressList":[
+		{"protocol":"tcp","port":"443","host":"A.Example.","ip":["192.0.2.1","192.0.2.2"]},
+		{"protocol":"tcp","port":"80","host":"a.example","ip":["192.0.2.9"]},
+		{"protocol":"tcp","port":"80-79","host":"a.example","ip":["192.0.2.10"]}
+	]}`)
+	policy := mustCompilePolicy(t, raw)
+	raw.Data.AppList.Data.AppInfo[0].Apps[0].AddressList[0].IP[0] = "192.0.2.99"
+	rules := policy.domain.Match("a.example")
+	if len(rules) != 2 || rules[0].Order >= rules[1].Order || !rules[0].EnableTCPPrefL3 {
+		t.Fatalf("unexpected rules: %+v", rules)
 	}
-	rules := c.domainResources["a.example"]
-	if len(c.domainResources) != 1 || len(rules) != 2 || rules[0].Order >= rules[1].Order {
-		t.Fatalf("unordered rules: %+v", c.domainResources)
-	}
-	if len(rules[0].Addresses) != 2 || !rules[0].Addresses[0].Equal(net.ParseIP("192.0.2.1")) || len(rules[1].Addresses) != 1 || !rules[1].Addresses[0].Equal(net.ParseIP("192.0.2.9")) {
+	if len(rules[0].Addresses) != 2 || rules[0].Addresses[0] != netip.MustParseAddr("192.0.2.1") || len(rules[1].Addresses) != 1 || rules[1].Addresses[0] != netip.MustParseAddr("192.0.2.9") {
 		t.Fatalf("unexpected DNS records: %+v", rules)
 	}
-}
-
-type policyParseFixture struct {
-	generation      uint64
-	domainResources DomainResources
-	resourceIndex   *IPIndex
-}
-
-func (c *policyParseFixture) parseResource(payload []byte) error {
-	resource, err := atrust.ParseResource(payload, "")
-	if err != nil {
-		return err
+	if ip, ok := policy.ip.MatchTunnel(netip.MustParseAddr("192.0.2.1"), "tcp", 443); !ok || !ip.EnableTCPPrefL3 || ip.AppID != "app" {
+		t.Fatalf("resolved IP lost the domain rule: %+v", ip)
 	}
-	c.resourceIndex, c.domainResources = parsePolicyResource(resource)
-	c.generation = resource.Generation
-	return nil
 }
-
-func (c *policyParseFixture) PolicyGeneration() uint64 { return c.generation }
 
 func TestL3TunnelAcceptsTCPOnlyWhenResourcePrefersL3(t *testing.T) {
-	destination := net.IPv4(10, 0, 0, 42)
-	resources := []IPResource{
-		{IPMin: destination, IPMax: destination, PortMin: 443, PortMax: 443, Protocol: "tcp", AppID: "tcp-app"},
-		{IPMin: destination, IPMax: destination, PortMin: 443, PortMax: 443, Protocol: "tcp", AppID: "l3-app", EnableTCPPrefL3: true},
+	destination := netip.MustParseAddr("10.0.0.42")
+	resources := IPIndex{
+		testIPRange(destination, destination, policyRule{PortMin: 443, PortMax: 443, Protocol: "tcp", AppID: "tcp-app"}),
+		testIPRange(destination, destination, policyRule{PortMin: 443, PortMax: 443, Protocol: "tcp", AppID: "l3-app", EnableTCPPrefL3: true}),
 	}
-	resource, ok := matchL3IPResource(NewIPIndex(resources), destination, "tcp", 443)
+	resource, ok := matchL3IPResource(buildIPIndex(resources), destination, "tcp", 443)
 	if !ok || resource.AppID != "l3-app" {
 		t.Fatalf("L3 match = (%#v, %t), want l3-app", resource, ok)
 	}

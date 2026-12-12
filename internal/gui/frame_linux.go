@@ -7,21 +7,43 @@
 package gui
 
 import (
+	"errors"
 	"os"
-	"strings"
 
 	"fyne.io/fyne/v2"
 	"github.com/go-gl/glfw/v3.4/glfw"
 )
 
 // PrepareClientFrame must precede Fyne's initialization of GLFW.
-func PrepareClientFrame() bool {
-	if os.Getenv("WAYLAND_DISPLAY") == "" && !strings.EqualFold(os.Getenv("XDG_SESSION_TYPE"), "wayland") {
-		return false
+func PrepareClientFrame(native bool) (bool, error) {
+	return prepareClientFrame(native, waylandHasSeat)
+}
+
+func prepareClientFrame(native bool, hasSeat func() bool) (bool, error) {
+	platform := os.Getenv("FYNE_PLATFORM")
+	if platform == "x11" {
+		return false, nil
 	}
-	// libdecor can choose server decorations even for a Fyne splash window.
+	if platform != "wayland" && os.Getenv("WAYLAND_DISPLAY") == "" && os.Getenv("XDG_SESSION_TYPE") != "wayland" && os.Getenv("WAYLAND_SOCKET") == "" {
+		return false, nil
+	}
+	// WAYLAND_SOCKET supplies a single inherited connection. A probe would
+	// consume the descriptor before GLFW can use it.
+	if os.Getenv("WAYLAND_SOCKET") == "" && !hasSeat() {
+		if platform == "wayland" || os.Getenv("DISPLAY") == "" {
+			return false, errors.New("Wayland unavailable or missing wl_seat. Start in an interactive desktop session")
+		}
+		return false, os.Setenv("FYNE_PLATFORM", "x11")
+	}
+	// Fyne otherwise prefers XWayland on compositors without server decorations.
+	if err := os.Setenv("FYNE_PLATFORM", "wayland"); err != nil {
+		return false, err
+	}
+	if native {
+		return false, nil
+	}
 	glfw.InitHint(glfw.WaylandLibdecor, glfw.WaylandDisableLibdecor)
-	return true
+	return true, nil
 }
 
 func frameMinimizer(w fyne.Window) func() {

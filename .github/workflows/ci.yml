@@ -24,6 +24,23 @@ env:
   BUILD_ID: ${{ github.ref_type == 'tag' && github.ref_name || format('sha-{0}', github.sha) }}
 
 jobs:
+  windows-tests:
+    name: Native Windows tests / amd64
+    runs-on: windows-2025
+    timeout-minutes: 25
+    env:
+      CGO_ENABLED: '0'
+      GOFLAGS: -mod=readonly
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: Test WinINet policy, recovery and desktop lifecycle
+        run: go test -v -tags ci,no_emoji ./internal/systemproxy ./internal/state ./internal/controller ./internal/gui ./cmd/hust-connect
+
   desktop:
     name: Desktop / ${{ matrix.target }}-${{ matrix.arch }}
     runs-on: ${{ matrix.runner }}
@@ -77,7 +94,10 @@ jobs:
         if: matrix.target == 'linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libgl1-mesa-dev libwayland-dev libxkbcommon-dev pkg-config xorg-dev
+          sudo apt-get install -y --no-install-recommends libgl1-mesa-dev libwayland-dev libxkbcommon-dev pkg-config xorg-dev gsettings-desktop-schemas gjs dbus-daemon
+          if [[ "${{ matrix.arch }}" == amd64 ]]; then
+            sudo apt-get install -y --no-install-recommends weston xvfb x11-utils libgl1-mesa-dri
+          fi
       - name: Cache LLVM-MinGW
         if: matrix.target == 'windows'
         id: llvm
@@ -100,6 +120,19 @@ jobs:
       - name: Test desktop packages
         if: matrix.target != 'windows'
         run: go test -race -tags ci,no_emoji ./...
+      - name: Exercise Linux GUI backend selection and report desktop integration coverage
+        if: matrix.target == 'linux' && matrix.arch == 'amd64'
+        shell: bash
+        run: |
+          go test -race -v -tags no_emoji ./internal/gui -run '^TestPreferWayland$'
+          # D-Bus services can outlive the test process and keep a pipe open.
+          log="$RUNNER_TEMP/desktop-tests"
+          XDG_RUNTIME_DIR="$(mktemp -d)" HUST_CONNECT_TEST_SYSTEM_PROXY=1 dbus-run-session -- \
+            go test -race -v -count=1 ./internal/systemproxy \
+            -run '^Test(Linux.*Proxy|GNOME.*|KDEBrowserSystemProxy)$' > "$log" || { cat "$log"; exit 1; }
+          cat "$log"
+          echo '### Linux desktop integration' >> "$GITHUB_STEP_SUMMARY"
+          grep -E '^--- (SKIP|PASS):' "$log" >> "$GITHUB_STEP_SUMMARY"
       - name: Check Go modules and CLI dependencies
         if: matrix.target == 'linux' && matrix.arch == 'amd64'
         shell: bash
@@ -127,6 +160,19 @@ jobs:
           fi
           archive=$(bash scripts/build-desktop.sh "$TARGET_OS" "$TARGET_ARCH" "$BUILD_ID")
           echo "archive=$archive" >> "$GITHUB_OUTPUT"
+      - name: Check extracted GUI in isolated Wayland, dual and X11 sessions
+        if: matrix.target == 'linux' && matrix.arch == 'amd64'
+        run: bash scripts/test-desktop-linux.sh "${{ steps.package.outputs.archive }}"
+      - name: Verify macOS package and cgo proxy lifecycle
+        if: matrix.target == 'darwin'
+        env:
+          CGO_ENABLED: '1'
+        run: |
+          mkdir "$RUNNER_TEMP/extracted"
+          tar -xzf "${{ steps.package.outputs.archive }}" --strip-components=1 -C "$RUNNER_TEMP/extracted"
+          codesign --verify --strict "$RUNNER_TEMP/extracted/HUST Connect.app"
+          "$RUNNER_TEMP/extracted/hust-connect" --version
+          go test -count=1 -race -v ./internal/systemproxy -run '^TestDarwin'
       - uses: actions/upload-artifact@v7
         with:
           name: hust-connect-${{ matrix.target }}-${{ matrix.arch }}
@@ -138,6 +184,13 @@ jobs:
         run: |
           git archive --format=tar.gz --prefix="hust-connect-$BUILD_ID/" \
             --output="dist/hust-connect-$BUILD_ID-source.tar.gz" HEAD
+      - name: Build from extracted source without Git metadata
+        if: matrix.target == 'linux' && matrix.arch == 'amd64' && github.ref_type != 'tag'
+        shell: bash
+        run: |
+          mkdir "$RUNNER_TEMP/source"
+          tar -xzf "dist/hust-connect-$BUILD_ID-source.tar.gz" --strip-components=1 -C "$RUNNER_TEMP/source"
+          bash "$RUNNER_TEMP/source/scripts/build-desktop.sh" linux amd64 source-test
       - uses: actions/upload-artifact@v7
         if: matrix.target == 'linux' && matrix.arch == 'amd64'
         with:

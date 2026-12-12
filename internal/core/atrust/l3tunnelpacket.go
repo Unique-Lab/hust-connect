@@ -122,6 +122,7 @@ const (
 	l3DropClosed
 	l3DropAuthTimeout
 	l3DropAuthQueueFull
+	l3DropAuthExpired
 	l3PacketDropReasonCount
 )
 
@@ -137,9 +138,9 @@ func (d *l3PacketDropCounters) record(reason l3PacketDropReason) {
 	if now.UnixNano() < next || !d.nextLogUnix.CompareAndSwap(next, now.Add(30*time.Second).UnixNano()) {
 		return
 	}
-	log.Printf("L3 packet drops (session totals): connect_wait=%d closed=%d auth_timeout=%d auth_queue_full=%d",
+	log.Printf("L3 packet drops (session totals): connect_wait=%d closed=%d auth_timeout=%d auth_queue_full=%d auth_expired=%d",
 		d.totals[l3DropConnectWait].Load(), d.totals[l3DropClosed].Load(),
-		d.totals[l3DropAuthTimeout].Load(), d.totals[l3DropAuthQueueFull].Load())
+		d.totals[l3DropAuthTimeout].Load(), d.totals[l3DropAuthQueueFull].Load(), d.totals[l3DropAuthExpired].Load())
 }
 
 func (t *DataPlane) writePacket(packet header.IPv4, meta packetMeta, appID, nodeGroupID string) error {
@@ -163,7 +164,7 @@ func (t *DataPlane) writePacket(packet header.IPv4, meta packetMeta, appID, node
 		case isClosedConnErr(err):
 			t.evictConn(nodeGroupID, conn)
 			t.startReconnect(nodeGroupID)
-		case isAuthTimeoutErr(err):
+		case errors.Is(err, errL3TunnelAuthTimeout):
 			t.packetDrops.record(l3DropAuthTimeout)
 			return nil
 		case errors.Is(err, errPendingPacketCacheFull):
@@ -189,8 +190,6 @@ func isClosedConnErr(err error) bool {
 	}
 	return strings.Contains(err.Error(), "use of closed network connection")
 }
-
-func isAuthTimeoutErr(err error) bool { return errors.Is(err, errL3TunnelAuthTimeout) }
 
 func buildPacketMeta(packet header.IPv4) (packetMeta, error) {
 	if !packet.IsValid(len(packet)) || packet.FragmentOffset() != 0 {

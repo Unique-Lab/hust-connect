@@ -8,58 +8,27 @@ package core
 import (
 	"encoding/binary"
 	"math/bits"
-	"net"
 	"net/netip"
 	"sort"
 )
 
 type indexedResource struct {
-	resource IPResource
-	start    uint32
-	end      uint32
-	order    int
+	policyRule
+	start  uint32
+	end    uint32
+	maxEnd uint32
+	order  int
 }
 
-type node struct {
-	resource indexedResource
-	maxEnd   uint32
-	left     *node
-	right    *node
-}
-
-type IPIndex struct {
-	root *node
-}
+// IPIndex is a balanced interval tree stored in address order. Each
+// subslice's midpoint holds the maximum end address in that subtree.
+type IPIndex []indexedResource
 
 // TUNPrefixes covers the destinations of TCP and UDP resources. Port and
 // protocol matches still happen per flow in the Router.
-func (i *IPIndex) TUNPrefixes() []netip.Prefix {
-	if i == nil {
-		return nil
-	}
-	var ranges []indexedResource
-	var collect func(*node)
-	collect = func(n *node) {
-		if n == nil {
-			return
-		}
-		collect(n.left)
-		switch n.resource.resource.Protocol {
-		case "tcp", "udp", "all":
-			ranges = append(ranges, n.resource)
-		}
-		collect(n.right)
-	}
-	collect(i.root)
-
+func (i IPIndex) TUNPrefixes() []netip.Prefix {
 	var prefixes []netip.Prefix
-	for p := 0; p < len(ranges); {
-		start, end := uint64(ranges[p].start), uint64(ranges[p].end)
-		p++
-		for p < len(ranges) && uint64(ranges[p].start) <= end+1 {
-			end = max(end, uint64(ranges[p].end))
-			p++
-		}
+	appendRange := func(start, end uint64) {
 		for start <= end {
 			width := min(bits.TrailingZeros32(uint32(start)), bits.Len64(end-start+1)-1)
 			var packed [4]byte
@@ -69,110 +38,82 @@ func (i *IPIndex) TUNPrefixes() []netip.Prefix {
 			start += uint64(1) << width
 		}
 	}
-	return prefixes
-}
-func NewIPIndex(resources []IPResource) *IPIndex {
-	indexed := make([]indexedResource, 0, len(resources))
-	for order, resource := range resources {
-		start, startOK := IPv4Uint32(resource.IPMin)
-		end, endOK := IPv4Uint32(resource.IPMax)
-		if !startOK || !endOK || start > end {
+	// Merge touching ranges before splitting them into aligned prefixes.
+	var start, end uint64
+	haveRange := false
+	for j := range i {
+		r := &i[j]
+		switch r.Protocol {
+		case "tcp", "udp", "all":
+		default:
 			continue
 		}
-		indexed = append(indexed, indexedResource{resource: resource, start: start, end: end, order: order})
+		if haveRange && uint64(r.start) <= end+1 {
+			end = max(end, uint64(r.end))
+			continue
+		}
+		if haveRange {
+			appendRange(start, end)
+		}
+		start, end, haveRange = uint64(r.start), uint64(r.end), true
+	}
+	if haveRange {
+		appendRange(start, end)
+	}
+	return prefixes
+}
+
+// buildIPIndex consumes the rules in gateway order and sorts them in place.
+func buildIPIndex(indexed IPIndex) IPIndex {
+	for j := range indexed {
+		indexed[j].order = j
 	}
 	sort.SliceStable(indexed, func(i, j int) bool { return indexed[i].start < indexed[j].start })
-	return &IPIndex{root: build(indexed)}
+	indexed.build()
+	return indexed
 }
 
-func build(resources []indexedResource) *node {
-	if len(resources) == 0 {
-		return nil
+func (i IPIndex) build() uint32 {
+	if len(i) == 0 {
+		return 0
 	}
-	middle := len(resources) / 2
-	n := &node{resource: resources[middle]}
-	n.left = build(resources[:middle])
-	n.right = build(resources[middle+1:])
-	n.maxEnd = n.resource.end
-	if n.left != nil && n.left.maxEnd > n.maxEnd {
-		n.maxEnd = n.left.maxEnd
-	}
-	if n.right != nil && n.right.maxEnd > n.maxEnd {
-		n.maxEnd = n.right.maxEnd
-	}
-	return n
+	mid := len(i) / 2
+	i[mid].maxEnd = max(i[mid].end, i[:mid].build(), i[mid+1:].build())
+	return i[mid].maxEnd
 }
 
-type ipMatch struct {
-	network  string
-	port     int
-	l3Only   bool
-	report   func(Candidate)
-	best     *indexedResource
-	bestRank SelectionRank
+func (i IPIndex) match(destination netip.Addr, s selector) (policyRule, bool) {
+	if destination.Is4() {
+		i.search(binary.BigEndian.Uint32(destination.AsSlice()), &s)
+	}
+	if s.best == nil {
+		return policyRule{}, false
+	}
+	return *s.best, true
 }
 
-func (i *IPIndex) match(destination net.IP, match ipMatch) (IPResource, bool) {
-	ip, ok := IPv4Uint32(destination)
-	if !ok || i == nil || i.root == nil {
-		return IPResource{}, false
-	}
-	i.root.match(ip, &match)
-	if match.best == nil {
-		return IPResource{}, false
-	}
-	return match.best.resource, true
-}
-
-func (n *node) match(ip uint32, match *ipMatch) {
-	if n.maxEnd < ip {
+func (i IPIndex) search(ip uint32, s *selector) {
+	if len(i) == 0 || i[0].start > ip {
 		return
 	}
-	if n.left != nil && n.left.maxEnd >= ip {
-		n.left.match(ip, match)
-	}
-	resource := &n.resource
-	if resource.start <= ip && ip <= resource.end {
-		match.consider(resource)
-	}
-	if resource.start <= ip && n.right != nil && n.right.maxEnd >= ip {
-		n.right.match(ip, match)
-	}
-}
-
-func (m *ipMatch) consider(indexed *indexedResource) {
-	resource := &indexed.resource
-	result := matchProtocolPort(resource.Protocol, resource.PortMin, resource.PortMax, m.network, m.port)
-	rank := selectionRank(m.network, resource.EnableTCPPrefL3, indexed.order)
-	if m.l3Only && m.network == "tcp" && !resource.EnableTCPPrefL3 {
+	mid := len(i) / 2
+	r := &i[mid]
+	if r.maxEnd < ip {
 		return
 	}
-	if m.report != nil {
-		m.report(Candidate{
-			TraceID: resource.TraceID, Protocol: resource.Protocol, PortMin: resource.PortMin, PortMax: resource.PortMax,
-			IPWidth: uint64(indexed.end) - uint64(indexed.start) + 1, RuleOrder: indexed.order,
-			Rank: rank, TCPPrefL3: resource.EnableTCPPrefL3, Result: result,
-		})
+	i[:mid].search(ip, s)
+	if r.start <= ip && ip <= r.end {
+		s.consider(&r.policyRule, r.order, r.order, uint64(r.end)-uint64(r.start)+1)
 	}
-	if result == matched && (m.best == nil || rank.Before(m.bestRank)) {
-		m.best, m.bestRank = indexed, rank
-	}
-}
-
-func IPv4Uint32(ip net.IP) (uint32, bool) {
-	ip = ip.To4()
-	if ip == nil {
-		return 0, false
-	}
-	return binary.BigEndian.Uint32(ip), true
+	i[mid+1:].search(ip, s)
 }
 
 // MatchTunnel preserves gateway order among rules for the same tunnel type.
-func (i *IPIndex) MatchTunnel(ip net.IP, network string, port int) (IPResource, bool) {
+func (i IPIndex) MatchTunnel(ip netip.Addr, network string, port int) (policyRule, bool) {
 	return i.SelectTunnel(ip, network, port, nil)
 }
 
 // SelectTunnel checks address-overlapping rules and ranks protocol and port matches.
-func (i *IPIndex) SelectTunnel(ip net.IP, network string, port int, report func(Candidate)) (IPResource, bool) {
-	return i.match(ip, ipMatch{network: network, port: port, report: report})
+func (i IPIndex) SelectTunnel(ip netip.Addr, network string, port int, report func(Candidate)) (policyRule, bool) {
+	return i.match(ip, selector{network: network, port: port, report: report})
 }

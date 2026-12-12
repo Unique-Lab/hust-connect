@@ -47,7 +47,7 @@ func TestRunTUNPacketFlows(t *testing.T) {
 	campusIP := netip.MustParseAddr("192.0.2.20")
 	publicCampusIP := netip.MustParseAddr("210.42.108.232")
 	privateCampusIP := netip.MustParseAddr("10.42.108.232")
-	campusDNS := net.ParseIP("202.114.0.131")
+	campusDNS := netip.MustParseAddr("202.114.0.131")
 	dnsIP := netip.MustParseAddr("192.0.2.53")
 	fallback := []netip.Addr{netip.MustParseAddr("192.0.2.54"), netip.MustParseAddr("192.0.2.55")}
 	prefix := netip.MustParsePrefix("198.18.0.0/24")
@@ -58,9 +58,9 @@ func TestRunTUNPacketFlows(t *testing.T) {
 	direct := func(_ context.Context, network, address string) (net.Conn, error) {
 		switch {
 		case network == "tcp4" && address == netip.AddrPortFrom(fallback[1], 53).String():
-			return tunTestDNS(publicCampusIP), nil
+			return testDNSAnswers(publicCampusIP), nil
 		case network == "udp4" && address == netip.AddrPortFrom(fallback[0], 53).String():
-			return tunTestPeer(func(conn net.Conn) []byte {
+			return testPeer(func(conn net.Conn) []byte {
 				var buf [512]byte
 				n, err := conn.Read(buf[:])
 				if err != nil || n < 12 {
@@ -81,14 +81,14 @@ func TestRunTUNPacketFlows(t *testing.T) {
 		return tunTestEcho("direct"), nil
 	}
 	publicDNS := &net.Resolver{PreferGo: true, Dial: func(context.Context, string, string) (net.Conn, error) {
-		return tunTestDNS(hostIP), nil
+		return testDNSAnswers(hostIP), nil
 	}}
 	router := newRouterWithUnderlay(vpn, nil, DomainResources{
-		"private.example": {{Protocol: "tcp", PortMin: port, PortMax: port, AppID: "private", Addresses: []net.IP{hostIP.AsSlice()}}},
-	}, NewIPIndex([]IPResource{
-		{IPMin: campusDNS, IPMax: campusDNS, PortMin: 53, PortMax: 53, Protocol: "udp", AppID: "campus-dns"},
-		{IPMin: publicCampusIP.AsSlice(), IPMax: publicCampusIP.AsSlice(), PortMin: httpsPort, PortMax: httpsPort, Protocol: "tcp", AppID: "denied-tcp"},
-		{IPMin: privateCampusIP.AsSlice(), IPMax: privateCampusIP.AsSlice(), PortMin: httpsPort, PortMax: httpsPort, Protocol: "tcp", AppID: "denied-tcp"},
+		"private.example": {{policyRule: policyRule{Protocol: "tcp", PortMin: port, PortMax: port, AppID: "private"}, Addresses: []netip.Addr{hostIP}}},
+	}, buildIPIndex(IPIndex{
+		testIPRange(campusDNS, campusDNS, policyRule{PortMin: 53, PortMax: 53, Protocol: "udp", AppID: "campus-dns"}),
+		testIPRange(publicCampusIP, publicCampusIP, policyRule{PortMin: httpsPort, PortMax: httpsPort, Protocol: "tcp", AppID: "denied-tcp"}),
+		testIPRange(privateCampusIP, privateCampusIP, policyRule{PortMin: httpsPort, PortMax: httpsPort, Protocol: "tcp", AppID: "denied-tcp"}),
 	}), direct, publicDNS)
 	defer router.Close()
 	session, disconnect := context.WithCancelCause(ctx)
@@ -97,11 +97,10 @@ func TestRunTUNPacketFlows(t *testing.T) {
 
 	device, os := net.Pipe()
 	defer os.Close()
-	var counters TUNCounters
 	result := make(chan error, 1)
 	ready := make(chan struct{})
 	go func() {
-		result <- connection.RunTUN(ctx, tunTestDevice{device}, TUNOptions{DNS: dnsIP, FallbackDNS: fallback, DomainPrefix: prefix, Counters: &counters}, func() {
+		result <- connection.RunTUN(ctx, tunTestDevice{device}, TUNOptions{DNS: dnsIP, FallbackDNS: fallback, DomainPrefix: prefix}, func() {
 			close(ready)
 		})
 	}()
@@ -265,9 +264,7 @@ func TestRunTUNPacketFlows(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("TUN did not close with active flows")
 	}
-	if stats := counters.Snapshot(); stats.PacketsRead == 0 || stats.BytesRead == 0 || stats.PacketsWritten == 0 || stats.BytesWritten == 0 {
-		t.Fatalf("TUN failed to count packets: %+v", stats)
-	}
+
 }
 
 func assertTUNFallbackTrace(t *testing.T, ctx context.Context, events <-chan string, rawTarget string) {
@@ -303,7 +300,8 @@ func TestRunTUNPreservesDeviceErrors(t *testing.T) {
 		DNS:          netip.MustParseAddr("192.0.2.53"),
 		DomainPrefix: netip.MustParsePrefix("198.18.0.0/24"),
 	}, nil)
-	if !errors.Is(err, readErr) || !errors.Is(err, closeErr) || device.closes != 1 {
+	var cleanup *TUNCloseError
+	if !errors.As(err, &cleanup) || !errors.Is(cleanup, closeErr) || errors.Is(cleanup, readErr) || !errors.Is(err, readErr) || device.closes != 1 {
 		t.Fatalf("RunTUN returned %v and device closed %d times", err, device.closes)
 	}
 }
@@ -424,7 +422,7 @@ func tunTestNetwork(t *testing.T, ctx context.Context, device net.Conn, halfOpen
 				return
 			}
 			ip := header.IPv4(buf[:n])
-			if ip.TransportProtocol() == tcp.ProtocolNumber && header.TCP(ip.Payload()).SourcePort() == 8444 {
+			if halfOpen != nil && ip.TransportProtocol() == tcp.ProtocolNumber && header.TCP(ip.Payload()).SourcePort() == 8444 {
 				notify.Do(func() { close(halfOpen) })
 				continue
 			}
@@ -467,11 +465,16 @@ type tunTestVPN struct {
 	campusIP, hostIP netip.Addr
 }
 
-func (v tunTestVPN) DialL3TCP(ctx context.Context, dest *net.TCPAddr, route Route) (net.Conn, error) {
-	return v.DialTCPTunnel(ctx, dest, route)
-}
+func (v tunTestVPN) dialVPN(_ context.Context, network string, dest netip.AddrPort, d routeDecision) (net.Conn, error) {
+	route := d.resource
+	if network == "udp4" || network == "udp" {
+		if route.AppID != "campus-dns" || dest.String() != "202.114.0.131:53" {
+			v.t.Errorf("unexpected tunnel UDP dial to %s via %+v", dest, route)
+			return nil, errors.New("unexpected tunnel UDP dial")
+		}
+		return testDNSAnswers(v.campusIP), nil
+	}
 
-func (v tunTestVPN) DialTCPTunnel(_ context.Context, dest *net.TCPAddr, route Route) (net.Conn, error) {
 	if route.AppID == "denied-tcp" {
 		return nil, atrust.ErrTCPTunnelConnectionNotAllowed
 	}
@@ -482,15 +485,7 @@ func (v tunTestVPN) DialTCPTunnel(_ context.Context, dest *net.TCPAddr, route Ro
 	return tunTestEcho("tunnel"), nil
 }
 
-func (v tunTestVPN) DialUDP(_ context.Context, dest *net.UDPAddr, route Route) (net.Conn, error) {
-	if route.AppID != "campus-dns" || dest.String() != "202.114.0.131:53" {
-		v.t.Errorf("unexpected tunnel UDP dial to %s via %+v", dest, route)
-		return nil, errors.New("unexpected tunnel UDP dial")
-	}
-	return tunTestDNS(v.campusIP), nil
-}
-
-func tunTestPeer(reply func(net.Conn) []byte) net.Conn {
+func testPeer(reply func(net.Conn) []byte) net.Conn {
 	client, peer := net.Pipe()
 	go func() {
 		defer peer.Close()
@@ -502,7 +497,7 @@ func tunTestPeer(reply func(net.Conn) []byte) net.Conn {
 }
 
 func tunTestEcho(reply string) net.Conn {
-	return tunTestPeer(func(conn net.Conn) []byte {
+	return testPeer(func(conn net.Conn) []byte {
 		var request [5]byte
 		if _, err := io.ReadFull(conn, request[:]); err != nil {
 			return nil
@@ -511,8 +506,24 @@ func tunTestEcho(reply string) net.Conn {
 	})
 }
 
-func tunTestDNS(ip netip.Addr) net.Conn {
-	return tunTestPeer(func(conn net.Conn) []byte {
+func testDNSAnswers(ips ...netip.Addr) net.Conn {
+	return testDNSPeer(func(_ net.Conn, msg *dnsmessage.Message) {
+		q := msg.Questions[0]
+		if q.Type != dnsmessage.TypeA {
+			return
+		}
+		for _, ip := range ips {
+			msg.Answers = append(msg.Answers, dnsmessage.Resource{
+				Header: dnsmessage.ResourceHeader{Name: q.Name, Class: dnsmessage.ClassINET, TTL: 30},
+				Body:   &dnsmessage.AResource{A: ip.As4()},
+			})
+		}
+	})
+}
+
+// A net.Pipe uses stream framing even when it stands in for a UDP resolver.
+func testDNSPeer(answer func(net.Conn, *dnsmessage.Message)) net.Conn {
+	return testPeer(func(conn net.Conn) []byte {
 		var length [2]byte
 		if _, err := io.ReadFull(conn, length[:]); err != nil {
 			return nil
@@ -526,16 +537,154 @@ func tunTestDNS(ip netip.Addr) net.Conn {
 			return nil
 		}
 		msg.Response, msg.RecursionAvailable = true, true
-		if question := msg.Questions[0]; question.Type == dnsmessage.TypeA {
-			msg.Answers = []dnsmessage.Resource{{
-				Header: dnsmessage.ResourceHeader{Name: question.Name, Class: dnsmessage.ClassINET, TTL: 30},
-				Body:   &dnsmessage.AResource{A: ip.As4()},
-			}}
-		}
+		answer(conn, &msg)
 		data, err := msg.Pack()
 		if err != nil {
 			return nil
 		}
 		return append(binary.BigEndian.AppendUint16(nil, uint16(len(data))), data...)
 	})
+}
+
+func TestTUNDNSQueries(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	defer cancel()
+	direct := func(context.Context, string, string) (net.Conn, error) { return tunTestEcho("hello"), nil }
+	const fast = "static.hust.edu.cn."
+	router := newRouterWithUnderlay(nil, nil, DomainResources{
+		"static.hust.edu.cn": {{Addresses: []netip.Addr{netip.MustParseAddr("192.0.2.7")}, Protocol: "tcp", PortMin: 443, PortMax: 443}},
+	}, nil, direct, nil)
+	defer router.Close()
+	started := make(chan struct{}, 2)
+	stopped := make(chan struct{}, 2)
+	server := func(secondary bool) lookupIPFunc {
+		return gatewayLookup(func(ctx context.Context, _ string) (net.Conn, error) {
+			return testDNSPeer(func(peer net.Conn, msg *dnsmessage.Message) {
+				switch msg.Questions[0].Name.String() {
+				case "slow-udp.hust.edu.cn.", "slow-tcp.hust.edu.cn.":
+					select {
+					case started <- struct{}{}:
+					default:
+					}
+					_, _ = peer.Read(make([]byte, 1))
+					stopped <- struct{}{}
+				case "missing.hust.edu.cn.":
+					msg.RCode = dnsmessage.RCodeNameError
+				case "conflict.hust.edu.cn.":
+					if !secondary {
+						msg.RCode = dnsmessage.RCodeNameError
+					}
+				case "empty.hust.edu.cn.":
+				default:
+					t.Errorf("unexpected query %s", msg.Questions[0].Name)
+				}
+			}), nil
+		})
+	}
+	first, second := server(false), server(true)
+	router.campusDNS = []gatewayDNS{{server: "first", udp: first}, {server: "second", tcp: second}}
+	connection := &Connection{lifecycle: ctx, router: router, tunReady: true}
+	device, link := net.Pipe()
+	defer link.Close()
+	dnsIP := netip.MustParseAddr("192.0.2.53")
+	ready := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		done <- connection.RunTUN(ctx, tunTestDevice{device}, TUNOptions{DNS: dnsIP, DomainPrefix: netip.MustParsePrefix("198.18.0.0/24")}, func() { close(ready) })
+	}()
+	select {
+	case <-ready:
+	case err := <-done:
+		t.Fatal(err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	app := tunTestNetwork(t, ctx, link, nil)
+	send := func(c net.Conn, stream bool, id uint16, name string) {
+		t.Helper()
+		q := dnsmessage.Message{Header: dnsmessage.Header{ID: id}, Questions: []dnsmessage.Question{{Name: dnsmessage.MustNewName(name), Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET}}}
+		packet, err := q.Pack()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if stream {
+			packet = append(binary.BigEndian.AppendUint16(nil, uint16(len(packet))), packet...)
+		}
+		if _, err := c.Write(packet); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(c net.Conn, stream bool, id uint16, code dnsmessage.RCode, answers int) {
+		t.Helper()
+		_ = c.SetReadDeadline(time.Now().Add(time.Second))
+		var b [512]byte
+		var n int
+		var err error
+		if stream {
+			if _, err := io.ReadFull(c, b[:2]); err != nil {
+				t.Fatal(err)
+			}
+			n, err = io.ReadFull(c, b[:binary.BigEndian.Uint16(b[:2])])
+		} else {
+			n, err = c.Read(b[:])
+		}
+		if err != nil {
+			t.Fatalf("query %d: %v", id, err)
+		}
+		var reply dnsmessage.Message
+		if err := reply.Unpack(b[:n]); err != nil || reply.ID != id || reply.RCode != code || len(reply.Answers) != answers {
+			t.Fatalf("query %d: reply %+v, err %v", id, reply, err)
+		}
+	}
+	// Keep every source port open. Idle UDP clients must not occupy flow slots.
+	for i := range 300 {
+		c := tunTestDial(t, ctx, app, false, dnsIP, 53)
+		send(c, false, uint16(i), fast)
+		check(c, false, uint16(i), dnsmessage.RCodeSuccess, 1)
+	}
+	for _, stream := range []bool{true, false} {
+		c := tunTestDial(t, ctx, app, stream, netip.MustParseAddr("198.51.100.7"), 8443)
+		if _, err := c.Write([]byte("hello")); err != nil {
+			t.Fatal(err)
+		}
+		var b [5]byte
+		if _, err := io.ReadFull(c, b[:]); err != nil || string(b[:]) != "hello" {
+			t.Fatalf("ordinary flow: %s %v", b, err)
+		}
+	}
+	c := tunTestDial(t, ctx, app, false, dnsIP, 53)
+	for name, code := range map[string]dnsmessage.RCode{"missing": dnsmessage.RCodeNameError, "empty": dnsmessage.RCodeSuccess, "conflict": dnsmessage.RCodeServerFailure} {
+		send(c, false, 10, name+".hust.edu.cn.")
+		check(c, false, 10, code, 0)
+	}
+	for _, network := range []string{"udp", "tcp"} {
+		stream := network == "tcp"
+		c := tunTestDial(t, ctx, app, stream, dnsIP, 53)
+		send(c, stream, 1, "slow-"+network+".hust.edu.cn.")
+		select {
+		case <-started:
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+		for id := uint16(2); id < 20; id++ {
+			send(c, stream, id, fast)
+			check(c, stream, id, dnsmessage.RCodeSuccess, 1)
+		}
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("TUN did not stop with pending queries")
+	}
+	for range 2 {
+		select {
+		case <-stopped:
+		case <-time.After(time.Second):
+			t.Fatal("pending upstream DNS read outlived cancellation")
+		}
+	}
 }
