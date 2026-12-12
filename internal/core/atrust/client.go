@@ -42,7 +42,7 @@ type SetupOptions struct {
 	BestNodesRefreshInterval time.Duration
 	ChallengeHandler         authchallenge.Handler
 	SessionRefreshInterval   time.Duration
-	SaveClientData           func([]byte) error
+	SaveClientData           func(data []byte, resumed bool) error
 }
 
 var ErrInvalidClientData = errors.New("invalid saved session format. Move the session file aside and sign in again")
@@ -192,7 +192,7 @@ func (c *Control) SetupContext(ctx context.Context, options SetupOptions) (*Clie
 	}
 
 	clientAuthData.Cookies = login.Cookies
-	if err := saveSession(clientAuthData, options.SaveClientData); err != nil {
+	if err := saveSession(clientAuthData, options.SaveClientData, login.Resumed); err != nil {
 		return nil, nil, fmt.Errorf("failed to save client data: %w", err)
 	}
 	// Setup owns the first publication. No transport or refresh worker can

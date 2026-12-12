@@ -74,7 +74,7 @@ func (c *Control) updateSessionForNode(generation uint64, sid, group, addr strin
 	return true
 }
 
-func (c *Control) startSessionRefresh(refresh func(context.Context) (auth.LoginResult, error), data auth.ClientAuthData, save func([]byte) error, interval time.Duration) {
+func (c *Control) startSessionRefresh(refresh func(context.Context) (auth.LoginResult, error), data auth.ClientAuthData, save func([]byte, bool) error, interval time.Duration) {
 	c.workers.Go(func() {
 		timer := time.NewTimer(interval)
 		defer timer.Stop()
@@ -108,7 +108,7 @@ func (c *Control) startSessionRefresh(refresh func(context.Context) (auth.LoginR
 			c.refreshCount.Add(1)
 			log.Printf("aTrust session refreshed (SID changed: %t)", ticket.sid != snapshot.SID)
 			data.Cookies = snapshot.Cookies
-			if err := saveSession(data, save); err != nil {
+			if err := saveSession(data, save, true); err != nil {
 				log.Printf("Failed to save refreshed aTrust cookies: %v", err)
 			}
 			timer.Reset(interval)
@@ -116,7 +116,7 @@ func (c *Control) startSessionRefresh(refresh func(context.Context) (auth.LoginR
 	})
 }
 
-func saveSession(data auth.ClientAuthData, save func([]byte) error) error {
+func saveSession(data auth.ClientAuthData, save func([]byte, bool) error, resumed bool) error {
 	if save == nil {
 		return nil
 	}
@@ -124,7 +124,7 @@ func saveSession(data auth.ClientAuthData, save func([]byte) error) error {
 	if err != nil {
 		return err
 	}
-	return save(encoded)
+	return save(encoded, resumed)
 }
 
 func (c *Control) RefreshStatus() (uint64, bool) {

@@ -34,7 +34,10 @@ func TestSessionRefreshPublishesAndPersists(t *testing.T) {
 		close(retried)
 		<-ctx.Done()
 		return auth.LoginResult{}, ctx.Err()
-	}, auth.ClientAuthData{DeviceID: "device", ServerVersionInfo: json.RawMessage(`{"code":0}`)}, func(data []byte) error {
+	}, auth.ClientAuthData{DeviceID: "device", ServerVersionInfo: json.RawMessage(`{"code":0}`)}, func(data []byte, resumed bool) error {
+		if !resumed {
+			t.Error("refresh cannot supersede another login")
+		}
 		if sid, err := c.snapshot().sessionSID(); sid.sid != "new" || err != nil {
 			t.Errorf("published SID = %v, %v", sid, err)
 		}

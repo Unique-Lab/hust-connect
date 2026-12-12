@@ -43,3 +43,26 @@ func TestHandlerHonorsChallengeCancellation(t *testing.T) {
 		})
 	}
 }
+
+func TestAutomaticLogin(t *testing.T) {
+	for _, tc := range []struct {
+		desktop    bool
+		path, want string
+	}{
+		{true, "chrome", "browser"},
+		{true, "", "qr"},
+		{false, "chrome", "qr"},
+		{false, "", "qr"},
+	} {
+		got := automaticLogin(func() bool { return tc.desktop }, func() string { return tc.path })
+		if got != tc.want {
+			t.Errorf("desktop=%t browser=%q: got %q", tc.desktop, tc.path, got)
+		}
+	}
+	for _, mode := range []string{"browser", "qr"} {
+		h, err := NewHandler(mode, 0, nil)
+		if err != nil || h.(*handler).mode != mode {
+			t.Fatalf("explicit login %s: %v %v", mode, h, err)
+		}
+	}
+}

@@ -8,18 +8,23 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"image"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
 	"net/netip"
 	"net/url"
 	"path/filepath"
 	"reflect"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/Unique-Lab/hust-connect/internal/core"
+	"github.com/Unique-Lab/hust-connect/internal/hustauth"
+	"github.com/Unique-Lab/hust-connect/internal/systemproxy"
 )
 
 type fakeProxyTransaction struct {
@@ -75,9 +80,9 @@ func TestSystemProxyApplyFailureKeepsLocalProxyServing(t *testing.T) {
 		wantOps     []string
 	}{
 		{name: "normal", wantMode: ModeSystemProxy, wantOps: []string{"apply", "close"}},
-		{name: "unsupported prepare", prepareErr: ErrSystemProxyUnavailable, wantMode: ModeManual, wantWarning: ErrSystemProxyPrepare},
-		{name: "partial write restored", applyErr: ErrSystemProxyConflict, wantMode: ModeManual, wantWarning: ErrSystemProxyApply, wantOps: []string{"apply", "rollback", "close"}},
-		{name: "restore retried at stop", applyErr: ErrSystemProxyConflict, rollbackErr: ErrSystemProxyConflict, stopErr: ErrSystemProxyConflict, wantMode: ModeManual, wantWarning: ErrSystemProxyRestore, wantOps: []string{"apply", "rollback", "close"}},
+		{name: "unsupported prepare", prepareErr: systemproxy.ErrUnavailable, wantMode: ModeManual, wantWarning: ErrSystemProxyPrepare},
+		{name: "partial write restored", applyErr: systemproxy.ErrConflict, wantMode: ModeManual, wantWarning: ErrSystemProxyApply, wantOps: []string{"apply", "rollback", "close"}},
+		{name: "restore retried at stop", applyErr: systemproxy.ErrConflict, rollbackErr: systemproxy.ErrConflict, stopErr: systemproxy.ErrConflict, wantMode: ModeManual, wantWarning: ErrSystemProxyRestore, wantOps: []string{"apply", "rollback", "close"}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			socksAddr, httpAddr := freeProxyAddresses(t)
@@ -88,8 +93,8 @@ func TestSystemProxyApplyFailureKeepsLocalProxyServing(t *testing.T) {
 			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, "local proxy reached upstream") }))
 			defer upstream.Close()
 			var c Controller
-			if err := c.startMode(ctx, ModeSystemProxy, func(ctx context.Context, ready func(SessionStatus)) error {
-				return runProxySession(ctx, Options{Mode: ModeSystemProxy, SOCKSAddr: socksAddr, HTTPAddr: httpAddr, StateFile: statePath}, ready,
+			if err := c.startMode(ctx, ModeSystemProxy, func(ctx context.Context, ready func(Snapshot)) error {
+				return runProxySession(ctx, Options{Mode: ModeSystemProxy, SOCKSAddr: socksAddr, HTTPAddr: httpAddr, StateFile: statePath}, nil, ready,
 					func(context.Context) (proxyTransaction, error) { return txn, test.prepareErr },
 					func(context.Context, core.Options) (proxyConnection, error) { return &localTestConnection{}, nil })
 			}); err != nil {
@@ -122,16 +127,134 @@ func TestSystemProxyApplyFailureKeepsLocalProxyServing(t *testing.T) {
 
 func TestSystemProxyRecoveryConflictBlocksBeforeLogin(t *testing.T) {
 	socksAddr, httpAddr := freeProxyAddresses(t)
-	err := runProxySession(t.Context(), Options{Mode: ModeSystemProxy, SOCKSAddr: socksAddr, HTTPAddr: httpAddr},
-		func(SessionStatus) { t.Error("failed recovery published ready state") },
+	err := runProxySession(t.Context(), Options{Mode: ModeSystemProxy, SOCKSAddr: socksAddr, HTTPAddr: httpAddr}, nil,
+		func(Snapshot) { t.Error("failed recovery published ready state") },
 		func(context.Context) (proxyTransaction, error) {
-			return nil, errors.Join(ErrProxyRecoveryBlocked, ErrSystemProxyConflict)
+			return nil, errors.Join(systemproxy.ErrRecoveryBlocked, systemproxy.ErrConflict)
 		},
 		func(context.Context, core.Options) (proxyConnection, error) {
 			t.Fatal("started login despite stale endpoint")
 			return nil, nil
 		})
-	if !errors.Is(err, ErrSystemProxyPrepare) || !errors.Is(err, ErrProxyRecoveryBlocked) {
+	if !errors.Is(err, ErrSystemProxyPrepare) || !errors.Is(err, systemproxy.ErrRecoveryBlocked) {
 		t.Fatalf("startup error = %v", err)
 	}
 }
+
+type blockingRestore struct {
+	fakeProxyTransaction
+	started chan struct{}
+	release chan struct{}
+}
+
+func (b *blockingRestore) Close() error {
+	close(b.started)
+	<-b.release
+	return b.closeErr
+}
+
+type observedConnection struct {
+	localTestConnection
+	ctx context.Context
+}
+
+func (c observedConnection) Done() <-chan struct{} { return c.ctx.Done() }
+func (c observedConnection) Err() error            { return context.Cause(c.ctx) }
+
+func TestProxyRestoresBeforeListenerShutdown(t *testing.T) {
+	for _, passive := range []bool{false, true} {
+		t.Run(fmt.Sprintf("passive=%t", passive), func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			socks, web := freeProxyAddresses(t)
+			txn := &blockingRestore{started: make(chan struct{}), release: make(chan struct{})}
+			release := sync.OnceFunc(func() { close(txn.release) })
+			defer release()
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusNoContent) }))
+			defer upstream.Close()
+			var c Controller
+			var coreCtx context.Context
+			var fail context.CancelCauseFunc
+			if err := c.startMode(ctx, ModeSystemProxy, func(ctx context.Context, ready func(Snapshot)) error {
+				return runProxySession(ctx, Options{Mode: ModeSystemProxy, SOCKSAddr: socks, HTTPAddr: web, StateFile: filepath.Join(t.TempDir(), "session.json")}, nil, ready,
+					func(context.Context) (proxyTransaction, error) { return txn, nil },
+					func(lifetime context.Context, _ core.Options) (proxyConnection, error) {
+						coreCtx, fail = context.WithCancelCause(lifetime)
+						return &observedConnection{ctx: coreCtx}, nil
+					})
+			}); err != nil {
+				t.Fatal(err)
+			}
+			waitForState(t, &c, Connected)
+			client := &http.Client{Timeout: time.Second, Transport: &http.Transport{Proxy: http.ProxyURL(&url.URL{Scheme: "http", Host: web})}}
+			defer client.CloseIdleConnections()
+			request := func(reuse bool) {
+				req, _ := http.NewRequestWithContext(ctx, "GET", upstream.URL, nil)
+				req = req.WithContext(httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{GotConn: func(info httptrace.GotConnInfo) {
+					if info.Reused != reuse {
+						t.Errorf("connection reuse = %t, want %t", info.Reused, reuse)
+					}
+				}}))
+				resp, err := client.Do(req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				resp.Body.Close()
+				if resp.StatusCode != http.StatusNoContent {
+					t.Fatalf("status %d", resp.StatusCode)
+				}
+			}
+			request(false)
+			lost := errors.New("uplink lost")
+			if passive {
+				fail(lost)
+			} else {
+				go func() { _ = c.Stop(ctx) }()
+			}
+			select {
+			case <-txn.started:
+			case <-ctx.Done():
+				t.Fatal("restore never started")
+			}
+			if !passive {
+				if coreCtx.Err() != nil {
+					t.Fatal("core stopped before restore")
+				}
+				request(true)
+				client.CloseIdleConnections()
+				request(false)
+			}
+			release()
+			state := waitForState(t, &c, Disconnected)
+			if passive != errors.Is(state.Err, lost) || state.CleanupErr != nil || coreCtx.Err() == nil {
+				t.Fatalf("after shutdown %+v, core %v", state, coreCtx.Err())
+			}
+			if conn, err := net.DialTimeout("tcp", web, time.Second); err == nil {
+				conn.Close()
+				t.Fatal("still listening after shutdown")
+			}
+		})
+	}
+}
+
+func TestDesktopProxyPreflightOnEveryAttempt(t *testing.T) {
+	for _, mode := range []Mode{ModeManual, ModeTUN} {
+		for _, login := range []string{"browser", "qr"} {
+			h, err := hustauth.NewDesktopHandler(login, 0, "", func(context.Context, image.Image) (func(), error) { return nil, nil })
+			if err != nil {
+				t.Fatal(err)
+			}
+			opts := Options{Mode: mode, ChallengeHandler: h}
+			for _, failure := range []error{nil, systemproxy.ErrUnavailable, systemproxy.ErrConflict, nil} {
+				called := false
+				warning, blocked := checkDesktopProxy(t.Context(), opts, func(context.Context) error { called = true; return failure })
+				if !called || (blocked != nil) != (failure != nil && login == "browser") || (warning != nil) != (failure != nil && login == "qr") {
+					t.Fatalf("%s/%s: warning=%v blocked=%v", mode, login, warning, blocked)
+				}
+			}
+		}
+	}
+}
+
+func (*fakeProxyTransaction) Check(context.Context) error { return nil }
+func (localTestConnection) Health() core.HealthSnapshot   { return core.HealthSnapshot{} }

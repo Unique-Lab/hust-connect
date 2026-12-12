@@ -6,8 +6,11 @@ package gui
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"image"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -17,8 +20,11 @@ import (
 	"fyne.io/fyne/v2/test"
 	"fyne.io/fyne/v2/widget"
 	"github.com/Unique-Lab/hust-connect/internal/controller"
+	"github.com/Unique-Lab/hust-connect/internal/core"
 	"github.com/Unique-Lab/hust-connect/internal/core/atrust"
 	"github.com/Unique-Lab/hust-connect/internal/hustauth"
+	"github.com/Unique-Lab/hust-connect/internal/platform"
+	"github.com/Unique-Lab/hust-connect/internal/systemproxy"
 )
 
 func TestConnectionIssueShowsStageWithoutErrorDetails(t *testing.T) {
@@ -27,6 +33,7 @@ func TestConnectionIssueShowsStageWithoutErrorDetails(t *testing.T) {
 		err  error
 		want string
 	}{
+		{errors.Join(atrust.ErrInvalidClientData, sensitive), "Rename client-data.json"},
 		{&atrust.SetupError{Stage: atrust.SetupGateway, Err: sensitive}, "gateway configuration"},
 		{&atrust.SetupError{Stage: atrust.SetupSignIn, Err: sensitive}, "Campus sign-in failed"},
 		{&atrust.SetupError{Stage: atrust.SetupResources, Err: sensitive}, "campus resource settings"},
@@ -116,6 +123,10 @@ func TestSessionWindow(t *testing.T) {
 func TestTunnelServerNamePassedToController(t *testing.T) {
 	ui, session, _ := fakeWindow(t)
 	ui.tunnelServerName = "vpn.example.test"
+	test.Tap(ui.settings)
+	overlay := ui.window.Canvas().Overlays().Top()
+	findObject(t, overlay, "tunnel TLS policy", func(label *widget.Label) bool { return label.Text == "Required" })
+	test.Tap(findButton(t, overlay, "Cancel"))
 	test.Tap(ui.action)
 	if got := session.tunnelServerName; got != ui.tunnelServerName {
 		t.Fatalf("controller TLS name = %q, want %q", got, ui.tunnelServerName)
@@ -198,7 +209,7 @@ func TestNetworkMode(t *testing.T) {
 	}
 	test.Tap(findButton(t, settings.Top(), "Close"))
 
-	session.publish(controller.Snapshot{Status: controller.Disconnected, Err: controller.ErrSystemProxyUnavailable})
+	session.publish(controller.Snapshot{Status: controller.Disconnected, Err: systemproxy.ErrUnavailable})
 	waitFor(t, events, func() bool { return ui.action.Text == "Connect" })
 	if ui.mode.Text != systemProxyMode || !strings.Contains(ui.issue.Text, "Manual proxy in Settings") {
 		t.Fatal("system proxy failure did not preserve the selected mode and explain how to change it")
@@ -206,7 +217,7 @@ func TestNetworkMode(t *testing.T) {
 }
 
 func TestDesktopTUNMode(t *testing.T) {
-	if !controller.DesktopTUNAvailable {
+	if !platform.Supported {
 		t.Skip("desktop TUN is available on Linux")
 	}
 	ui, session, events := fakeWindow(t)
@@ -216,13 +227,14 @@ func TestDesktopTUNMode(t *testing.T) {
 		return len(selectBox.Options) == 3 && selectBox.Options[2] == tunMode
 	})
 	network.SetSelected(tunMode)
+	findObject(t, settings.Top(), "disabled proxy", func(label *widget.Label) bool { return label.Text == "Off" })
 	test.Tap(findButton(t, settings.Top(), "Save"))
 	test.Tap(ui.action)
 	if session.State().Mode != controller.ModeTUN {
 		t.Fatal("Connect did not receive the saved TUN mode")
 	}
 	session.publish(controller.Snapshot{Status: controller.Connected, Mode: controller.ModeTUN})
-	waitFor(t, events, func() bool { return ui.session.Text == "Campus traffic routed through TUN" })
+	waitFor(t, events, func() bool { return ui.session.Text == "TUN active" })
 }
 
 func TestStartupProxyRecovery(t *testing.T) {
@@ -233,7 +245,7 @@ func TestStartupProxyRecovery(t *testing.T) {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-finish:
-			return errors.Join(controller.ErrSystemProxyConflict, errors.New("private proxy settings"))
+			return errors.Join(systemproxy.ErrConflict, errors.New("private proxy settings"))
 		}
 	})
 	if !ui.action.Disabled() || !ui.trayItem.Disabled {
@@ -253,22 +265,42 @@ func TestStartupProxyRecovery(t *testing.T) {
 
 func TestWindowShowsEffectiveProxyModeAndSanitizedWarning(t *testing.T) {
 	ui, session, events := fakeWindow(t)
-	session.publish(controller.Snapshot{
+	fallback := controller.Snapshot{
 		Status: controller.Connected, Mode: controller.ModeSystemProxy, EffectiveMode: controller.ModeManual,
 		ProxyIssue: errors.Join(controller.ErrSystemProxyApply, errors.New("private proxy settings")),
-	})
+	}
+	session.publish(fallback)
 	waitFor(t, events, func() bool { return strings.Contains(ui.issue.Text, "Local proxy is available") })
-	if ui.status.Text != "Connected" || ui.mode.Text != manualMode || !strings.Contains(ui.session.Text, controller.DefaultHTTPAddr) ||
+	if ui.status.Text != "Connected" || ui.mode.Text != manualMode || ui.session.Text != "Manual fallback" ||
 		strings.Contains(ui.issue.Text+strings.Join(ui.logs, "\n"), "private proxy settings") {
 		t.Fatalf("unexpected fallback UI: %s %s %s %s", ui.status.Text, ui.mode.Text, ui.session.Text, ui.issue.Text)
 	}
+	warning := ui.issue.Text
+	fallback.Health.DNSFailed = true
+	session.publish(fallback)
+	waitFor(t, events, func() bool { return strings.Contains(ui.issue.Text, "VPN DNS") })
+	fallback.Health.DNSFailed = false
+	session.publish(fallback)
+	waitFor(t, events, func() bool { return ui.issue.Text == warning })
+	if row := ui.home.Objects[9]; row.MinSize().Width > row.Size().Width {
+		t.Fatalf("session row needs %v, available %v", row.MinSize(), row.Size())
+	}
+	test.Tap(ui.settings)
+	overlay := ui.window.Canvas().Overlays().Top()
+	findObject(t, overlay, "effective mode", func(box *widget.Select) bool { return box.Disabled() && box.Selected == manualMode })
+	for _, want := range []string{controller.DefaultHTTPAddr, controller.DefaultSOCKSAddr, "Requested System proxy", "Not verified"} {
+		findObject(t, overlay, want, func(label *widget.Label) bool { return strings.Contains(label.Text, want) })
+	}
 	session.publish(controller.Snapshot{Status: controller.Disconnected, Mode: controller.ModeSystemProxy})
 	waitFor(t, events, func() bool { return !ui.issue.Visible() })
+	if ui.window.Canvas().Overlays().Top() != nil {
+		t.Fatal("stale read-only settings remained open after disconnect")
+	}
 }
 
 func TestQuitReportsProxyRestoreFailure(t *testing.T) {
 	ui, session, events := fakeWindow(t)
-	session.stopErr = controller.ErrSystemProxyConflict
+	session.stopErr = systemproxy.ErrConflict
 	test.Tap(ui.action)
 	ui.closeWindow()
 	select {
@@ -417,11 +449,16 @@ func (session *fakeSession) publish(snapshot controller.Snapshot) {
 
 func fakeWindow(t *testing.T) (*sessionWindow, *fakeSession, <-chan func()) {
 	t.Helper()
-	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
 	session := &fakeSession{
-		ctx: ctx, changed: make(chan struct{}), stopStarted: make(chan struct{}), stopRelease: make(chan struct{}),
+		ctx: t.Context(), changed: make(chan struct{}), stopStarted: make(chan struct{}), stopRelease: make(chan struct{}),
 	}
+	ui, events := testWindow(t, session)
+	return ui, session, events
+}
+
+func testWindow(t *testing.T, session sessionController) (*sessionWindow, <-chan func()) {
+	t.Helper()
+	ctx := t.Context()
 	events := make(chan func(), 32)
 	app := &quitApp{App: test.NewApp()}
 	ui := newSessionWindow(ctx, app, session, func(event func()) {
@@ -432,7 +469,7 @@ func fakeWindow(t *testing.T) (*sessionWindow, *fakeSession, <-chan func()) {
 	}, false)
 	ui.window.Show()
 	go ui.watch()
-	return ui, session, events
+	return ui, events
 }
 
 func waitFor(t *testing.T, events <-chan func(), ready func() bool) {
@@ -446,5 +483,81 @@ func waitFor(t *testing.T, events <-chan func(), ready func() bool) {
 		case <-deadline.C:
 			t.Fatal("window state did not update")
 		}
+	}
+}
+
+type exitSession struct {
+	controller.Controller
+	state   controller.Snapshot
+	stopErr error
+}
+
+func (s *exitSession) State() controller.Snapshot { return s.state }
+func (s *exitSession) Stop(context.Context) error { return s.stopErr }
+
+func TestExitCleanup(t *testing.T) {
+	private := errors.New("private details")
+	for _, tc := range []struct {
+		mode controller.Mode
+		stop error
+		want string
+	}{
+		{controller.ModeSystemProxy, private, "system-proxy"},
+		{controller.ModeTUN, errors.Join(context.Canceled, private), "TUN"},
+		{controller.ModeManual, nil, ""},
+		{controller.ModeTUN, context.Canceled, ""},
+	} {
+		err := stopOnExit(&exitSession{state: controller.Snapshot{Mode: tc.mode}, stopErr: tc.stop})
+		if tc.want == "" && err != nil || tc.want != "" && (err == nil || !strings.Contains(err.Error(), tc.want) || strings.Contains(err.Error(), private.Error())) {
+			t.Errorf("exit error = %v, want %q", err, tc.want)
+		}
+	}
+}
+
+func TestHelperErrorNeverReachesSharedLogs(t *testing.T) {
+	ui, session, events := fakeWindow(t)
+	session.publish(controller.Snapshot{Status: controller.Disconnected, Mode: controller.ModeTUN, Err: errors.Join(platform.ErrDesktopTUN, errors.New("private 192.0.2.0/24 dev eth0"))})
+	waitFor(t, events, func() bool { return ui.issue.Text != "" })
+	if strings.Contains(ui.issue.Text+strings.Join(ui.logs, " "), "192.0.2.") {
+		t.Fatal("helper output reached shareable log")
+	}
+}
+
+func TestLegacyDesktopSettings(t *testing.T) {
+	app := test.NewApp()
+	defer app.Quit()
+	prefs := app.Preferences()
+	prefs.SetString(loginKey, "qr")
+	dir := t.TempDir()
+	path := filepath.Join(dir, "preferences.json")
+	browser := filepath.Join(t.TempDir(), "browser")
+	data, err := json.Marshal(map[string]string{loginKey: "browser", networkModeKey: "system-proxy", browserKey: browser, "extra": "ignored"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if !importPreferences(prefs, path) || prefs.String(loginKey) != "qr" || prefs.String(networkModeKey) != "system-proxy" || prefs.String(browserKey) != browser || prefs.String("extra") != "" {
+		t.Fatal("old preferences not migrated selectively")
+	}
+	prefs.SetString(browserKey, "")
+	if importPreferences(prefs, path) || prefs.String(browserKey) != "" {
+		t.Fatal("migration overwrote current preference")
+	}
+}
+
+func TestConnectedHealthRecovery(t *testing.T) {
+	ui, session, events := fakeWindow(t)
+	session.publish(controller.Snapshot{Status: controller.Connected, Health: controller.Health{HealthSnapshot: core.HealthSnapshot{UnavailableGroups: 1, DNSFailed: true, GatewayCheckFailed: true}}})
+	waitFor(t, events, func() bool { return strings.Contains(ui.issue.Text, "VPN DNS") })
+	if !strings.Contains(ui.issue.Text, "gateway identity check failed") || !strings.Contains(ui.issue.Text, "groups (1)") || ui.session.Text != "Authenticated" {
+		t.Fatalf("health lost session state: %s, %s", ui.issue.Text, ui.session.Text)
+	}
+	session.publish(controller.Snapshot{Status: controller.Connected, Health: controller.Health{HealthSnapshot: core.HealthSnapshot{Refreshes: 1}}})
+	waitFor(t, events, func() bool { return !ui.issue.Visible() })
+	logs := strings.Join(ui.logs, " ")
+	if !strings.Contains(logs, "Network checks recovered") || !strings.Contains(logs, "Session refreshed") {
+		t.Fatal(logs)
 	}
 }

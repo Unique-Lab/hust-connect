@@ -8,6 +8,6 @@ package gui
 
 import "fyne.io/fyne/v2"
 
-func PrepareClientFrame() bool { return false }
+func PrepareClientFrame(bool) (bool, error) { return false, nil }
 
 func frameMinimizer(fyne.Window) func() { return nil }

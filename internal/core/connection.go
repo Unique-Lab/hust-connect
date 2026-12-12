@@ -30,7 +30,7 @@ type Options struct {
 	LoginMethod      auth.LoginMethod
 	ChallengeHandler authchallenge.Handler
 	ClientData       []byte
-	SaveClientData   func([]byte) error
+	SaveClientData   func(data []byte, resumed bool) error
 	// UnderlayDialer must bypass the TUN for both socket connections and any
 	// hostname resolution it performs. Required when serving TUN traffic.
 	UnderlayDialer atrust.UnderlayDialer

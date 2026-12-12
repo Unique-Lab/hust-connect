@@ -6,6 +6,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/tls"
 	"encoding/binary"
@@ -21,6 +22,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -28,12 +30,14 @@ import (
 
 	"github.com/Unique-Lab/hust-connect/internal/controller"
 	"github.com/Unique-Lab/hust-connect/internal/core/atrust/auth"
+	"github.com/Unique-Lab/hust-connect/internal/platform"
+	"github.com/Unique-Lab/hust-connect/internal/state"
 )
 
 func TestParseTUNMode(t *testing.T) {
 	opts, err := parseOptions([]string{"--mode", "tun", "--state-file", "test-session.json", "--socks-bind=", "--http-bind="}, io.Discard)
-	if controller.DesktopTUNAvailable {
-		if err != nil || opts.mode != "tun" {
+	if platform.Supported {
+		if err != nil || opts.Mode != "tun" {
 			t.Fatalf("options = %+v, error = %v", opts, err)
 		}
 	} else if err == nil {
@@ -41,13 +45,47 @@ func TestParseTUNMode(t *testing.T) {
 	}
 }
 
+func isolateProxyJournal(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	for _, name := range []string{"HOME", "LOCALAPPDATA", "XDG_STATE_HOME", "XDG_CONFIG_HOME"} {
+		t.Setenv(name, dir)
+	}
+	path, err := state.DefaultPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return filepath.Join(filepath.Dir(path), "system-proxy.json")
+}
+
+func TestStartupStopsBeforeLoginWithUnrecoverableProxy(t *testing.T) {
+	path := isolateProxyJournal(t)
+	if err := state.Save(path, []byte("broken journal")); err != nil {
+		t.Fatal(err)
+	}
+	for _, mode := range []controller.Mode{controller.ModeManual, controller.ModeTUN} {
+		cfg := options{loginMode: "browser", Options: controller.Options{Mode: mode, StateFile: filepath.Join(t.TempDir(), "session.json")}}
+		err := run(t.Context(), cfg)
+		if err == nil || !strings.Contains(err.Error(), "--recover-system-proxy") {
+			t.Fatalf("mode %s startup error = %v", mode, err)
+		}
+		if got, err := state.Load(path); err != nil || string(got) != "broken journal" {
+			t.Fatalf("journal changed: %q, %v", got, err)
+		}
+	}
+}
+
 func TestRunWithSavedSession(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("os.Process.Signal(os.Interrupt) is unsupported on Windows")
+	}
 	if len(os.Args) > 2 && os.Args[2] == "--" {
 		os.Args = append(os.Args[:1], os.Args[3:]...)
 		main()
 		return
 	}
 
+	isolateProxyJournal(t)
 	node, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -109,8 +147,10 @@ func TestRunWithSavedSession(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestRunWithSavedSession$", "--",
-		"--gateway", gatewayHost, "--ca-file", caPath, "--state-file", statePath,
+		"--diagnostics", "--gateway", gatewayHost, "--ca-file", caPath, "--state-file", statePath,
 		"--login", "qr", "--socks-bind", "127.0.0.1:0", "--http-bind", "127.0.0.1:0")
+	var summary bytes.Buffer
+	cmd.Stdout = &summary
 	stderr, err := cmd.StderrPipe()
 	if err != nil {
 		t.Fatal(err)
@@ -184,6 +224,15 @@ func TestRunWithSavedSession(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("CLI did not exit after SIGINT")
+	}
+	report := summary.String()
+	if !strings.Contains(report, "verify_node=true") || strings.Count(report, "ready=manual proxy=ok") != 1 || !strings.Contains(report, "result=") {
+		t.Fatalf("missing diagnostics: %q", report)
+	}
+	for _, private := range []string{savedSID, gatewayHost, "test-user", "campus.test", "192.0.2.10", dir, proxyAddr} {
+		if strings.Contains(report, private) {
+			t.Fatal("private data in CLI summary")
+		}
 	}
 }
 
@@ -287,8 +336,74 @@ func TestOnlyCanceledDoesNotHideCleanupFailure(t *testing.T) {
 		{fmt.Errorf("stop: %w", errors.Join(context.Canceled, cleanup)), false},
 		{cleanup, false}, {context.DeadlineExceeded, false},
 	} {
-		if got := isOnlyCanceled(tc.err); got != tc.want {
+		if got := controller.IsOnlyCanceled(tc.err); got != tc.want {
 			t.Errorf("isOnlyCanceled(%v) = %v, want %v", tc.err, got, tc.want)
 		}
+	}
+}
+
+func TestMalformedSessionRecoveryHint(t *testing.T) {
+	isolateProxyJournal(t)
+	path := filepath.Join(t.TempDir(), "broken.json")
+	const broken = `{"secret":"private",`
+	if err := state.Save(path, []byte(broken)); err != nil {
+		t.Fatal(err)
+	}
+	cfg := options{loginMode: "qr", Options: controller.Options{Gateway: "127.0.0.1:443", SOCKSAddr: "127.0.0.1:0", HTTPAddr: "127.0.0.1:0", StateFile: path}}
+	err := run(t.Context(), cfg)
+	if err == nil || !strings.Contains(err.Error(), "--state-file") || strings.Contains(err.Error(), "private") {
+		t.Fatalf("session recovery: %v", err)
+	}
+	if data, err := state.Load(path); err != nil || string(data) != broken {
+		t.Fatal("original session was changed")
+	}
+}
+
+func TestDirectQRContinuesPastPendingDesktopRecovery(t *testing.T) {
+	path := isolateProxyJournal(t)
+	for _, key := range []string{"XDG_CURRENT_DESKTOP", "WAYLAND_DISPLAY", "DISPLAY"} {
+		t.Setenv(key, "")
+	}
+	if err := state.Save(path, []byte("invalid journal")); err != nil {
+		t.Fatal(err)
+	}
+	cfg := options{loginMode: "qr", Options: controller.Options{Mode: controller.ModeManual, StateFile: t.TempDir()}}
+	if err := run(t.Context(), cfg); err == nil || !strings.Contains(err.Error(), "load session state") {
+		t.Fatalf("direct QR did not reach session load: %v", err)
+	}
+	if got, err := state.Load(path); err != nil || string(got) != "invalid journal" {
+		t.Fatalf("journal changed: %s, %v", got, err)
+	}
+}
+
+func TestSharingRequiresOptIn(t *testing.T) {
+	for _, addr := range []string{"0.0.0.0:1080", ":1080", "[::]:1080", "192.0.2.1:1080", "proxy.example:1080"} {
+		for _, flag := range []string{"--http-bind", "--socks-bind"} {
+			args := []string{flag, addr, "--state-file", "test.json"}
+			if _, err := parseOptions(args, io.Discard); err == nil {
+				t.Errorf("allowed %s %s", flag, addr)
+			}
+			if _, err := parseOptions(append(args, "--allow-lan"), io.Discard); err != nil {
+				t.Errorf("explicit sharing: %v", err)
+			}
+		}
+	}
+	for _, addr := range []string{"127.0.0.2:1080", "[::1]:1080", "localhost:1080"} {
+		if _, err := parseOptions([]string{"--http-bind", addr, "--state-file", "test.json"}, io.Discard); err != nil {
+			t.Error(err)
+		}
+	}
+}
+
+func TestDiagnosticResult(t *testing.T) {
+	private := errors.New("192.0.2.1 private account")
+	if got := diagnosticResult(errors.Join(controller.ErrSystemProxyRestore, private)); got != "proxy-restore-failed" {
+		t.Fatal(got)
+	}
+	if got := diagnosticResult(private); got != "failed" {
+		t.Fatal(got)
+	}
+	if got := diagnosticResult(context.Canceled); got != "stopped" {
+		t.Fatal(got)
 	}
 }

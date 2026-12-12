@@ -8,6 +8,8 @@ import (
 	"context"
 	"errors"
 	"sync"
+
+	"github.com/Unique-Lab/hust-connect/internal/core"
 )
 
 type Status uint8
@@ -20,11 +22,13 @@ const (
 )
 
 type Snapshot struct {
+	Health        Health
 	Status        Status
 	Mode          Mode  // requested mode
 	EffectiveMode Mode  // actual mode once connected
 	ProxyIssue    error // nonfatal setup or rollback warning
 	Err           error
+	CleanupErr    error // retained if the session finished before Stop could join it
 }
 
 // Controller manages one asynchronous session. Its zero value is ready to use.
@@ -66,7 +70,6 @@ func (c *Controller) setStateLocked(state Snapshot) {
 }
 
 // Start returns when the connection attempt is accepted, before it is ready.
-// In TUN mode, acceptance transfers ownership of the packet device.
 func (c *Controller) Start(ctx context.Context, opts Options) error {
 	if opts.Mode == "" {
 		opts.Mode = ModeManual
@@ -75,12 +78,12 @@ func (c *Controller) Start(ctx context.Context, opts Options) error {
 		config := *opts.TUN
 		opts.TUN = &config
 	}
-	return c.startMode(ctx, opts.Mode, func(ctx context.Context, ready func(SessionStatus)) error {
-		return RunWithStatus(ctx, opts, ready)
+	return c.startMode(ctx, opts.Mode, func(ctx context.Context, publish func(Snapshot)) error {
+		return Run(ctx, opts, publish)
 	})
 }
 
-func (c *Controller) startMode(ctx context.Context, mode Mode, run func(context.Context, func(SessionStatus)) error) error {
+func (c *Controller) startMode(ctx context.Context, mode Mode, run func(context.Context, func(Snapshot)) error) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.active != nil {
@@ -95,59 +98,82 @@ func (c *Controller) startMode(ctx context.Context, mode Mode, run func(context.
 	c.active = active
 	c.setStateLocked(Snapshot{Status: Connecting, Mode: mode})
 	go func() {
-		err := run(ctx, func(result SessionStatus) {
+		err := run(ctx, func(result Snapshot) {
 			c.mu.Lock()
 			defer c.mu.Unlock()
-			if c.state.Status == Connecting && ctx.Err() == nil {
-				c.setStateLocked(Snapshot{Status: Connected, Mode: mode, EffectiveMode: result.EffectiveMode, ProxyIssue: result.ProxyIssue})
+			if ctx.Err() == nil {
+				c.setStateLocked(result)
 			}
 		})
 
 		c.mu.Lock()
 		defer c.mu.Unlock()
 		var proxyCleanup *proxyRestoreError
-		if errors.As(err, &proxyCleanup) {
+		var tunCleanup *core.TUNCloseError
+		switch {
+		case errors.As(err, &proxyCleanup):
 			active.cleanupErr = proxyCleanup
-		}
-		if mode == ModeTUN {
-			if err == context.Canceled {
-				err = nil
-			}
-			if ctx.Err() != nil {
-				active.cleanupErr = err
-			}
-		} else if ctx.Err() != nil && errors.Is(err, context.Canceled) && proxyCleanup == nil {
+		case errors.As(err, &tunCleanup):
+			active.cleanupErr = tunCleanup
+		case (ctx.Err() != nil || mode == ModeTUN) && IsOnlyCanceled(err):
 			err = nil
 		}
 		cancel()
 		c.active = nil
-		c.setStateLocked(Snapshot{Status: Disconnected, Mode: mode, Err: err})
+		c.setStateLocked(Snapshot{Status: Disconnected, Mode: mode, Err: err, CleanupErr: active.cleanupErr})
 		close(active.done)
 	}()
 	return nil
 }
 
 // Stop cancels the session and waits for cleanup. Its context bounds the wait.
+// Until the next Start, late callers get the last cleanup result as well.
 func (c *Controller) Stop(ctx context.Context) error {
 	c.mu.Lock()
 	active := c.active
-	if active != nil && c.state.Status != Disconnecting {
+	if active == nil {
+		err := c.state.CleanupErr
+		c.mu.Unlock()
+		return err
+	}
+	if c.state.Status != Disconnecting {
 		active.cancel()
 		state := c.state
 		state.Status = Disconnecting
 		c.setStateLocked(state)
 	}
 	c.mu.Unlock()
-	if active == nil {
-		return nil
-	}
 	select {
 	case <-active.done:
-		if active.cleanupErr != nil {
-			return active.cleanupErr
-		}
-		return nil
+		return active.cleanupErr
 	case <-ctx.Done():
 		return ctx.Err()
+	}
+}
+
+// IsOnlyCanceled preserves cleanup errors joined with a normal interrupt.
+func IsOnlyCanceled(err error) bool {
+	if _, cleanup := err.(*core.TUNCloseError); cleanup {
+		return false
+	}
+	if err == context.Canceled {
+		return true
+	}
+	switch err := err.(type) {
+	case interface{ Unwrap() []error }:
+		causes := err.Unwrap()
+		if len(causes) == 0 {
+			return false
+		}
+		for _, cause := range causes {
+			if !IsOnlyCanceled(cause) {
+				return false
+			}
+		}
+		return true
+	case interface{ Unwrap() error }:
+		return IsOnlyCanceled(err.Unwrap())
+	default:
+		return errors.Is(err, context.Canceled)
 	}
 }
