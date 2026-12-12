@@ -41,9 +41,9 @@ func (c *Connection) RunTUN(ctx context.Context, device PacketDevice, options TU
 	if err := c.Err(); err != nil {
 		cancel(err)
 	}
-	return tun.Run(ctx, device, options, ready, c.router.policy.generation, c.router.LookupTUNHost,
+	return tun.Run(ctx, device, options, ready, c.router.policy.generation, c.router.LookupTUNHost, isCampusHost,
 		func(ctx context.Context, network, address string, captured netip.Addr, synthetic bool) (net.Conn, error) {
-			allowDeniedFallback := network == "tcp4" && !synthetic && isPublicTUNIPv4(captured)
+			allowDeniedFallback := network == "tcp4" && !synthetic && IsPublicTUNIPv4(captured)
 			return c.dialContext(ctx, network, address, allowDeniedFallback)
 		})
 }
@@ -53,7 +53,8 @@ var (
 	benchmarkIPv4Space = netip.MustParsePrefix("198.18.0.0/15")
 )
 
-func isPublicTUNIPv4(ip netip.Addr) bool {
+// IsPublicTUNIPv4 excludes private, shared and synthetic address space.
+func IsPublicTUNIPv4(ip netip.Addr) bool {
 	return ip.Is4() && ip.IsGlobalUnicast() && !ip.IsPrivate() &&
 		!sharedIPv4Space.Contains(ip) && !benchmarkIPv4Space.Contains(ip)
 }

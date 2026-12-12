@@ -119,6 +119,9 @@ func TestSplitDNSSelection(t *testing.T) {
 		host, server, app, wantIP string
 	}{
 		{"HUST.EDU.CN.", "202.114.0.131", "", "192.0.2.7"},
+		{"bar.tjmu.edu.cn", "202.114.0.131", "", "192.0.2.7"},
+		{"tjmu.edu.cn", "202.114.0.131", "", "192.0.2.7"},
+		{"faketjmu.edu.cn", "", "", "192.0.2.7"},
 		{"gcxl.hust.edu.cn", "202.114.0.131", "", "192.0.2.7"},
 		{"dynamic.hust.edu.cn", "202.114.0.131", "domain", "192.0.2.7"},
 		{"static.hust.edu.cn", "", "domain", "192.0.2.10"},

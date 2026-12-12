@@ -5,6 +5,7 @@
 package core
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -48,6 +49,7 @@ func TestRunTUNPacketFlows(t *testing.T) {
 	privateCampusIP := netip.MustParseAddr("10.42.108.232")
 	campusDNS := net.ParseIP("202.114.0.131")
 	dnsIP := netip.MustParseAddr("192.0.2.53")
+	fallback := []netip.Addr{netip.MustParseAddr("192.0.2.54"), netip.MustParseAddr("192.0.2.55")}
 	prefix := netip.MustParsePrefix("198.18.0.0/24")
 	const port = 8443
 	const httpsPort = 443
@@ -55,7 +57,21 @@ func TestRunTUNPacketFlows(t *testing.T) {
 	vpn := tunTestVPN{t: t, campusIP: campusIP, hostIP: hostIP}
 	direct := func(_ context.Context, network, address string) (net.Conn, error) {
 		switch {
-		case network == "udp4" && address == netip.AddrPortFrom(hostIP, port).String(),
+		case network == "tcp4" && address == netip.AddrPortFrom(fallback[1], 53).String():
+			return tunTestDNS(publicCampusIP), nil
+		case network == "udp4" && address == netip.AddrPortFrom(fallback[0], 53).String():
+			return tunTestPeer(func(conn net.Conn) []byte {
+				var buf [512]byte
+				n, err := conn.Read(buf[:])
+				if err != nil || n < 12 {
+					return nil
+				}
+				// Preserve the complete wire query in a response with no answers.
+				buf[2] |= 0x80
+				return buf[:n]
+			}), nil
+		case network == "tcp4" && address == netip.AddrPortFrom(fallback[0], httpsPort).String(),
+			network == "udp4" && address == netip.AddrPortFrom(hostIP, port).String(),
 			network == "tcp4" && address == netip.AddrPortFrom(hostIP, httpsPort).String(),
 			network == "tcp4" && address == netip.AddrPortFrom(publicCampusIP, httpsPort).String():
 		default:
@@ -85,7 +101,7 @@ func TestRunTUNPacketFlows(t *testing.T) {
 	result := make(chan error, 1)
 	ready := make(chan struct{})
 	go func() {
-		result <- connection.RunTUN(ctx, tunTestDevice{device}, TUNOptions{DNS: dnsIP, DomainPrefix: prefix, Counters: &counters}, func() {
+		result <- connection.RunTUN(ctx, tunTestDevice{device}, TUNOptions{DNS: dnsIP, FallbackDNS: fallback, DomainPrefix: prefix, Counters: &counters}, func() {
 			close(ready)
 		})
 	}()
@@ -101,15 +117,19 @@ func TestRunTUNPacketFlows(t *testing.T) {
 
 	var fake netip.Addr
 	for _, tc := range []struct {
-		host string
-		want netip.Addr
-		tcp  bool
+		server netip.Addr
+		host   string
+		want   netip.Addr
+		tcp    bool
 	}{
-		{"private.example.", prefix.Addr().Next(), false},
-		{"service.hust.edu.cn.", campusIP, false},
-		{"public.example.", hostIP, true},
+		{dnsIP, "private.example.", prefix.Addr().Next(), false},
+		{fallback[0], "gcxl.hust.edu.cn.", campusIP, false},
+		{fallback[1], "bar.tjmu.edu.cn.", campusIP, true},
+		{dnsIP, "service.hust.edu.cn.", campusIP, false},
+		{dnsIP, "public.example.", hostIP, true},
+		{fallback[1], "fakehust.edu.cn.", publicCampusIP, true},
 	} {
-		conn := tunTestDial(t, ctx, app, tc.tcp, dnsIP, 53)
+		conn := tunTestDial(t, ctx, app, tc.tcp, tc.server, 53)
 		query := dnsmessage.Message{Header: dnsmessage.Header{ID: 7}, Questions: []dnsmessage.Question{{
 			Name: dnsmessage.MustNewName(tc.host), Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET,
 		}}}
@@ -159,12 +179,44 @@ func TestRunTUNPacketFlows(t *testing.T) {
 		}
 	}
 
+	// A resolver may reuse a socket for public and campus queries.
+	mixed := tunTestDial(t, ctx, app, false, fallback[0], 53)
+	for _, host := range []string{"example.org.", "GcXl.HuSt.EdU.Cn.", "tjmu.edu.cn.example.org."} {
+		query := dnsmessage.Message{Header: dnsmessage.Header{ID: 42, RecursionDesired: true}, Questions: []dnsmessage.Question{{
+			Name: dnsmessage.MustNewName(host), Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET,
+		}}}
+		packet, err := query.Pack()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := mixed.Write(packet); err != nil {
+			t.Fatal(err)
+		}
+		var buf [512]byte
+		n, err := mixed.Read(buf[:])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if host == "GcXl.HuSt.EdU.Cn." {
+			var reply dnsmessage.Message
+			if err := reply.Unpack(buf[:n]); err != nil || len(reply.Answers) != 1 || reply.Answers[0].Body.(*dnsmessage.AResource).A != campusIP.As4() {
+				t.Fatalf("campus reply = %+v, %v", reply, err)
+			}
+		} else {
+			packet[2] |= 0x80
+			if !bytes.Equal(packet, buf[:n]) {
+				t.Fatalf("public DNS reply altered for %s", host)
+			}
+		}
+	}
+
 	for _, tc := range []struct {
 		tcp  bool
 		ip   netip.Addr
 		port uint16
 		want string
 	}{
+		{true, fallback[0], httpsPort, "direct"},
 		{true, fake, port, "tunnel"},
 		{true, fake, httpsPort, "direct"},
 		{true, publicCampusIP, httpsPort, "direct"},
@@ -257,6 +309,12 @@ func TestRunTUNPreservesDeviceErrors(t *testing.T) {
 }
 
 func TestTUNDNSCampusFailureStaysInCampusView(t *testing.T) {
+	for _, server := range []string{"192.0.2.53", "192.0.2.54"} {
+		t.Run(server, func(t *testing.T) { testCampusFailure(t, netip.MustParseAddr(server)) })
+	}
+}
+
+func testCampusFailure(t *testing.T, server netip.Addr) {
 	publicDNS := &net.Resolver{PreferGo: true, Dial: func(context.Context, string, string) (net.Conn, error) {
 		t.Error("campus DNS query reached the public resolver")
 		return nil, errors.New("unexpected public DNS query")
@@ -273,7 +331,7 @@ func TestTUNDNSCampusFailureStaysInCampusView(t *testing.T) {
 	done := make(chan error, 1)
 	go func() {
 		done <- connection.RunTUN(ctx, tunTestDevice{device}, TUNOptions{
-			DNS: dnsIP, DomainPrefix: netip.MustParsePrefix("198.18.0.0/24"),
+			DNS: dnsIP, FallbackDNS: []netip.Addr{netip.MustParseAddr("192.0.2.54")}, DomainPrefix: netip.MustParsePrefix("198.18.0.0/24"),
 		}, func() { close(ready) })
 	}()
 	select {
@@ -284,7 +342,7 @@ func TestTUNDNSCampusFailureStaysInCampusView(t *testing.T) {
 		t.Fatal("TUN did not start")
 	}
 	app := tunTestNetwork(t, ctx, appLink, nil)
-	client := tunTestDial(t, ctx, app, false, dnsIP, 53)
+	client := tunTestDial(t, ctx, app, false, server, 53)
 	query := dnsmessage.Message{Questions: []dnsmessage.Question{{
 		Name: dnsmessage.MustNewName("service.hust.edu.cn."), Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET,
 	}}}

@@ -33,6 +33,7 @@ import java.net.InetAddress;
 import java.time.LocalTime;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayDeque;
+import java.util.LinkedHashSet;
 import java.util.Locale;
 import java.util.Objects;
 import java.util.TreeSet;
@@ -106,18 +107,22 @@ public final class ConnectionService extends VpnService {
                     localPrefixes.add(address.toString());
                 }
             }
-            InetAddress dns = null;
+            // Keep the preferred IPv4 server first. A secondary DNS change
+            // must also rebuild the split routes for this uplink.
+            LinkedHashSet<String> servers = new LinkedHashSet<>();
+            InetAddress ipv6 = null;
             for (InetAddress server : properties.getDnsServers()) {
                 if (server instanceof Inet4Address) {
-                    dns = server;
-                    break;
-                }
-                if (dns == null && !server.isLinkLocalAddress()) {
-                    dns = server;
+                    servers.add(server.getHostAddress());
+                } else if (ipv6 == null && !server.isLinkLocalAddress()) {
+                    ipv6 = server;
                 }
             }
-            changeNetwork(dns == null ? null :
-                    new Uplink(changed, dns.getHostAddress(), String.join("\n", localPrefixes)));
+            if (servers.isEmpty() && ipv6 != null) {
+                servers.add(ipv6.getHostAddress());
+            }
+            changeNetwork(servers.isEmpty() ? null :
+                    new Uplink(changed, String.join("\n", servers), String.join("\n", localPrefixes)));
         }
 
         @Override

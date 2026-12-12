@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -29,6 +30,8 @@ var (
 type Options struct {
 	// DNS is the virtual DNS address configured on the TUN interface.
 	DNS netip.Addr
+	// FallbackDNS lists routed resolvers where only campus queries use split DNS.
+	FallbackDNS []netip.Addr
 	// DomainPrefix is reserved and routed to TUN by the platform. It holds
 	// synthetic addresses for domain resources so shared IPs stay distinct.
 	DomainPrefix netip.Prefix
@@ -81,6 +84,7 @@ func (d meteredTUN) WritePacket(p []byte) (int, error) {
 // The platform configures routing and supplies a device whose Close unblocks I/O.
 func Run(ctx context.Context, device PacketDevice, options Options, ready func(), generation uint64,
 	lookup func(context.Context, string) ([]net.IP, bool, error),
+	isCampusHost func(string) bool,
 	dial func(context.Context, string, string, netip.Addr, bool) (net.Conn, error),
 ) error {
 	if device == nil {
@@ -97,13 +101,21 @@ func Run(ctx context.Context, device PacketDevice, options Options, ready func()
 		device = meteredTUN{PacketDevice: device, counters: options.Counters}
 	}
 
-	dns := newTUNDNS(options.DomainPrefix, func(ctx context.Context, host string) ([]net.IP, bool, error) {
+	dns := newTUNDNS(options.DomainPrefix, isCampusHost, func(ctx context.Context, host string) ([]net.IP, bool, error) {
 		return lookup(log.StartRouteTrace(ctx, "tun-dns", generation), host)
 	})
 	return netstack.RunTUN(ctx, device, mtu, ready, func(ctx context.Context, network string, destination netip.AddrPort, client net.Conn) {
-		if destination.Addr() == options.DNS && destination.Port() == 53 {
-			dns.serve(ctx, network, client)
-			return
+		if destination.Port() == 53 {
+			switch {
+			case destination.Addr() == options.DNS:
+				dns.serve(ctx, network, client, nil)
+				return
+			case slices.Contains(options.FallbackDNS, destination.Addr()):
+				dns.serve(ctx, network, client, func(ctx context.Context) (net.Conn, error) {
+					return dial(ctx, network+"4", destination.String(), destination.Addr(), false)
+				})
+				return
+			}
 		}
 
 		ctx = log.StartRouteTrace(ctx, "tun", generation)
