@@ -21,7 +21,7 @@ const (
 	qrWaitPrompt = "Waiting for HUST authorization (Ctrl+C cancels).\n"
 )
 
-// PresentTerminal displays a QR code as Unicode Braille or as a temporary PNG.
+// PresentTerminal displays a QR code as Unicode half blocks or as a temporary PNG.
 // Call the returned cleanup function, if non-nil, when the login attempt ends.
 func PresentTerminal(output io.Writer, code barcode.Barcode) (func(), error) {
 	file, ok := output.(*os.File)
@@ -35,12 +35,9 @@ func PresentTerminal(output io.Writer, code barcode.Barcode) (func(), error) {
 	return presentTerminalQR(output, code, cols, rows)
 }
 
-// QR sides are 4n+1 modules. Four dots above and left, three below
-// and right make the result fit whole 2x4 Braille cells.
-func brailleArea(bounds image.Rectangle) image.Rectangle {
-	area := bounds.Inset(-quietZone)
-	area.Max = area.Max.Sub(image.Pt(1, 1))
-	return area
+// Each row holds two modules. Leave one blank row above and below.
+func halfBlockArea(bounds image.Rectangle) image.Rectangle {
+	return bounds.Inset(-2)
 }
 
 func presentTerminalQR(output io.Writer, code barcode.Barcode, cols, rows int) (func(), error) {
@@ -48,9 +45,8 @@ func presentTerminalQR(output io.Writer, code barcode.Barcode, cols, rows int) (
 		return presentQRFile(output, code)
 	}
 
-	// Each Braille cell encodes two columns and four rows of QR modules.
-	area := brailleArea(code.Bounds())
-	width, height := (area.Dx()+1)/2, (area.Dy()+3)/4
+	area := halfBlockArea(code.Bounds())
+	width, height := area.Dx(), (area.Dy()+1)/2
 	lineWidth := max(cols, width)
 	promptRows := func(prompt string) int {
 		n := len(strings.TrimSuffix(prompt, "\n"))
@@ -63,7 +59,7 @@ func presentTerminalQR(output io.Writer, code barcode.Barcode, cols, rows int) (
 		}
 		return presentQRFile(output, code)
 	}
-	return nil, writeBrailleQR(output, code)
+	return nil, writeHalfBlockQR(output, code)
 }
 
 func presentQRFile(output io.Writer, code barcode.Barcode) (func(), error) {
@@ -87,30 +83,33 @@ func presentQRFile(output io.Writer, code barcode.Barcode) (func(), error) {
 	return remove, nil
 }
 
-func writeBrailleQR(output io.Writer, code image.Image) error {
+func writeHalfBlockQR(output io.Writer, code image.Image) error {
 	bounds := code.Bounds()
-	area := brailleArea(bounds)
-	// Unicode Braille bits 0–2 and 3–5 run down each column. Bits 6 and 7
-	// are the bottom pair. Leave dots beyond the quiet zone unlit.
-	dots := [8]image.Point{{0, 0}, {0, 1}, {0, 2}, {1, 0}, {1, 1}, {1, 2}, {0, 3}, {1, 3}}
+	area := halfBlockArea(bounds)
+	isBlack := func(x, y int) bool {
+		if !image.Pt(x, y).In(bounds) {
+			return false
+		}
+		gray, _, _, _ := code.At(x, y).RGBA()
+		return gray == 0
+	}
+
 	var screen strings.Builder
 	screen.WriteString(qrScanPrompt)
-	for y := area.Min.Y; y < area.Max.Y; y += 4 {
-		screen.WriteString("\x1b[97;40m")
-		for x := area.Min.X; x < area.Max.X; x += 2 {
-			cell := rune(0x28ff)
-			for bit, offset := range dots {
-				p := image.Pt(x, y).Add(offset)
-				if !p.In(area) {
-					cell &^= 1 << bit
-				} else if p.In(bounds) {
-					gray, _, _, _ := code.At(p.X, p.Y).RGBA()
-					if gray == 0 {
-						cell &^= 1 << bit
-					}
-				}
+	for y := area.Min.Y; y < area.Max.Y; y += 2 {
+		// Use one background so gaps around block glyphs have the same color.
+		screen.WriteString("\x1b[30;107m") // Black on bright white.
+		for x := area.Min.X; x < area.Max.X; x++ {
+			switch top, bottom := isBlack(x, y), isBlack(x, y+1); {
+			case top && bottom:
+				screen.WriteRune('█')
+			case top:
+				screen.WriteRune('▀')
+			case bottom:
+				screen.WriteRune('▄')
+			default:
+				screen.WriteByte(' ')
 			}
-			screen.WriteRune(cell)
 		}
 		screen.WriteString("\x1b[0m\n")
 	}

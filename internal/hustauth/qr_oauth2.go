@@ -27,13 +27,12 @@ const hustCASEndpoint = "https://pass.hust.edu.cn/cas"
 
 func (h *handler) qrOAuth2(ctx context.Context, challenge authchallenge.ExternalLoginChallenge) (authchallenge.ExternalLoginResponse, error) {
 	login, err := url.Parse(challenge.LoginURL)
-	if err != nil || !isHUSTCAS(login) || login.EscapedPath() != "/cas/login" {
+	if err != nil || !caslogin.IsCAS(login) || login.EscapedPath() != "/cas/login" {
 		return authchallenge.ExternalLoginResponse{}, errors.New("QR login requires the HUST CAS login page")
 	}
 
-	service := login.Query().Get("service")
-	authorize, err := url.Parse(service)
-	if err != nil || !isHUSTCAS(authorize) || authorize.EscapedPath() != "/cas/oauth2.0/authorize" ||
+	authorize, err := url.Parse(login.Query().Get("service"))
+	if err != nil || !caslogin.IsCAS(authorize) || authorize.EscapedPath() != "/cas/oauth2.0/authorize" ||
 		!authchallenge.MatchesOAuth2Callback(authorize.Query().Get("redirect_uri"), challenge.CallbackURL) {
 		return authchallenge.ExternalLoginResponse{}, errors.New("invalid HUST OAuth2 authorization service")
 	}
@@ -58,19 +57,21 @@ func (h *handler) qrOAuth2(ctx context.Context, challenge authchallenge.External
 	}
 
 	var nonce [16]byte
-	if _, err := rand.Read(nonce[:]); err != nil {
-		return authchallenge.ExternalLoginResponse{}, fmt.Errorf("generate QR identifier: %w", err)
-	}
+	rand.Read(nonce[:])
+	// Keep the UUIDv4 bits while omitting the separators in the QR payload.
 	nonce[6] = nonce[6]&0x0f | 0x40
 	nonce[8] = nonce[8]&0x3f | 0x80
-	id := fmt.Sprintf("%x-%x-%x-%x-%x", nonce[:4], nonce[4:6], nonce[6:8], nonce[8:10], nonce[10:])
-	qrURL := hustCASEndpoint + "/qyQrLogin?" + url.Values{"uuid": {id}, "service": {service}}.Encode()
-	callback, err := h.presentAndWaitForQR(ctx, session, qrURL, id)
+	id := fmt.Sprintf("%x", nonce)
+	callback, err := h.presentAndWaitForQR(ctx, session, id)
 	return authchallenge.ExternalLoginResponse{CallbackURL: callback}, err
 }
 
-func (h *handler) presentAndWaitForQR(ctx context.Context, session *hustQRSession, qrURL, id string) (string, error) {
-	code, err := qr.Encode(qrURL, qr.L, qr.Auto)
+func qrLoginURL(id string) string {
+	return hustCASEndpoint + "/qyQrLogin?uuid=" + id
+}
+
+func (h *handler) presentAndWaitForQR(ctx context.Context, session *hustQRSession, id string) (string, error) {
+	code, err := qr.Encode(qrLoginURL(id), qr.L, qr.Auto)
 	if err != nil {
 		return "", errors.New("could not encode the HUST login QR")
 	}
@@ -97,14 +98,18 @@ func (s *hustQRSession) waitForQR(ctx context.Context, ticks <-chan time.Time, i
 			if err != nil {
 				return "", err
 			}
-			if redirect != "" {
-				return s.follow(ctx, redirect)
+			switch redirect {
+			case "":
+				continue
+			case "http://one.hust.edu.cn/", "https://one.hust.edu.cn/", "http://one.hust.edu.cn", "https://one.hust.edu.cn":
+				// Without a service, CAS sets the login cookie and points to the portal.
+				// Resume the validated OAuth2 login once without visiting the portal.
+				redirect = s.login.String()
 			}
+			return s.follow(ctx, redirect)
 		}
 	}
 }
-
-func isHUSTCAS(u *url.URL) bool { return caslogin.IsCAS(u) }
 
 type hustQRSession struct {
 	client   *http.Client
@@ -163,17 +168,18 @@ func (s *hustQRSession) follow(ctx context.Context, location string) (string, er
 		if err != nil {
 			return "", errors.New("invalid HUST authorization redirect")
 		}
-		if authchallenge.MatchesOAuth2Callback(next.String(), s.callback) {
+		target := next.String()
+		if authchallenge.MatchesOAuth2Callback(target, s.callback) {
 			// The aTrust session must be the first client to redeem the code.
-			if err := authchallenge.ValidateOAuth2Callback(next.String(), s.callback); err != nil {
+			if err := authchallenge.ValidateOAuth2Callback(target, s.callback); err != nil {
 				return "", err
 			}
-			return next.String(), nil
+			return target, nil
 		}
-		if !isHUSTCAS(next) {
+		if !caslogin.IsCAS(next) {
 			return "", errors.New("HUST authorization redirected outside CAS and the expected VPN callback")
 		}
-		resp, err := s.get(ctx, next.String(), false)
+		resp, err := s.get(ctx, target, false)
 		if err != nil {
 			return "", err
 		}

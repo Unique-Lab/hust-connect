@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Unique-Lab/hust-connect/internal/hustauth/caslogin"
 	"github.com/boombuler/barcode/qr"
 )
 
@@ -30,7 +31,7 @@ func (f qrRoundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
 
 func TestHUSTQRCallbackHandoff(t *testing.T) {
 	const callback = hustVPNCallback + "?code=mock%2bcode&state=mock%2fstate"
-	login, err := url.Parse(hustCASEndpoint + "/login")
+	login, err := url.Parse(hustCASEndpoint + "/login?service=" + url.QueryEscape(hustCASEndpoint+"/oauth2.0/authorize?client_id=vpn"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -50,12 +51,21 @@ func TestHUSTQRCallbackHandoff(t *testing.T) {
 				if req.Header.Get("User-Agent") != "hust-connect/dev" {
 					t.Fatal("QR requests must identify the client")
 				}
-				if !isHUSTCAS(req.URL) {
+				if !caslogin.IsCAS(req.URL) {
 					t.Fatalf("unexpected outbound request to %s", req.URL.Host)
 				}
 				response := &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: http.NoBody}
 				switch req.URL.Path {
 				case "/cas/login":
+					if polls > 0 {
+						cookie, err := req.Cookie("SSO")
+						if err != nil || cookie.Value != "mock" || req.URL.String() != login.String() {
+							t.Fatal("did not resume the original login with the scanned session")
+						}
+						response.StatusCode = http.StatusFound
+						response.Header.Set("Location", "/cas/oauth2.0/authorize?ticket=mock")
+						break
+					}
 					response.Header.Set("Set-Cookie", "JSESSIONID=mock-session; Path=/cas; Secure")
 					response.Body = io.NopCloser(strings.NewReader(`<script src="/cas/comm/hust/js/login-qrcode.js"></script>`))
 				case "/cas/checkQRCodeScan":
@@ -66,7 +76,8 @@ func TestHUSTQRCallbackHandoff(t *testing.T) {
 						t.Fatal("poll lost its CAS session or QR identifier")
 					}
 					if polls == 2 {
-						response.Body = io.NopCloser(strings.NewReader(`{"redirect_url":"/cas/oauth2.0/authorize?ticket=mock"}`))
+						response.Header.Set("Set-Cookie", "SSO=mock; Path=/cas; Secure")
+						response.Body = io.NopCloser(strings.NewReader(`{"redirect_url":"http://one.hust.edu.cn/"}`))
 					}
 				case "/cas/oauth2.0/authorize":
 					response.StatusCode = http.StatusFound
@@ -86,11 +97,12 @@ func TestHUSTQRCallbackHandoff(t *testing.T) {
 	ticks <- time.Now()
 	ticks <- time.Now()
 	got, err := session.waitForQR(ctx, ticks, "mock-uuid")
-	if err != nil || got != callback || requests != 4 {
+	if err != nil || got != callback || requests != 5 {
 		t.Fatalf("callback = %q, error = %v, requests = %d", got, err, requests)
 	}
 	for _, bad := range []string{
 		"https://external.example/cas/callback",
+		"http://one.hust.edu.cn/",
 		hustVPNCallback + "/extra?code=mock",
 		hustVPNCallback + "?error=access_denied",
 		hustVPNCallback + "?code=one&code=two",
@@ -103,11 +115,17 @@ func TestHUSTQRCallbackHandoff(t *testing.T) {
 }
 
 func TestCLIQRRedirected(t *testing.T) {
-	service := hustCASEndpoint + "/oauth2.0/authorize?client_id=vpn&response_type=code&redirect_uri=" + url.QueryEscape("https://vpn1.hust.edu.cn/oauth2/callback")
-	payload := hustCASEndpoint + "/qyQrLogin?" + url.Values{"uuid": {"00000000-0000-0000-0000-000000000000"}, "service": {service}}.Encode()
+	const id = "00112233445546778899aabbccddeeff"
+	payload := qrLoginURL(id)
+	if payload != hustCASEndpoint+"/qyQrLogin?uuid="+id {
+		t.Fatalf("unexpected QR URL: %s", payload)
+	}
 	code, err := qr.Encode(payload, qr.L, qr.Auto)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if len(payload) != 76 || code.Bounds().Dx() != 33 {
+		t.Fatalf("QR bytes=%d bounds=%v", len(payload), code.Bounds())
 	}
 	var output bytes.Buffer
 	h, err := NewHandler("qr", 0, &output)
@@ -141,7 +159,7 @@ func TestDesktopQRDismissedOnCancellation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	callback, err := h.(*handler).presentAndWaitForQR(ctx, &hustQRSession{}, "https://pass.hust.edu.cn/cas/qyQrLogin?uuid=mock", "mock")
+	callback, err := h.(*handler).presentAndWaitForQR(ctx, &hustQRSession{}, "mock")
 	if callback != "" || !errors.Is(err, context.Canceled) || dismissed != 1 {
 		t.Fatalf("callback = %q, error = %v, dismissals = %d", callback, err, dismissed)
 	}

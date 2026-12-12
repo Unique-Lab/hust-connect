@@ -17,43 +17,9 @@ import (
 	"github.com/boombuler/barcode/qr"
 )
 
-func TestBrailleDots(t *testing.T) {
-	// One white module per cell, in row-major order.
-	code := image.NewGray(image.Rect(1, 1, 17, 5))
-	for i := range 8 {
-		code.SetGray(1+2*i+i%2, 1+i/2, color.Gray{Y: 255})
-	}
-	var out bytes.Buffer
-	if err := writeBrailleQR(&out, code); err != nil {
-		t.Fatal(err)
-	}
-	const border = "\x1b[97;40m⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⡇\x1b[0m\n"
-	want := qrScanPrompt + border + "\x1b[97;40m⣿⣿⠁⠈⠂⠐⠄⠠⡀⢀⣿⡇\x1b[0m\n" + "\x1b[97;40m⠿⠿⠿⠿⠿⠿⠿⠿⠿⠿⠿⠇\x1b[0m\n" + qrWaitPrompt
-	if out.String() != want {
-		t.Errorf("unexpected Braille layout: %q", out.String())
-	}
-}
-
-func TestBrailleQuietZone(t *testing.T) {
-	// The single dark dot is at (4,4) in an 8x8 grid.
-	var out bytes.Buffer
-	if err := writeBrailleQR(&out, image.NewGray(image.Rect(0, 0, 1, 1))); err != nil {
-		t.Fatal(err)
-	}
-	lines := strings.Split(out.String(), "\n")
-	if len(lines) != 5 {
-		t.Fatalf("unexpected output: %q", out.String())
-	}
-	for i, want := range []string{"⣿⣿⣿⣿", "⣿⣿⣾⣿"} {
-		if lines[i+1] != "\x1b[97;40m"+want+"\x1b[0m" {
-			t.Errorf("row %d = %q, want %q", i, lines[i+1], want)
-		}
-	}
-}
-
 func TestTerminalQRSelectsPresentation(t *testing.T) {
-	// 65 modules plus the quiet zone occupy 36 columns by 18 rows.
-	code, err := qr.Encode(strings.Repeat("a", 358), qr.L, qr.Auto)
+	// 33 modules occupy 17 rows, plus one blank row on each side.
+	code, err := qr.Encode(strings.Repeat("a", 76), qr.L, qr.Auto)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -63,9 +29,9 @@ func TestTerminalQRSelectsPresentation(t *testing.T) {
 		png        bool
 	}{
 		{"large", 113, 40, false}, {"laptop", 113, 31, false}, {"standard", 80, 24, false},
-		{"exact height", 80, 20, false}, {"too short", 80, 19, true},
-		{"wrapped prompt", 36, 21, false}, {"wrapped prompt clipped", 36, 20, true},
-		{"too narrow", 35, 24, true}, {"size unavailable", 0, 0, true},
+		{"exact height", 80, 21, false}, {"too short", 80, 20, true},
+		{"wrapped prompt", 37, 22, false}, {"wrapped prompt clipped", 37, 21, true},
+		{"too narrow", 36, 24, true}, {"size unavailable", 0, 0, true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			var output bytes.Buffer
@@ -78,15 +44,22 @@ func TestTerminalQRSelectsPresentation(t *testing.T) {
 			}
 			screen := output.String()
 			if !tt.png {
-				if dismiss != nil || strings.Count(screen, "\x1b[97;40m") != 18 || !strings.Contains(screen, strings.Repeat("⣿", 36)) {
-					t.Fatalf("expected 36x18 Braille QR: %q", screen)
+				lines := strings.Split(screen, "\n")
+				if dismiss != nil || len(lines) != 22 {
+					t.Fatalf("expected 19 half-block rows and two prompts: %q", screen)
+				}
+				for _, line := range lines[1:20] {
+					cells := strings.TrimSuffix(strings.TrimPrefix(line, "\x1b[30;107m"), "\x1b[0m")
+					if len([]rune(cells)) != 37 {
+						t.Fatalf("expected 37 half-block columns: %q", line)
+					}
 				}
 				return
 			}
 			if strings.Contains(screen, "\x1b") || strings.Contains(screen, "Terminal too small") != (tt.cols > 0) {
 				t.Fatalf("unexpected fallback: %q", screen)
 			}
-			if tt.name == "too short" && !strings.Contains(screen, "(80x19). Resize to at least 80x20") {
+			if tt.name == "too short" && !strings.Contains(screen, "(80x20). Resize to at least 80x21") {
 				t.Errorf("unexpected resize hint: %s", screen)
 			}
 			_, rest, _ := strings.Cut(screen, "Open the PNG and scan it with WeCom: ")
@@ -113,5 +86,26 @@ func TestTerminalQRSelectsPresentation(t *testing.T) {
 				t.Fatalf("temporary PNG cleanup: %v", err)
 			}
 		})
+	}
+}
+
+func TestHalfBlockLayout(t *testing.T) {
+	// Exercise all four cells, a nonzero origin and an unpaired last row.
+	code := image.NewGray(image.Rect(1, 1, 5, 4))
+	code.SetGray(2, 2, color.Gray{Y: 255})
+	code.SetGray(3, 1, color.Gray{Y: 255})
+	code.SetGray(4, 1, color.Gray{Y: 255})
+	code.SetGray(4, 2, color.Gray{Y: 255})
+	var out bytes.Buffer
+	if err := writeHalfBlockQR(&out, code); err != nil {
+		t.Fatal(err)
+	}
+	want := qrScanPrompt +
+		"\x1b[30;107m        \x1b[0m\n" +
+		"\x1b[30;107m  █▀▄   \x1b[0m\n" +
+		"\x1b[30;107m  ▀▀▀▀  \x1b[0m\n" +
+		"\x1b[30;107m        \x1b[0m\n" + qrWaitPrompt
+	if out.String() != want {
+		t.Errorf("unexpected half-block layout: %q", out.String())
 	}
 }
