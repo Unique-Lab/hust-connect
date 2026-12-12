@@ -9,7 +9,6 @@ import (
 	"context"
 	"errors"
 	"image"
-	"image/color"
 	"io"
 	"net/http"
 	"net/http/cookiejar"
@@ -17,6 +16,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/boombuler/barcode/qr"
 )
 
 const hustVPNCallback = "https://vpn.example/passport/v1/auth/httpsOauth2"
@@ -101,23 +102,28 @@ func TestHUSTQRCallbackHandoff(t *testing.T) {
 	}
 }
 
-func TestPresentCLIQR(t *testing.T) {
-	code := image.NewGray(image.Rect(1, 1, 5, 4))
-	code.SetGray(3, 1, color.Gray{Y: 255})
-	code.SetGray(4, 1, color.Gray{Y: 255})
-	code.SetGray(2, 2, color.Gray{Y: 255})
-	code.SetGray(4, 2, color.Gray{Y: 255})
-	var output bytes.Buffer
-	if err := presentCLIQR(&output, code); err != nil {
+func TestCLIQRRedirected(t *testing.T) {
+	service := hustCASEndpoint + "/oauth2.0/authorize?client_id=vpn&response_type=code&redirect_uri=" + url.QueryEscape("https://vpn1.hust.edu.cn/oauth2/callback")
+	payload := hustCASEndpoint + "/qyQrLogin?" + url.Values{"uuid": {"00000000-0000-0000-0000-000000000000"}, "service": {service}}.Encode()
+	code, err := qr.Encode(payload, qr.L, qr.Auto)
+	if err != nil {
 		t.Fatal(err)
 	}
-	const border = "\x1b[97;40m████████████\x1b[0m\n"
-	want := "Scan this QR code with WeCom:\n" + border + border +
-		"\x1b[97;40m████ ▄▀█████\x1b[0m\n" +
-		"\x1b[97;40m████▄▄▄▄████\x1b[0m\n" + border + border +
-		"Waiting for HUST authorization (Ctrl+C cancels).\n"
-	if got := output.String(); got != want {
-		t.Errorf("terminal QR = %q, want %q", got, want)
+	var output bytes.Buffer
+	h, err := NewHandler("qr", 0, &output)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dismiss, err := h.(*handler).presentQR(context.Background(), code)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dismiss == nil {
+		t.Fatal("expected PNG fallback")
+	}
+	defer dismiss()
+	if strings.Contains(output.String(), "\x1b") || !strings.HasPrefix(output.String(), "Open the PNG") {
+		t.Errorf("unexpected output: %q", output.String())
 	}
 }
 
@@ -135,7 +141,7 @@ func TestDesktopQRDismissedOnCancellation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	callback, err := presentAndWaitForQR(ctx, &hustQRSession{}, "https://pass.hust.edu.cn/cas/qyQrLogin?uuid=mock", "mock", h.(*handler).presentQR)
+	callback, err := h.(*handler).presentAndWaitForQR(ctx, &hustQRSession{}, "https://pass.hust.edu.cn/cas/qyQrLogin?uuid=mock", "mock")
 	if callback != "" || !errors.Is(err, context.Canceled) || dismissed != 1 {
 		t.Fatalf("callback = %q, error = %v, dismissals = %d", callback, err, dismissed)
 	}
