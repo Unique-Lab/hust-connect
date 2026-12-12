@@ -43,8 +43,9 @@ func TestSessionRefreshPublishesAndPersists(t *testing.T) {
 	}, time.Millisecond)
 	select {
 	case <-retried:
-	case <-c.refreshDone:
-		t.Fatal("refresh stopped unexpectedly")
+		if n, failed := c.RefreshStatus(); n != 1 || failed {
+			t.Fatalf("refresh = %d failed=%v", n, failed)
+		}
 	case <-time.After(time.Second):
 		t.Fatal("next refresh did not start")
 	}
@@ -85,6 +86,9 @@ func TestSessionRefreshPreservesSIDOnTransientFailureAndCancels(t *testing.T) {
 	}, auth.ClientAuthData{}, nil, time.Millisecond)
 	select {
 	case <-second:
+		if n, failed := c.RefreshStatus(); n != 0 || !failed {
+			t.Fatalf("refresh = %d failed=%v", n, failed)
+		}
 	case <-time.After(time.Second):
 		t.Fatal("no retry")
 	}
@@ -284,10 +288,6 @@ func TestTransportPublicationKeepsSnapshotReadersFree(t *testing.T) {
 			control.publicationMu.Unlock()
 			t.Fatal("gateway mutations were not excluded during publication")
 		}
-		if !control.snapshotMu.TryLock() {
-			t.Fatal("publication held the snapshot lock over the data plane callback")
-		}
-		control.snapshotMu.Unlock()
 		return control.snapshot().ticket == snapshot.ticket
 	}) {
 		t.Fatal("callback could not read its current gateway ticket")
@@ -400,7 +400,7 @@ func TestL3HandshakeRejectionUsesCurrentNodeAndTicket(t *testing.T) {
 			close(changed)
 			if stale == "" {
 				select {
-				case <-data.closeCh:
+				case <-data.setup.ctx.Done():
 					if !errors.Is(context.Cause(control.Context()), auth.ErrSessionInvalid) {
 						t.Fatal("current rejection did not invalidate the session")
 					}
@@ -419,4 +419,13 @@ func TestL3HandshakeRejectionUsesCurrentNodeAndTicket(t *testing.T) {
 			}
 		})
 	}
+}
+
+func (c *Control) setSessionSID(sid string, err error) {
+	c.publicationMu.Lock()
+	defer c.publicationMu.Unlock()
+	next := c.snapshot()
+	next.ticket = sessionTicket{sid, next.ticket.generation + 1}
+	next.sessionErr = err
+	c.current.Store(&next)
 }

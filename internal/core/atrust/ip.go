@@ -9,12 +9,17 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
+	"slices"
 	"time"
 
 	"log"
+
+	"github.com/Unique-Lab/hust-connect/internal/core/atrust/auth"
 )
 
 func readL3SessionReply(reader io.Reader, ipv4Only bool) ([]net.IP, error) {
@@ -72,23 +77,45 @@ func readL3SessionReply(reader io.Reader, ipv4Only bool) ([]net.IP, error) {
 }
 
 func initialVIP(parent context.Context, dialer UnderlayDialer, config *tls.Config, nodes nodeSnapshot, sid string) (net.IP, error) {
-	addr := nodes.nodeForGroup(nodes.major)
-	if addr == "" {
-		for _, node := range nodes.addresses {
-			addr = node
-			break
-		}
-	}
-	if addr == "" {
-		return nil, fmt.Errorf("no reachable node for ip request")
-	}
 	ctx, cancel := context.WithTimeout(parent, 10*time.Second)
 	defer cancel()
+	// Only use the probe winners from this session. Prefer the major
+	// group, then try distinct endpoints in stable group order.
+	seen := make(map[string]bool)
+	var lastErr error
+	for _, group := range append([]string{nodes.major}, slices.Sorted(maps.Keys(nodes.addresses))...) {
+		addr := nodes.addresses[group]
+		if addr == "" || seen[addr] {
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		seen[addr] = true
+		vip, err := requestVIP(ctx, dialer, config, addr, sid)
+		if err == nil || errors.Is(err, auth.ErrSessionInvalid) {
+			return vip, err
+		}
+		lastErr = err
+	}
+	if lastErr == nil {
+		return nil, fmt.Errorf("no reachable node for ip request")
+	}
+	return nil, fmt.Errorf("VIP request failed on %d nodes: %w", len(seen), lastErr)
+}
+
+func requestVIP(ctx context.Context, dialer UnderlayDialer, config *tls.Config, addr, sid string) (net.IP, error) {
 	conn, err := dialTLSContext(ctx, dialer, "tcp", addr, config)
 	if err != nil {
 		return nil, err
 	}
-	defer conn.Close()
+	// TLS Close sets its own write deadline for close_notify. Bound that
+	// final write by the shared VIP budget even when the peer stops reading.
+	defer func() {
+		stop := context.AfterFunc(ctx, func() { _ = conn.NetConn().Close() })
+		_ = conn.Close()
+		stop()
+	}()
 
 	var vip net.IP
 	err = withHandshakeDeadline(ctx, conn, func() error {
@@ -121,5 +148,5 @@ func writeL3SessionRequest(w io.Writer, sid string) error {
 	if err != nil {
 		return err
 	}
-	return writeHandshake(w, append(message, 0x05, 0x04, 0x00, 0x01, 0, 0, 0, 0, 0, 0))
+	return writeFull(w, append(message, 0x05, 0x04, 0x00, 0x01, 0, 0, 0, 0, 0, 0))
 }

@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"strconv"
 	"sync"
 	"time"
@@ -24,12 +25,12 @@ import (
 
 type tcpTunnelConn struct {
 	net.Conn
-	reader  *bufio.Reader
-	readMu  sync.Mutex
-	writeMu sync.Mutex
-	readBuf []byte
-	reuse   bool
-	raw     bool
+	reader    *bufio.Reader
+	readMu    sync.Mutex
+	writeMu   sync.Mutex
+	remaining int // unread bytes in the current data frame
+	reuse     bool
+	raw       bool
 
 	closeWriteOnce sync.Once
 	closeWriteErr  error
@@ -49,14 +50,6 @@ var tcpTunnelConnectErrors = [...]error{
 	0x06: errors.New("tcp tunnel TTL expired"),
 	0x07: errors.New("tcp tunnel command not supported"),
 	0x08: errors.New("tcp tunnel address type not supported"),
-}
-
-func tcpTunnelHandshakeDeadline(ctx context.Context, now time.Time) time.Time {
-	deadline := now.Add(tcpTunnelHandshakeTimeout)
-	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
-		return ctxDeadline
-	}
-	return deadline
 }
 
 type tcpTunnelAuthRequest struct {
@@ -88,22 +81,9 @@ func marshalTCPTunnelAuthRequest(request tcpTunnelAuthRequest, signKey []byte) (
 	return signed, nil
 }
 
-func writeHandshake(writer io.Writer, data []byte) error {
-	n, err := writer.Write(data)
-	if err != nil {
-		return err
-	}
-	if n != len(data) {
-		return io.ErrShortWrite
-	}
-	return nil
-}
-
 func writeTCPTunnelInitialMessages(writer io.Writer, initMsg, destMsg []byte) error {
-	message := make([]byte, 0, len(initMsg)+len(destMsg))
-	message = append(message, initMsg...)
-	message = append(message, destMsg...)
-	if err := writeHandshake(writer, message); err != nil {
+	message := append(initMsg, destMsg...)
+	if err := writeFull(writer, message); err != nil {
 		return fmt.Errorf("failed to send tcp tunnel handshake: %w", err)
 	}
 	return nil
@@ -153,7 +133,7 @@ func readSOCKS5ConnectReply(reader *bufio.Reader) (status byte, reuse bool, err 
 	default:
 		return 0, false, fmt.Errorf("unexpected tcp tunnel bind address type: 0x%02X", header[3])
 	}
-	if _, err := io.CopyN(io.Discard, reader, int64(addressLength+2)); err != nil {
+	if _, err := reader.Discard(addressLength + 2); err != nil {
 		return 0, false, fmt.Errorf("failed to read tcp tunnel bind address: %w", err)
 	}
 	return 0, header[2] == 0x01, nil
@@ -205,43 +185,32 @@ func (c *tcpTunnelConn) Read(b []byte) (int, error) {
 	if c.raw {
 		return c.reader.Read(b)
 	}
-	if len(c.readBuf) > 0 {
-		n := copy(b, c.readBuf)
-		c.readBuf = c.readBuf[n:]
-		return n, nil
-	}
-
-	for {
-		var header [4]byte
-		if _, err := io.ReadFull(c.reader, header[:]); err != nil {
+	for c.remaining == 0 {
+		header, err := c.reader.Peek(4)
+		if err != nil {
+			if err == io.EOF && len(header) > 0 {
+				err = io.ErrUnexpectedEOF
+			}
 			return 0, err
 		}
-		switch {
-		case header[0] == 0x01 && header[1] == 0x00:
-			length := int(binary.BigEndian.Uint16(header[2:]))
-			if length == 0 {
-				continue
-			}
-			if length <= len(b) {
-				if _, err := io.ReadFull(c.reader, b[:length]); err != nil {
-					return 0, err
-				}
-				return length, nil
-			}
-
-			payload := make([]byte, length)
-			if _, err := io.ReadFull(c.reader, payload); err != nil {
-				return 0, err
-			}
-			n := copy(b, payload)
-			c.readBuf = payload[n:]
-			return n, nil
-		case header[0] == 0x01 && header[1] == 0x01:
+		kind := binary.BigEndian.Uint16(header)
+		length := binary.BigEndian.Uint16(header[2:])
+		_, _ = c.reader.Discard(4)
+		switch kind {
+		case 0x0100:
+			c.remaining = int(length)
+		case 0x0101:
 			return 0, io.EOF
 		default:
-			return 0, fmt.Errorf("unexpected TCP tunnel data frame header: % x", header)
+			return 0, fmt.Errorf("unexpected TCP tunnel data frame header: %04x %04x", kind, length)
 		}
 	}
+	n, err := c.reader.Read(b[:min(len(b), c.remaining)])
+	c.remaining -= n
+	if err == io.EOF && c.remaining != 0 {
+		err = io.ErrUnexpectedEOF
+	}
+	return n, err
 }
 
 func (c *tcpTunnelConn) Write(b []byte) (int, error) {
@@ -255,15 +224,17 @@ func (c *tcpTunnelConn) Write(b []byte) (int, error) {
 		return c.Conn.Write(b)
 	}
 
+	buf := getFrame(4 + min(len(b), 0xffff))
+	defer framePool.Put(buf)
 	written := 0
 	for written < len(b) {
 		chunkSize := min(len(b)-written, 0xFFFF)
 		chunk := b[written : written+chunkSize]
-		frame := make([]byte, 4+chunkSize)
-		frame[0] = 0x01
+		frame := buf.payload[:4+chunkSize]
+		frame[0], frame[1] = 1, 0
 		binary.BigEndian.PutUint16(frame[2:4], uint16(chunkSize))
 		copy(frame[4:], chunk)
-		if err := writeHandshake(c.Conn, frame); err != nil {
+		if err := writeFull(c.Conn, frame); err != nil {
 			return written, err
 		}
 		written += chunkSize
@@ -276,7 +247,7 @@ func (c *tcpTunnelConn) CloseWrite() error {
 		c.writeMu.Lock()
 		defer c.writeMu.Unlock()
 		if c.reuse {
-			c.closeWriteErr = writeHandshake(c.Conn, []byte{0x01, 0x01, 0x00, 0x00})
+			c.closeWriteErr = writeFull(c.Conn, []byte{0x01, 0x01, 0x00, 0x00})
 			return
 		}
 		if conn, ok := c.Conn.(interface{ CloseWrite() error }); ok {
@@ -286,52 +257,41 @@ func (c *tcpTunnelConn) CloseWrite() error {
 	return c.closeWriteErr
 }
 
-func tcpTunnelAuthDestinations(realDstHost string, port int, domain string, addrPretend bool) (destAddr, destIP string) {
-	destAddr = net.JoinHostPort(realDstHost, strconv.Itoa(port))
-	if !addrPretend && domain != "" {
-		destAddr = net.JoinHostPort(domain, strconv.Itoa(port))
-		destIP = realDstHost
+func tcpTunnelDestinations(addr netip.AddrPort, route TCPRoute) (host, destAddr, destIP string) {
+	host = addr.Addr().String()
+	if route.Host == "" {
+		return host, addr.String(), ""
 	}
-	return destAddr, destIP
+	destAddr = net.JoinHostPort(route.Host, strconv.Itoa(int(addr.Port())))
+	if route.AddrPretend {
+		return route.Host, destAddr, ""
+	}
+	return host, destAddr, host
 }
 
-func tcpTunnelRealDstHost(addr *net.TCPAddr, domain string, addrPretend bool) string {
-	if addrPretend && domain != "" {
-		return domain
-	}
-	return addr.IP.String()
-}
-
-func (c *DataPlane) DialTCP(ctx context.Context, addr *net.TCPAddr, route TCPRoute) (net.Conn, error) {
+func (c *DataPlane) DialTCP(ctx context.Context, addr netip.AddrPort, route TCPRoute) (net.Conn, error) {
 	snapshot := c.setup.snapshot()
 	sid, err := snapshot.sessionSID()
 	if err != nil {
 		return nil, err
 	}
-	appID, nodeGroupID := route.AppID, route.NodeGroupID
-	domain, addrPretend := route.Host, route.AddrPretend
-	if appID == "" {
-		return nil, fmt.Errorf("host:%s port:%d is not resource: %w", addr.IP, addr.Port, ErrResourceNotFound)
+	if route.AppID == "" {
+		return nil, fmt.Errorf("host:%s port:%d is not resource: %w", addr.Addr(), addr.Port(), ErrResourceNotFound)
 	}
 
-	nodeAddr := snapshot.nodes.nodeForGroup(nodeGroupID)
+	nodeAddr := snapshot.nodes.nodeForGroup(route.NodeGroupID)
 	if nodeAddr == "" {
-		return nil, fmt.Errorf("no available aTrust node for group %q", nodeGroupID)
+		return nil, fmt.Errorf("no available aTrust node for group %q", route.NodeGroupID)
 	}
 	procName := "google-chrome-stable"
-	procPath := "/usr/bin/google-chrome-stable"
-	if addr.Port == 22 {
+	if addr.Port() == 22 {
 		procName = "ssh"
-		procPath = "/usr/bin/ssh"
 	}
-	env := tunnelEnv(procName, procPath)
-
-	realDstHost := tcpTunnelRealDstHost(addr, domain, addrPretend)
-	destAddr, destIP := tcpTunnelAuthDestinations(realDstHost, addr.Port, domain, addrPretend)
-
+	env := tunnelEnv(procName, "/usr/bin/"+procName)
+	realDstHost, destAddr, destIP := tcpTunnelDestinations(addr, route)
 	authRequest := tcpTunnelAuthRequest{
 		SID:          sid.sid,
-		AppID:        appID,
+		AppID:        route.AppID,
 		URL:          "tcp://" + destAddr,
 		DeviceID:     c.setup.identity.deviceID,
 		ConnectionID: c.setup.identity.connectionID,
@@ -341,7 +301,6 @@ func (c *DataPlane) DialTCP(ctx context.Context, addr *net.TCPAddr, route TCPRou
 		Lang:         "en-US",
 		DestAddr:     destAddr,
 		DestIP:       destIP,
-		XRequestSig:  "",
 	}
 	msgBytes, err := marshalTCPTunnelAuthRequest(authRequest, c.setup.identity.signKey[:])
 	if err != nil {
@@ -351,7 +310,7 @@ func (c *DataPlane) DialTCP(ctx context.Context, addr *net.TCPAddr, route TCPRou
 	if err != nil {
 		return nil, err
 	}
-	destMsg, err := encodeTCPTunnelDestination(realDstHost, addr.Port, c.setup.zeroRTT)
+	destMsg, err := encodeTCPTunnelDestination(realDstHost, int(addr.Port()), c.setup.zeroRTT)
 	if err != nil {
 		return nil, err
 	}
@@ -359,7 +318,7 @@ func (c *DataPlane) DialTCP(ctx context.Context, addr *net.TCPAddr, route TCPRou
 	if err := c.setup.ctx.Err(); err != nil {
 		return nil, err
 	}
-	ctx, cancel := context.WithDeadline(ctx, tcpTunnelHandshakeDeadline(ctx, time.Now()))
+	ctx, cancel := context.WithTimeout(ctx, tcpTunnelHandshakeTimeout)
 	defer cancel()
 	stop := context.AfterFunc(c.setup.ctx, cancel)
 	defer stop()
@@ -384,8 +343,8 @@ func (c *DataPlane) DialTCP(ctx context.Context, addr *net.TCPAddr, route TCPRou
 	if err != nil {
 		// A failed handshake has no data stream to close gracefully.
 		_ = conn.NetConn().Close()
-		if errors.Is(err, auth.ErrSessionInvalid) {
-			c.setup.rejectSession(sid.generation, err)
+		if errors.Is(err, auth.ErrSessionInvalid) && c.setup.rejectHandshake != nil {
+			c.setup.rejectHandshake(sid.generation, route.NodeGroupID, nodeAddr, err)
 		}
 		return nil, err
 	}

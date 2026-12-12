@@ -32,6 +32,7 @@ func TestSelectDomain(t *testing.T) {
 		{name: "fallback", available: []auth.AuthInfo{foreign, alternate, password}, want: "other"},
 		{name: "no fallback for explicit", available: []auth.AuthInfo{alternate, foreign, password}, explicit: "missing", wantError: `"foreign", "other"`},
 		{name: "ambiguous fallback", available: []auth.AuthInfo{alternate, option("second", cas)}, wantError: `"other", "second"`},
+		{name: "duplicate fallback domain", available: []auth.AuthInfo{alternate, option("other", foreign.LoginURL)}, wantError: `"other"`},
 		{name: "duplicate default", available: []auth.AuthInfo{preferred, preferred, alternate}, wantError: `"customOAuth39725", "other"`},
 		{name: "no school candidate", available: []auth.AuthInfo{foreign, password}, wantError: `"foreign"`},
 		{name: "no OAuth2 method", available: []auth.AuthInfo{password}, wantError: "no OAuth2"},

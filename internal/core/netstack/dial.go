@@ -24,19 +24,20 @@ import (
 // function releases the binding when the endpoint closes or the dial fails.
 type BindFlow func(proto uint8, srcPort uint16, dst netip.AddrPort) (release func())
 
-func (s *Stack) DialL3TCP(ctx context.Context, addr *net.TCPAddr, bind BindFlow) (net.Conn, error) {
-	return s.dialL3(ctx, tcp.ProtocolNumber, addr.AddrPort(), bind)
-}
-
-func (s *Stack) DialUDP(ctx context.Context, addr *net.UDPAddr, bind BindFlow) (net.Conn, error) {
-	return s.dialL3(ctx, udp.ProtocolNumber, addr.AddrPort(), bind)
-}
-
 // Bind the ephemeral source port and publish its route before Connect can send
 // the first SYN. Keep the binding until gVisor finishes closing the endpoint.
-func (s *Stack) dialL3(ctx context.Context, proto tcpip.TransportProtocolNumber, dest netip.AddrPort, bind BindFlow) (net.Conn, error) {
+func (s *Stack) DialL3(ctx context.Context, network string, dest netip.AddrPort, bind BindFlow) (net.Conn, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	var proto tcpip.TransportProtocolNumber
+	switch network {
+	case "tcp", "tcp4":
+		proto = tcp.ProtocolNumber
+	case "udp", "udp4":
+		proto = udp.ProtocolNumber
+	default:
+		return nil, net.UnknownNetworkError(network)
 	}
 	var wq waiter.Queue
 	ep, e := s.gvisorStack.NewEndpoint(proto, header.IPv4ProtocolNumber, &wq)
@@ -52,17 +53,13 @@ func (s *Stack) dialL3(ctx context.Context, proto tcpip.TransportProtocolNumber,
 		ep.Close()
 		return nil, errors.New(e.String())
 	}
-	dest = netip.AddrPortFrom(dest.Addr().Unmap(), dest.Port())
-	release := func() {}
-	if bind != nil {
-		release = sync.OnceFunc(bind(uint8(proto), local.Port, dest))
-		terminal := waiter.NewFunctionEntry(waiter.EventHUp, func(waiter.EventMask) { release() })
-		wq.EventRegister(&terminal)
-	}
+	release := sync.OnceFunc(bind(uint8(proto), local.Port, dest))
+	terminal := waiter.NewFunctionEntry(waiter.EventHUp, func(waiter.EventMask) { release() })
+	wq.EventRegister(&terminal)
 	connected, notify := waiter.NewChannelEntry(waiter.WritableEvents)
 	wq.EventRegister(&connected)
 	defer wq.EventUnregister(&connected)
-	e = ep.Connect(tcpip.FullAddress{NIC: NICID, Port: dest.Port(), Addr: tcpip.AddrFromSlice(dest.Addr().AsSlice())})
+	e = ep.Connect(tcpip.FullAddress{NIC: NICID, Port: dest.Port(), Addr: tcpip.AddrFrom4(dest.Addr().As4())})
 	if _, started := e.(*tcpip.ErrConnectStarted); started {
 		select {
 		case <-ctx.Done():

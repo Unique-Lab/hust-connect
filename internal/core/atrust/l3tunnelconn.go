@@ -7,6 +7,7 @@ package atrust
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"crypto/tls"
@@ -54,16 +55,6 @@ const (
 
 var errL3TunnelAuthTimeout = errors.New("l3-tunnel auth timeout")
 
-type dataFrame struct {
-	payload []byte
-}
-
-var dataFramePool = sync.Pool{
-	New: func() any {
-		return &dataFrame{payload: make([]byte, 0, 2048)}
-	},
-}
-
 type clientInfo struct {
 	sidProvider      func() (sessionTicket, error)
 	onSessionInvalid func(uint64, error)
@@ -72,26 +63,24 @@ type clientInfo struct {
 }
 
 type l3TunnelConn struct {
-	addr               string
-	tlsConn            *tls.Conn
-	reader             *bufio.Reader
-	writeMu            sync.Mutex
-	incoming           chan []byte
-	closeOnce          sync.Once
-	closeCh            chan struct{}
-	conntrackMgr       *conntrackMgr
-	signKey            []byte
-	info               clientInfo
-	sessionGeneration  uint64
-	initialVIP         []net.IP
-	ready              chan struct{}
-	onVIP              func([]net.IP)
-	heartbeatInterval  time.Duration
-	heartbeatMissLimit int32
-	heartbeatMisses    int32
-	authWake           chan struct{}
-	writeFrameHook     func([]byte) error
-	dataStream         []byte
+	addr              string
+	tlsConn           *tls.Conn
+	reader            *bufio.Reader
+	writeMu           sync.Mutex
+	incoming          chan []byte
+	closeOnce         sync.Once
+	closeCh           chan struct{}
+	conntrackMgr      *conntrackMgr
+	epoch             uint64 // immutable after publication
+	signKey           []byte
+	info              clientInfo
+	sessionGeneration uint64
+	initialVIP        []net.IP
+	onVIP             func([]net.IP)
+	heartbeatMisses   int32
+	authWake          chan struct{}
+	writeFrameHook    func([]byte) error
+	dataStream        []byte
 }
 
 type authIP struct {
@@ -107,7 +96,6 @@ type authRequestIP struct {
 	Sid           string    `json:"sid"`
 	AppID         string    `json:"appId"`
 	ProcHash      string    `json:"procHash,omitempty"`
-	AppToken      string    `json:"appToken,omitempty"`
 	URL           string    `json:"url"`
 	DeviceID      string    `json:"deviceId"`
 	ConnectionID  string    `json:"connectionId"`
@@ -116,7 +104,6 @@ type authRequestIP struct {
 	Env           *trustEnv `json:"env,omitempty"`
 	ConntrackHash uint64    `json:"conntrackHash"`
 	IP            authIP    `json:"ip"`
-	Domain        string    `json:"domain,omitempty"`
 	XRequestSig   string    `json:"xRequestSig"`
 }
 
@@ -127,9 +114,6 @@ type authResponseIP struct {
 }
 
 type authResponseIPData struct {
-	VipType       string `json:"vipType,omitempty"`
-	Vip6Type      string `json:"vip6Type,omitempty"`
-	Vip4Type      string `json:"vip4Type,omitempty"`
 	ConntrackHash uint64 `json:"conntrackHash"`
 	ConnectToken  string `json:"connectToken,omitempty"`
 	IP            authIP `json:"ip"`
@@ -178,34 +162,20 @@ func newL3TunnelConn(ctx context.Context, dialer UnderlayDialer, config *tls.Con
 		return nil, err
 	}
 	c := &l3TunnelConn{
-		tlsConn:            tlsConn,
-		reader:             bufio.NewReader(tlsConn),
-		incoming:           make(chan []byte, 128),
-		closeCh:            make(chan struct{}),
-		ready:              make(chan struct{}),
-		conntrackMgr:       conntrackMgr,
-		signKey:            signKey,
-		info:               info,
-		heartbeatInterval:  defaultHeartbeatInterval,
-		heartbeatMissLimit: defaultHeartbeatMissLimit,
-		authWake:           make(chan struct{}, 1),
+		tlsConn:      tlsConn,
+		reader:       bufio.NewReader(tlsConn),
+		incoming:     make(chan []byte, 128),
+		closeCh:      make(chan struct{}),
+		conntrackMgr: conntrackMgr,
+		signKey:      signKey,
+		info:         info,
+		authWake:     make(chan struct{}, 1),
 	}
 	if err := withHandshakeDeadline(ctx, c.tlsConn, c.authTunnel); err != nil {
 		_ = c.Close()
 		return nil, err
 	}
 
-	// The owner validates node selection and installs packet-side callbacks
-	// before this connection may touch the group's live conntrack or VIP.
-	go func() {
-		select {
-		case <-c.ready:
-			go c.authLoop()
-			go c.heartbeatLoop()
-			c.readLoop()
-		case <-c.closeCh:
-		}
-	}()
 	return c, nil
 }
 
@@ -251,7 +221,7 @@ func (c *l3TunnelConn) refreshIncomingConntrack(packet []byte) {
 	}
 	meta.srcIP, meta.dstIP = meta.dstIP, meta.srcIP
 	meta.srcPort, meta.dstPort = meta.dstPort, meta.srcPort
-	c.conntrackMgr.observePacket(meta, packet, true)
+	c.conntrackMgr.trackPacket(c.epoch, meta, "", packet, true)
 }
 
 func (c *l3TunnelConn) deliverIncoming(packet []byte) bool {
@@ -271,22 +241,14 @@ func (c *l3TunnelConn) deliverIncoming(packet []byte) bool {
 }
 
 func (c *l3TunnelConn) heartbeatLoop() {
-	interval := c.heartbeatInterval
-	if interval <= 0 {
-		interval = defaultHeartbeatInterval
-	}
-	missLimit := c.heartbeatMissLimit
-	if missLimit <= 0 {
-		missLimit = defaultHeartbeatMissLimit
-	}
-	ticker := time.NewTicker(interval)
+	ticker := time.NewTicker(defaultHeartbeatInterval)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-ticker.C:
-			c.conntrackMgr.removeExpired()
+			c.conntrackMgr.removeExpired(c)
 			misses := atomic.AddInt32(&c.heartbeatMisses, 1) - 1
-			if misses >= missLimit {
+			if misses >= defaultHeartbeatMissLimit {
 				_ = c.Close()
 				return
 			}
@@ -341,13 +303,15 @@ func (c *l3TunnelConn) ReadPacket() ([]byte, error) {
 	}
 }
 
-func (c *l3TunnelConn) WritePacket(meta packetMeta, appID string, pkt []byte) error {
-	ct := c.conntrackMgr.getOrCreate(meta, appID)
-	c.conntrackMgr.observePacket(meta, pkt, false)
+func (c *l3TunnelConn) WritePacket(meta packetMeta, appID string, pkt header.IPv4) error {
+	ct := c.conntrackMgr.trackPacket(c.epoch, meta, appID, pkt, false)
+	if ct == nil {
+		return net.ErrClosed
+	}
 	ct.sendMu.Lock()
 	defer ct.sendMu.Unlock()
 
-	token, authErr, authenticated := c.conntrackMgr.authResult(ct)
+	token, authErr, authenticated := c.conntrackMgr.authResult(c.epoch, ct)
 	if authenticated {
 		if authErr != nil {
 			return authErr
@@ -355,7 +319,7 @@ func (c *l3TunnelConn) WritePacket(meta packetMeta, appID string, pkt []byte) er
 		return c.writeAuthenticatedPacket(token, pkt)
 	}
 
-	if err := c.conntrackMgr.cachePacket(ct, pkt); err != nil {
+	if err := c.conntrackMgr.cachePacket(c.epoch, ct, pkt); err != nil {
 		return err
 	}
 	c.notifyAuth()
@@ -367,7 +331,7 @@ func (c *l3TunnelConn) writeAuthenticatedPacket(token string, pkt []byte) error 
 		return fmt.Errorf("l3-tunnel connect token too long: %d", len(token))
 	}
 	frame := getDataPayload(token, pkt)
-	defer putDataPayload(frame)
+	defer framePool.Put(frame)
 	return c.writeFrame(frame.payload)
 }
 
@@ -384,15 +348,12 @@ func (c *l3TunnelConn) authLoop() {
 	for {
 		select {
 		case <-c.authWake:
-			if !c.dispatchPendingAuth() {
-				return
-			}
 		case now := <-ticker.C:
-			c.conntrackMgr.expireAuth(now, errL3TunnelAuthTimeout)
-			if !c.dispatchPendingAuth() {
-				return
-			}
+			c.conntrackMgr.expireAuth(c.epoch, now, errL3TunnelAuthTimeout)
 		case <-c.closeCh:
+			return
+		}
+		if !c.dispatchPendingAuth() {
 			return
 		}
 	}
@@ -400,16 +361,13 @@ func (c *l3TunnelConn) authLoop() {
 
 func (c *l3TunnelConn) dispatchPendingAuth() bool {
 	for {
-		jobs, more := c.conntrackMgr.nextAuthBatch(defaultAuthBatchSize)
-		for i, flow := range jobs {
+		jobs, more := c.conntrackMgr.nextAuthBatch(c.epoch, defaultAuthBatchSize)
+		for _, flow := range jobs {
 			if err := c.sendAuthRequest(flow); err != nil {
-				for _, unsent := range jobs[i:] {
-					c.conntrackMgr.retryAuth(unsent.authID, 0)
-				}
 				_ = c.Close()
 				return false
 			}
-			c.conntrackMgr.markAuthSent(flow.authID, time.Now().Add(defaultAuthTimeout))
+			c.conntrackMgr.markAuthSent(c.epoch, flow.authID, time.Now().Add(defaultAuthTimeout))
 		}
 		if !more {
 			return true
@@ -444,52 +402,37 @@ func (c *l3TunnelConn) handleAuthResp(status byte, payload []byte) {
 		_ = c.Close()
 		return
 	}
-	var ct *conntrack
-	if resp.Data.ConntrackHash != 0 {
-		ct = c.conntrackMgr.getByID(resp.Data.ConntrackHash)
-	} else {
-		ct = c.conntrackMgr.getByAuthResponseIP(resp.Data.IP)
-	}
-	if ct == nil {
-		return
-	}
-	authID := ct.authID
-	if status != 0 {
-		if status == authImmediateRetryStatus {
-			c.scheduleAuthRetry(authID, 0)
+	id := resp.Data.ConntrackHash
+	if id == 0 {
+		ct := c.conntrackMgr.getByAuthResponseIP(resp.Data.IP)
+		if ct == nil {
 			return
 		}
-		if isRetryableAuthStatus(status) {
-			c.scheduleAuthRetry(authID, defaultAuthRetryWait)
-			return
-		}
-		c.completeAuthentication(authID, "", fmt.Errorf("auth status %d: %s", status, resp.Message))
-		return
+		id = ct.authID
 	}
-
-	token := resp.Data.ConnectToken
-	c.completeAuthentication(authID, token, nil)
-}
-
-func isRetryableAuthStatus(status byte) bool {
-	return status >= authRetryStatusMin && status <= authRetryStatusMax
+	switch {
+	case status == 0:
+		c.completeAuthentication(id, resp.Data.ConnectToken, nil)
+	case status == authImmediateRetryStatus:
+		c.scheduleAuthRetry(id, 0)
+	case status >= authRetryStatusMin && status <= authRetryStatusMax:
+		c.scheduleAuthRetry(id, defaultAuthRetryWait)
+	default:
+		c.completeAuthentication(id, "", fmt.Errorf("auth status %d: %s", status, resp.Message))
+	}
 }
 
 func (c *l3TunnelConn) scheduleAuthRetry(authID uint64, delay time.Duration) {
-	if c.conntrackMgr.retryAuth(authID, delay) {
+	if c.conntrackMgr.retryAuth(c.epoch, authID, delay) {
 		c.notifyAuth()
 	}
 }
 
 func (c *l3TunnelConn) handleSecondVipResp(status byte, payload []byte) {
-	if status != 0 {
+	if status != 0 || c.onVIP == nil {
 		return
 	}
-	ips := extractVIPs(payload)
-	if len(ips) == 0 {
-		return
-	}
-	if c.onVIP != nil {
+	if ips := extractVIPs(payload); len(ips) != 0 {
 		c.onVIP(ips)
 	}
 }
@@ -501,8 +444,12 @@ func (c *l3TunnelConn) completeAuthentication(authID uint64, token string, authE
 	}
 	ct.sendMu.Lock()
 	defer ct.sendMu.Unlock()
-	for _, packet := range c.conntrackMgr.completeAuth(authID, token, authErr) {
-		if err := c.writeAuthenticatedPacket(token, packet); err != nil {
+	for _, packet := range c.conntrackMgr.completeAuth(c.epoch, authID, token, authErr) {
+		// An earlier frame may have blocked the writer past this packet's deadline.
+		if c.conntrackMgr.expiredPacket(packet, c.conntrackMgr.now()) {
+			continue
+		}
+		if err := c.writeAuthenticatedPacket(token, packet.data); err != nil {
 			_ = c.Close()
 			return
 		}
@@ -519,11 +466,7 @@ func (c *l3TunnelConn) writeFrame(data []byte) error {
 		return fmt.Errorf("set L3 frame deadline: %w: %w", err, net.ErrClosed)
 	}
 
-	n, err := c.tlsConn.Write(data)
-	if err == nil && n != len(data) {
-		err = io.ErrShortWrite
-	}
-	if err != nil {
+	if err := writeFull(c.tlsConn, data); err != nil {
 		// A failed TLS write leaves the stream unusable. Let the caller evict it.
 		return fmt.Errorf("write L3 frame: %w: %w", err, net.ErrClosed)
 	}
@@ -557,16 +500,14 @@ func buildAuthRequest(info clientInfo, signKey []byte, ct *conntrack) ([]byte, e
 			SrcAddr:  src.String(),
 			SrcPort:  meta.srcPort,
 		},
-		ProcHash:    env.Application.Runtime.Process.Fingerprint,
-		XRequestSig: "",
+		ProcHash: env.Application.Runtime.Process.Fingerprint,
 	}
 
 	unsigned, err := json.Marshal(req)
 	if err != nil {
 		return nil, err
 	}
-	sig := auth.Signature(signKey, unsigned)
-	req.XRequestSig = sig
+	req.XRequestSig = auth.Signature(signKey, unsigned)
 	return json.Marshal(req)
 }
 
@@ -587,31 +528,16 @@ func tunnelEnv(name, path string) trustEnv {
 }
 
 func getDataPayload(token string, packet []byte) *dataFrame {
-	frame := dataFramePool.Get().(*dataFrame)
-	payload := frame.payload[:0]
-	required := 8 + len(token) + len(packet)
-	if cap(payload) < required {
-		payload = make([]byte, 0, required)
-	}
-	payload = append(payload, l3Version, cmdDataReq, byte(len(token)))
-	payload = append(payload, token...)
-	payload = append(payload, 0x00, 0x00, 0x01, 0x00, 0x00)
-	binary.BigEndian.PutUint16(payload[len(payload)-2:], uint16(len(packet)))
-	payload = append(payload, packet...)
-	frame.payload = payload
-	return frame
+	f := getFrame(8 + len(token) + len(packet))
+	p := f.payload
+	p[0], p[1], p[2] = l3Version, cmdDataReq, byte(len(token))
+	copy(p[3:], token)
+	tail := p[3+len(token):]
+	tail[0], tail[1], tail[2] = 0, 0, 1
+	binary.BigEndian.PutUint16(tail[3:], uint16(len(packet)))
+	copy(tail[5:], packet)
+	return f
 }
-
-func putDataPayload(frame *dataFrame) {
-	// Avoid retaining unexpectedly large packets in the process-wide pool.
-	if cap(frame.payload) > maxPooledDataPayload {
-		return
-	}
-	frame.payload = frame.payload[:0]
-	dataFramePool.Put(frame)
-}
-
-const maxPooledDataPayload = 4096
 
 // receiveData owns payload and keeps only an incomplete IP packet for the next frame.
 func (c *l3TunnelConn) receiveData(payload []byte) bool {
@@ -619,7 +545,9 @@ func (c *l3TunnelConn) receiveData(payload []byte) bool {
 		payload = append(c.dataStream, payload...)
 		c.dataStream = nil
 	}
-	frameLength := len(payload)
+	// Bound the backing storage a single queued packet can retain. Use
+	// the original capacity even for a tiny suffix of a large frame.
+	frameCapacity := cap(payload)
 	for len(payload) > 0 {
 		packetLen, valid := incomingIPLength(payload)
 		if !valid {
@@ -630,8 +558,7 @@ func (c *l3TunnelConn) receiveData(payload []byte) bool {
 			return true
 		}
 		packet := payload[:packetLen:packetLen]
-		// Ordinary one-packet frames can transfer ownership to the receive queue.
-		if packetLen != frameLength || cap(payload) > 2*packetLen {
+		if frameCapacity > 4096 && packetLen*2 < frameCapacity {
 			packet = slices.Clone(packet)
 		}
 		c.refreshIncomingConntrack(packet)
@@ -725,10 +652,8 @@ func parseVirtualIPData(data []byte) []net.IP {
 
 func extractVIPs(payload []byte) []net.IP {
 	type virtualIPs struct {
-		VIP      string `json:"vip"`
-		VIP6     string `json:"vip6"`
-		VIPType  any    `json:"vip_type"`
-		VIP6Type any    `json:"vip6_type"`
+		VIP  string `json:"vip"`
+		VIP6 string `json:"vip6"`
 	}
 	var resp struct {
 		virtualIPs
@@ -767,16 +692,14 @@ func protoName(proto int) string {
 }
 
 func langFromEnv() string {
-	lang := firstNonEmpty(
+	lang := cmp.Or(
 		os.Getenv("ZJU_CONNECT_LANG"),
 		os.Getenv("LC_ALL"),
 		os.Getenv("LC_MESSAGES"),
 		os.Getenv("LANG"),
+		"en-US",
 	)
-	if lang == "" {
-		return "en-US"
-	}
-	lang = strings.Split(lang, ".")[0]
+	lang, _, _ = strings.Cut(lang, ".")
 	lang = strings.ReplaceAll(lang, "_", "-")
 	if len(lang) == 2 {
 		lang = strings.ToLower(lang)
@@ -786,13 +709,4 @@ func langFromEnv() string {
 		return strings.ToLower(parts[0]) + "-" + strings.ToUpper(parts[1])
 	}
 	return lang
-}
-
-func firstNonEmpty(values ...string) string {
-	for _, value := range values {
-		if value != "" {
-			return value
-		}
-	}
-	return ""
 }

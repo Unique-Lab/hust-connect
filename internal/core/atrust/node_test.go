@@ -6,12 +6,14 @@
 package atrust
 
 import (
+	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
 	"net"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -89,73 +91,45 @@ func TestNodeProbeScoreAcceptsPartialReachabilityWithLossPenalty(t *testing.T) {
 	}
 }
 
-func TestSelectBestNodesPrefersReachableWAN(t *testing.T) {
-	nodeGroups := map[string]NodeGroup{
-		"group": {
-			WAN: []string{"wan-a:441", "wan-b:441"},
-			LAN: []string{"lan-a:441"},
-		},
+func TestSelectBestNodes(t *testing.T) {
+	groups := map[string]NodeGroup{
+		"wan":      {WAN: []string{"a:441", "b:441"}, LAN: []string{"unused:441"}},
+		"fallback": {WAN: []string{"c:441"}, LAN: []string{"d:441", "e:441"}},
+		"down":     {WAN: []string{"f:441"}, LAN: []string{"g:441"}},
 	}
-	wanNodeGroups := map[string][]string{"group": {"wan-a:441", "wan-b:441"}}
-	var probed []map[string][]string
-
-	got := selectBestNodes(nodeGroups, func(nodeGroups map[string][]string) map[string]string {
-		probed = append(probed, nodeGroups)
-		return map[string]string{"group": "wan-b:441"}
-	})
-
-	if got["group"] != "wan-b:441" {
-		t.Fatalf("selected node = %q, want reachable WAN node", got["group"])
-	}
-	if len(probed) != 1 || !reflect.DeepEqual(probed[0], wanNodeGroups) {
-		t.Fatalf("probed node groups = %v, want only WAN nodes", probed)
-	}
-}
-
-func TestSelectBestNodesFallsBackToLANWhenWANUnreachable(t *testing.T) {
-	nodeGroups := map[string]NodeGroup{
-		"group": {
-			WAN: []string{"wan-a:441"},
-			LAN: []string{"lan-a:441", "lan-b:441"},
-		},
-	}
-	wanNodeGroups := map[string][]string{"group": {"wan-a:441"}}
-	lanNodeGroups := map[string][]string{"group": {"lan-a:441", "lan-b:441"}}
-	var probed []map[string][]string
-
-	got := selectBestNodes(nodeGroups, func(nodeGroups map[string][]string) map[string]string {
-		probed = append(probed, nodeGroups)
-		if reflect.DeepEqual(nodeGroups, lanNodeGroups) {
-			return map[string]string{"group": "lan-b:441"}
+	var mu sync.Mutex
+	probed := map[string]int{}
+	got, failures := selectBestNodes(t.Context(), groups, nil, func(addr string) nodeProbeResult {
+		mu.Lock()
+		defer mu.Unlock()
+		probed[addr]++
+		if (addr == "d:441" || addr == "e:441") && probed["c:441"] == 0 {
+			t.Error("LAN probed before WAN")
 		}
-		return map[string]string{}
+		if addr == "b:441" || addr == "e:441" {
+			return nodeProbeResult{Counter: 1, SuccessCounter: 1}
+		}
+		return nodeProbeResult{Counter: 1, LastError: errors.New("down")}
 	})
-
-	if got["group"] != "lan-b:441" {
-		t.Fatalf("selected node = %q, want reachable LAN node", got["group"])
+	if !reflect.DeepEqual(got, map[string]string{"wan": "b:441", "fallback": "e:441"}) || failures.tcp != 5 {
+		t.Fatalf("selections %v, failures %v", got, failures)
 	}
-	wantProbed := []map[string][]string{wanNodeGroups, lanNodeGroups}
-	if !reflect.DeepEqual(probed, wantProbed) {
-		t.Fatalf("probed node groups = %v, want %v", probed, wantProbed)
+	if !reflect.DeepEqual(probed, map[string]int{"a:441": 1, "b:441": 1, "c:441": 1, "d:441": 1, "e:441": 1, "f:441": 1, "g:441": 1}) {
+		t.Fatalf("probed addresses = %v", probed)
 	}
 }
 
-func TestSelectBestNodesOmitsGroupWhenNoNodeReachable(t *testing.T) {
-	got := selectBestNodes(
-		map[string]NodeGroup{
-			"group": {
-				WAN: []string{"wan-a:441"},
-				LAN: []string{"lan-a:441"},
-			},
-		},
-		func(map[string][]string) map[string]string {
-			return map[string]string{}
-		},
-	)
-
-	if _, ok := got["group"]; ok {
-		t.Fatalf("selected unreachable node %q", got["group"])
-	}
+func TestCanceledNodeSelectionSkipsLAN(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	groups := map[string]NodeGroup{"group": {WAN: []string{"wan:441"}, LAN: []string{"lan:441"}}}
+	selectBestNodes(ctx, groups, nil, func(addr string) nodeProbeResult {
+		if addr != "wan:441" {
+			t.Error("probed LAN after cancellation")
+		}
+		cancel()
+		return nodeProbeResult{}
+	})
 }
 
 func TestRetainNodeSelectionsAfterPartialOrFailedProbe(t *testing.T) {
@@ -201,7 +175,7 @@ func TestPickProbedNodeHasIncumbentHysteresis(t *testing.T) {
 		{50 * time.Millisecond, 20 * time.Millisecond, "candidate"},
 		{0, 25 * time.Millisecond, "candidate"},
 	} {
-		got, _, _ := pickProbedNode(nodes, []nodeProbeResult{result(tt.incumbent), result(tt.candidate)}, nodes[0])
+		got, _ := pickProbedNode(nodes, []nodeProbeResult{result(tt.incumbent), result(tt.candidate)}, nodes[0], &NodeProbeError{})
 		if got != tt.want {
 			t.Fatalf("selecting from %v/%v: got %s, want %s", tt.incumbent, tt.candidate, got, tt.want)
 		}

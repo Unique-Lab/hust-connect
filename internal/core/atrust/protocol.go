@@ -11,9 +11,36 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"sync"
 
 	"github.com/Unique-Lab/hust-connect/internal/core/atrust/auth"
 )
+
+// Both transports write a complete frame in one TLS write. Only the
+// synchronous writer borrows this storage. Frame lengths are 16-bit.
+type dataFrame struct{ payload []byte }
+
+var framePool = sync.Pool{New: func() any { return new(dataFrame) }}
+
+func getFrame(size int) *dataFrame {
+	f := framePool.Get().(*dataFrame)
+	if cap(f.payload) < size {
+		f.payload = make([]byte, size)
+	}
+	f.payload = f.payload[:size]
+	return f
+}
+
+func writeFull(writer io.Writer, data []byte) error {
+	n, err := writer.Write(data)
+	if err != nil {
+		return err
+	}
+	if n != len(data) {
+		return io.ErrShortWrite
+	}
+	return nil
+}
 
 func readSizedPayload(reader io.Reader) ([]byte, error) {
 	var length [2]byte

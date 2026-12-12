@@ -7,6 +7,7 @@ package auth
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/subtle"
 	"encoding/json"
@@ -110,15 +111,15 @@ func (s *Session) authConfig(ctx context.Context, mode authConfigMode) (int, []A
 	if mode == authRefresh && *re.Data.IsLogin == 0 {
 		return 0, nil, ErrSessionInvalid
 	}
-	responseCSRFToken := re.Data.CSRF
-	if responseCSRFToken == "" {
-		responseCSRFToken = re.Data.Security.CSRF
-	}
+	responseCSRFToken := cmp.Or(re.Data.CSRF, re.Data.Security.CSRF)
 	if len(re.Data.AntiMITM.raw) != 0 {
 		if err := s.checkAntiMITMAuthConfig(ctx, resp, re.Data.AntiMITM, responseCSRFToken); err != nil {
 			// Official desktop and Android clients report this through their
 			// event/UI layer, but their authentication callers continue.
-			log.Printf("aTrust anti-MITM check failed: %v", err)
+			log.Print("aTrust anti-MITM check failed. Verify the gateway with your administrator.")
+			if s.OnGatewayCheckFailure != nil {
+				s.OnGatewayCheckFailure()
+			}
 		}
 	}
 	if err := ctx.Err(); err != nil {
@@ -237,26 +238,7 @@ func (s *Session) reportEnv() error {
 		return err
 	}
 	req.Header.Set("X-Request-Sig", Signature(s.signKey, append([]byte(req.URL.RequestURI()), body...)))
-	body, err = s.controlBody(req, "")
-	if err != nil {
-		return err
-	}
-
-	var re struct {
-		Code int `json:"code"`
-	}
-
-	err = json.Unmarshal(body, &re)
-	if err != nil {
-		return err
-	}
-
-	if re.Code != 0 {
-		log.Printf("reportEnv failed with code %d", re.Code)
-		return fmt.Errorf("reportEnv failed with code %d", re.Code)
-	}
-
-	return nil
+	return s.loginResponse(req, "reportEnv", nil)
 }
 
 type authServiceInfo struct {
@@ -265,6 +247,7 @@ type authServiceInfo struct {
 }
 
 type authStepData struct {
+	BindStatus      int               `json:"bindStatus"`
 	NextService     string            `json:"nextService"`
 	NextServiceList []authServiceInfo `json:"nextServiceList"`
 }
@@ -276,25 +259,18 @@ type authStep struct {
 
 func authStepFromData(data authStepData) authStep {
 	step := authStep{Service: data.NextService}
-
-	var selected *authServiceInfo
-	for i := range data.NextServiceList {
-		service := &data.NextServiceList[i]
+	if len(data.NextServiceList) == 0 {
+		return step
+	}
+	selected := data.NextServiceList[0]
+	for _, service := range data.NextServiceList {
 		if step.Service != "" && service.AuthType == step.Service {
 			selected = service
 			break
 		}
 	}
-	if selected == nil && len(data.NextServiceList) > 0 {
-		selected = &data.NextServiceList[0]
-	}
-
-	if selected != nil {
-		step.AuthID = selected.AuthID
-		if step.Service == "" {
-			step.Service = selected.AuthType
-		}
-	}
+	step.Service = cmp.Or(step.Service, selected.AuthType)
+	step.AuthID = selected.AuthID
 	// An untyped step with an ID is still a gateway challenge.
 	if step.Service == "" && step.AuthID != "" {
 		step.Service = "unknown"
@@ -337,33 +313,88 @@ func (s *Session) controlBody(req *http.Request, sessionOperation string) ([]byt
 	return io.ReadAll(resp.Body)
 }
 
-func (s *Session) requestStep(step authStep, enhanced bool) (authStep, error) {
-	params := sharedParams()
-	if enhanced && step.AuthID != "" {
-		params.Set("authId", step.AuthID)
+// Login steps do not trigger saved-session recovery on business errors.
+func (s *Session) loginResponse(req *http.Request, operation string, next *authStepData) error {
+	body, err := s.controlBody(req, "")
+	if err != nil {
+		return err
 	}
-	req, err := s.controlRequest(s.ctx, http.MethodGet, "/passport/v1/"+step.Service, params, nil)
+	var result struct {
+		Code int             `json:"code"`
+		Data json.RawMessage `json:"data"`
+	}
+	if err := json.Unmarshal(body, &result); err != nil {
+		return err
+	}
+	if result.Code != 0 {
+		return fmt.Errorf("%s failed with code %d", operation, result.Code)
+	}
+	if next != nil && len(result.Data) > 0 {
+		return json.Unmarshal(result.Data, next)
+	}
+	return nil
+}
+
+func (s *Session) requestStep(step authStep) (authStep, error) {
+	params := sharedParams()
+	method := http.MethodGet
+	var payload []byte
+	enhanced := false
+	switch step.Service {
+	case "auth/authCheck", "auth/accessCheck":
+	case "auth/preEnhancedAuth", "auth/enhancedConfirm", "auth/enhancedDone":
+		enhanced = true
+		if step.AuthID != "" {
+			params.Set("authId", step.AuthID)
+		}
+	case "auth/bindAuthDevice":
+		method = http.MethodPost
+		payload = []byte(`{"reason":"","unbindList":"[]"}`)
+	default:
+		return authStep{}, fmt.Errorf("unsupported next authentication service: %s", step.Service)
+	}
+	req, err := s.controlRequest(s.ctx, method, "/passport/v1/"+step.Service, params, payload)
 	if err != nil {
 		return authStep{}, err
 	}
 	if enhanced {
 		req.Header.Set("x-sdp-env", s.env)
 	}
-	body, err := s.controlBody(req, "")
+	var data authStepData
+	if err := s.loginResponse(req, step.Service, &data); err != nil {
+		return authStep{}, err
+	}
+	if step.Service == "auth/bindAuthDevice" && data.BindStatus == 1 {
+		return authStep{}, fmt.Errorf("aTrust device limit reached; unbind a trusted device before connecting")
+	}
+	return authStepFromData(data), nil
+}
+
+// User endpoints require an explicit success code and a data object.
+// Keep the raw envelope for the policy decoder without copying the app list.
+func userResponse[T any](s *Session, req *http.Request, operation string, data *T) ([]byte, error) {
+	body, err := s.controlBody(req, operation)
 	if err != nil {
-		return authStep{}, err
+		return nil, err
 	}
-	var result struct {
-		Code int          `json:"code"`
-		Data authStepData `json:"data"`
+	var envelope struct {
+		Code *int `json:"code"`
+		Data *T   `json:"data"`
 	}
-	if err := json.Unmarshal(body, &result); err != nil {
-		return authStep{}, err
+	if err := json.Unmarshal(body, &envelope); err != nil {
+		return nil, err
 	}
-	if result.Code != 0 {
-		return authStep{}, fmt.Errorf("%s failed with code %d", step.Service, result.Code)
+	if envelope.Code == nil {
+		return nil, fmt.Errorf("%s response missing code", operation)
 	}
-	return authStepFromData(result.Data), nil
+	if err := sessionResponseCode(operation, *envelope.Code); err != nil {
+		return nil, err
+	}
+	if envelope.Data == nil {
+		return nil, fmt.Errorf("%s response missing data", operation)
+	}
+	*data = *envelope.Data
+	return body, nil
 }
 
 func (s *Session) onlineInfo() (string, error) {
@@ -371,33 +402,16 @@ func (s *Session) onlineInfo() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	body, err := s.controlBody(req, "onlineInfo")
-	if err != nil {
+	var data struct {
+		Username string `json:"username"`
+	}
+	if _, err := userResponse(s, req, "onlineInfo", &data); err != nil {
 		return "", err
 	}
-
-	var re struct {
-		Code *int `json:"code"`
-		Data struct {
-			Username string `json:"username"`
-		}
-	}
-
-	err = json.Unmarshal(body, &re)
-	if err != nil {
-		return "", err
-	}
-
-	if re.Code == nil {
-		return "", fmt.Errorf("onlineInfo response missing code")
-	}
-	if err := sessionResponseCode("onlineInfo", *re.Code); err != nil {
-		return "", err
-	}
-	if re.Data.Username == "" {
+	if data.Username == "" {
 		return "", fmt.Errorf("onlineInfo response missing username")
 	}
-	return re.Data.Username, nil
+	return data.Username, nil
 }
 
 func (s *Session) ClientResource() ([]byte, error) {
@@ -406,27 +420,7 @@ func (s *Session) ClientResource() ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	body, err := s.controlBody(req, "clientResource")
-	if err != nil {
-		return nil, err
-	}
-	var envelope struct {
-		Code *int      `json:"code"`
-		Data *struct{} `json:"data"`
-	}
-	if err := json.Unmarshal(body, &envelope); err != nil {
-		return nil, err
-	}
-	if envelope.Code == nil {
-		return nil, fmt.Errorf("clientResource response missing code")
-	}
-	if err := sessionResponseCode("clientResource", *envelope.Code); err != nil {
-		return nil, err
-	}
-	if envelope.Data == nil {
-		return nil, fmt.Errorf("clientResource response missing data")
-	}
-	return body, nil
+	return userResponse(s, req, "clientResource", &struct{}{})
 }
 
 func sessionResponseBody(operation string, resp *http.Response) ([]byte, error) {
@@ -441,10 +435,10 @@ func sessionResponseBody(operation string, resp *http.Response) ([]byte, error) 
 }
 
 func sessionResponseCode(operation string, code int) error {
-	switch code {
-	case 0:
+	switch {
+	case code == 0:
 		return nil
-	case 10000004, 75500002:
+	case IsSessionInvalidCode(int64(code)):
 		return fmt.Errorf("%s code %d: %w", operation, code, ErrSessionInvalid)
 	default:
 		return fmt.Errorf("%s failed with code %d", operation, code)

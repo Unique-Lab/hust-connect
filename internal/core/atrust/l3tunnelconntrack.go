@@ -6,6 +6,7 @@
 package atrust
 
 import (
+	"bytes"
 	"container/list"
 	"errors"
 	"net"
@@ -21,6 +22,8 @@ const (
 	defaultConntrackMaxEntries = 16384
 	defaultPendingPacketLimit  = 1024
 	maxPendingBytes            = 8 << 20
+	maxPendingAge              = 120 * time.Second
+	minImmediateRetryInterval  = time.Second
 	tcpOutboundSynTTL          = 60 * time.Second
 	tcpInboundSynTTL           = 120 * time.Second
 	tcpSynAckTTL               = 60 * time.Second
@@ -48,31 +51,39 @@ const (
 var errConntrackEvicted = errors.New("l3-tunnel conntrack evicted")
 var errPendingPacketCacheFull = errors.New("l3-tunnel pending packet cache full")
 
+type pendingPacket struct {
+	data   []byte
+	queued time.Time
+}
+
 type conntrack struct {
-	key          packetMeta
-	authID       uint64
-	connectToken string
-	appID        string
-	authDone     bool
-	authErr      error
-	authStarted  bool
-	authCached   bool
-	authTimeouts int
-	authDeadline time.Time
-	authRetryAt  time.Time
-	sendMu       sync.Mutex
-	pending      [][]byte
-	pendingSize  int64
-	expiresAt    time.Time
-	tcpState     uint8
-	tcpSeq       uint32
-	tcpTTL       time.Duration
-	lruElement   *list.Element
+	key                packetMeta
+	authID             uint64
+	connectToken       string
+	appID              string
+	authDone           bool
+	authErr            error
+	authStarted        bool
+	authCached         bool
+	authTimeouts       int
+	authDeadline       time.Time
+	authRetryAt        time.Time
+	nextImmediateRetry time.Time
+	sendMu             sync.Mutex
+	pending            []pendingPacket
+	pendingSize        int64
+	expiresAt          time.Time
+	tcpState           uint8
+	tcpSeq             uint32
+	tcpTTL             time.Duration
+	lruElement         *list.Element
 }
 
 type conntrackMgr struct {
 	mu           sync.Mutex
 	nextAuthID   uint64
+	epoch        uint64
+	drops        *l3PacketDropCounters
 	byKey        map[packetMeta]*conntrack
 	byID         map[uint64]*conntrack
 	lru          list.List
@@ -88,6 +99,22 @@ func newConntrackMgr() *conntrackMgr {
 		pendingBytes: new(atomic.Int64),
 		now:          time.Now,
 	}
+}
+
+// advanceEpoch runs under DataPlane.connsMu. Every started request belongs
+// to the current epoch. A replacement claims unfinished jobs on its first
+// scan, preserving the queue, completed tokens and gateway backoff.
+func (m *conntrackMgr) advanceEpoch() uint64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.epoch++
+	for _, ct := range m.byKey {
+		if !ct.authDone {
+			ct.authStarted = false
+			ct.authDeadline = time.Time{}
+		}
+	}
+	return m.epoch
 }
 
 func (m *conntrackMgr) getByID(authID uint64) *conntrack {
@@ -132,67 +159,55 @@ func (m *conntrackMgr) getByAuthResponseIP(ip authIP) *conntrack {
 	return nil
 }
 
-func (m *conntrackMgr) getOrCreate(key packetMeta, appID string) *conntrack {
+// Look up the flow and update its lifetime under one lock. An incoming
+// packet can refresh an existing flow, but never create or replace one.
+func (m *conntrackMgr) trackPacket(epoch uint64, key packetMeta, appID string, packet header.IPv4, incoming bool) *conntrack {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if epoch != m.epoch || m.closed {
+		return nil
+	}
+	ct := m.byKey[key]
+	if incoming && ct == nil {
+		return nil
+	}
 	now := m.now()
-	if ct := m.byKey[key]; ct != nil {
-		if now.Before(ct.expiresAt) && ct.appID == appID {
-			m.lru.MoveToBack(ct.lruElement)
-			return ct
-		}
+	if ct != nil && !incoming && (ct.appID != appID || !now.Before(ct.expiresAt)) {
 		m.removeLocked(ct, errConntrackEvicted)
+		ct = nil
 	}
-	m.nextAuthID++
-	ct := &conntrack{
-		key:       key,
-		authID:    m.nextAuthID,
-		appID:     appID,
-		expiresAt: now.Add(defaultConntrackTTL),
+	if ct == nil {
+		if len(m.byKey) >= defaultConntrackMaxEntries {
+			m.removeLocked(m.lru.Front().Value.(*conntrack), errConntrackEvicted)
+		}
+		m.nextAuthID++
+		ct = &conntrack{key: key, authID: m.nextAuthID, appID: appID, expiresAt: now.Add(defaultConntrackTTL)}
+		ct.lruElement = m.lru.PushBack(ct)
+		m.byKey[key] = ct
+		m.byID[ct.authID] = ct
+	} else {
+		// Reverse traffic must not revive an expired pending queue.
+		if incoming && len(ct.pending) != 0 && !now.Before(ct.expiresAt) {
+			m.removeLocked(ct, errConntrackEvicted)
+			return nil
+		}
+		m.lru.MoveToBack(ct.lruElement)
 	}
-	if m.closed {
-		ct.authErr = net.ErrClosed
-		ct.authDone = true
-		return ct
+	if len(packet) != 0 && packet.FragmentOffset() == 0 {
+		ct.observePacket(packet, now, incoming)
 	}
-	if len(m.byKey) >= defaultConntrackMaxEntries {
-		m.removeOldestLocked()
-	}
-	ct.lruElement = m.lru.PushBack(ct)
-	m.byKey[key] = ct
-	m.byID[ct.authID] = ct
 	return ct
 }
 
-func (m *conntrackMgr) observePacket(key packetMeta, packet []byte, incoming bool) bool {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	ct := m.byKey[key]
-	if ct == nil {
-		return false
-	}
-	now := m.now()
-	m.lru.MoveToBack(ct.lruElement)
-	ipPacket := header.IPv4(packet)
-	if !ipPacket.IsValid(len(ipPacket)) {
-		ct.expiresAt = now.Add(defaultConntrackTTL)
-		return true
-	}
-	if ipPacket.FragmentOffset() != 0 {
-		return true
-	}
+func (ct *conntrack) observePacket(ipPacket header.IPv4, now time.Time, incoming bool) {
 	switch ipPacket.TransportProtocol() {
 	case header.TCPProtocolNumber:
 		tcpPacket := header.TCP(ipPacket.Payload())
 		if len(tcpPacket) < header.TCPMinimumSize {
 			ct.expiresAt = now.Add(defaultConntrackTTL)
-			return true
+			return
 		}
-		direction := 0
-		if incoming {
-			direction = 1
-		}
-		ct.observeTCP(tcpPacket, direction)
+		ct.observeTCP(tcpPacket, incoming)
 		ct.expiresAt = now.Add(ct.tcpTTL)
 	case header.UDPProtocolNumber:
 		ct.expiresAt = now.Add(udpConntrackTTL)
@@ -201,10 +216,9 @@ func (m *conntrackMgr) observePacket(key packetMeta, packet []byte, incoming boo
 	default:
 		ct.expiresAt = now.Add(defaultConntrackTTL)
 	}
-	return true
 }
 
-func (ct *conntrack) observeTCP(packet header.TCP, direction int) {
+func (ct *conntrack) observeTCP(packet header.TCP, incoming bool) {
 	flags := packet.Flags()
 	if flags&header.TCPFlagRst != 0 {
 		ct.tcpState = tcpStateReset
@@ -223,7 +237,7 @@ func (ct *conntrack) observeTCP(packet header.TCP, direction int) {
 			return
 		}
 		ct.tcpSeq = sequence
-		if direction == 1 {
+		if incoming {
 			ct.tcpState = tcpStateInboundSyn
 			ct.tcpTTL = tcpInboundSynTTL
 		} else {
@@ -231,7 +245,7 @@ func (ct *conntrack) observeTCP(packet header.TCP, direction int) {
 			ct.tcpTTL = tcpOutboundSynTTL
 		}
 	case tcpStateInboundSyn:
-		if direction != 0 || flags&header.TCPFlagSyn == 0 {
+		if incoming || flags&header.TCPFlagSyn == 0 {
 			return
 		}
 		if flags&header.TCPFlagAck != 0 && acknowledgment == ct.tcpSeq+1 {
@@ -243,51 +257,62 @@ func (ct *conntrack) observeTCP(packet header.TCP, direction int) {
 		ct.tcpSeq = sequence
 		ct.tcpTTL = tcpSynAckTTL
 	case tcpStateOutboundSyn:
-		if direction == 1 && flags&(header.TCPFlagSyn|header.TCPFlagAck) == header.TCPFlagSyn|header.TCPFlagAck && acknowledgment == ct.tcpSeq+1 {
+		if incoming && flags&(header.TCPFlagSyn|header.TCPFlagAck) == header.TCPFlagSyn|header.TCPFlagAck && acknowledgment == ct.tcpSeq+1 {
 			ct.tcpState = tcpStateSynAck
 			ct.tcpSeq = sequence
 			ct.tcpTTL = tcpSynAckTTL
 		}
 	case tcpStateSynAck:
-		if direction == 0 && flags&header.TCPFlagAck != 0 && acknowledgment == ct.tcpSeq+1 {
+		if !incoming && flags&header.TCPFlagAck != 0 && acknowledgment == ct.tcpSeq+1 {
 			ct.tcpState = tcpStateEstablished
 			ct.tcpTTL = tcpEstablishedTTL
 			return
 		}
-		ct.observeTCPFin(flags, direction)
+		fallthrough
 	case tcpStateEstablished:
-		ct.observeTCPFin(flags, direction)
+		if flags&header.TCPFlagFin != 0 {
+			if incoming {
+				ct.tcpState = tcpStateInboundFin
+			} else {
+				ct.tcpState = tcpStateOutboundFin
+			}
+		}
 	case tcpStateInboundFin:
-		if direction == 0 && flags&header.TCPFlagFin != 0 {
+		if !incoming && flags&header.TCPFlagFin != 0 {
 			ct.tcpState = tcpStateInboundFirstClosed
 			ct.tcpTTL = tcpInboundFirstClosedTTL
 		}
 	case tcpStateOutboundFin:
-		if direction == 1 && flags&header.TCPFlagFin != 0 {
+		if incoming && flags&header.TCPFlagFin != 0 {
 			ct.tcpState = tcpStateOutboundFirstClosed
 			ct.tcpTTL = tcpOutboundFirstClosedTTL
 		}
 	}
 }
 
-func (ct *conntrack) observeTCPFin(flags header.TCPFlags, direction int) {
-	if flags&header.TCPFlagFin == 0 {
-		return
-	}
-	if direction == 1 {
-		ct.tcpState = tcpStateInboundFin
-	} else {
-		ct.tcpState = tcpStateOutboundFin
-	}
-}
-
-func (m *conntrackMgr) completeAuth(authID uint64, token string, err error) [][]byte {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+// inFlightLocked rejects stale and duplicate replies, including late write
+// completions after the gateway has already requested a retry.
+func (m *conntrackMgr) inFlightLocked(epoch, authID uint64) *conntrack {
 	ct := m.byID[authID]
-	if ct == nil || ct.authDone {
+	if epoch != m.epoch || ct == nil || !ct.authStarted || ct.authDone {
 		return nil
 	}
+	return ct
+}
+
+func (m *conntrackMgr) completeAuth(epoch, authID uint64, token string, err error) []pendingPacket {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	ct := m.inFlightLocked(epoch, authID)
+	if ct == nil {
+		return nil
+	}
+	now := m.now()
+	if !now.Before(ct.expiresAt) {
+		m.removeLocked(ct, errConntrackEvicted)
+		return nil
+	}
+	m.trimPendingLocked(ct, now)
 	packets := ct.pending
 	m.clearPendingLocked(ct)
 	ct.authDeadline = time.Time{}
@@ -303,15 +328,20 @@ func (m *conntrackMgr) completeAuth(authID uint64, token string, err error) [][]
 	return packets
 }
 
-func (m *conntrackMgr) cachePacket(ct *conntrack, packet []byte) error {
+func (m *conntrackMgr) cachePacket(epoch uint64, ct *conntrack, packet []byte) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if epoch != m.epoch {
+		return net.ErrClosed
+	}
 	if ct.authDone {
 		return ct.authErr
 	}
 	if m.byKey[ct.key] != ct {
 		return errConntrackEvicted
 	}
+	now := m.now()
+	m.trimPendingLocked(ct, now)
 	if len(ct.pending) >= defaultPendingPacketLimit {
 		return errPendingPacketCacheFull
 	}
@@ -322,25 +352,40 @@ func (m *conntrackMgr) cachePacket(ct *conntrack, packet []byte) error {
 	}
 	ct.pendingSize += size
 	ct.authCached = true
-	copyOfPacket := append([]byte(nil), packet...)
-	ct.pending = append(ct.pending, copyOfPacket)
+	// The stack releases its packet when Write returns, before auth can finish.
+	ct.pending = append(ct.pending, pendingPacket{data: bytes.Clone(packet), queued: now})
 	return nil
 }
 
-func (m *conntrackMgr) authResult(ct *conntrack) (string, error, bool) {
+func (m *conntrackMgr) authResult(epoch uint64, ct *conntrack) (string, error, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if epoch != m.epoch || m.closed {
+		return "", net.ErrClosed, true
+	}
 	return ct.connectToken, ct.authErr, ct.authDone
 }
 
-func (m *conntrackMgr) nextAuthBatch(limit int) ([]*conntrack, bool) {
+func (m *conntrackMgr) nextAuthBatch(epoch uint64, limit int) ([]*conntrack, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if epoch != m.epoch {
+		return nil, false
+	}
 	var jobs []*conntrack
 	now := m.now()
-	for element := m.lru.Front(); element != nil; element = element.Next() {
+	for element := m.lru.Front(); element != nil; {
 		ct := element.Value.(*conntrack)
-		if ct.authStarted || len(ct.pending) == 0 || now.Before(ct.authRetryAt) {
+		element = element.Next()
+		if len(ct.pending) == 0 {
+			continue
+		}
+		if !now.Before(ct.expiresAt) {
+			m.removeLocked(ct, errConntrackEvicted)
+			continue
+		}
+		m.trimPendingLocked(ct, now)
+		if len(ct.pending) == 0 || ct.authStarted || now.Before(ct.authRetryAt) {
 			continue
 		}
 		if len(jobs) >= limit {
@@ -355,17 +400,20 @@ func (m *conntrackMgr) nextAuthBatch(limit int) ([]*conntrack, bool) {
 	return jobs, false
 }
 
-func (m *conntrackMgr) markAuthSent(authID uint64, deadline time.Time) {
+func (m *conntrackMgr) markAuthSent(epoch, authID uint64, deadline time.Time) {
 	m.mu.Lock()
-	if ct := m.byID[authID]; ct != nil && ct.authStarted && !ct.authDone {
+	if ct := m.inFlightLocked(epoch, authID); ct != nil {
 		ct.authDeadline = deadline
 	}
 	m.mu.Unlock()
 }
 
-func (m *conntrackMgr) expireAuth(now time.Time, err error) {
+func (m *conntrackMgr) expireAuth(epoch uint64, now time.Time, err error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if epoch != m.epoch {
+		return
+	}
 	for element := m.lru.Front(); element != nil; {
 		next := element.Next()
 		ct := element.Value.(*conntrack)
@@ -383,46 +431,75 @@ func (m *conntrackMgr) expireAuth(now time.Time, err error) {
 	}
 }
 
-func (m *conntrackMgr) retryAuth(authID uint64, delay time.Duration) bool {
+func (m *conntrackMgr) retryAuth(epoch, authID uint64, delay time.Duration) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	ct := m.byID[authID]
-	if ct == nil || ct.authDone {
+	ct := m.inFlightLocked(epoch, authID)
+	if ct == nil {
 		return false
 	}
 	ct.authStarted = false
 	ct.authDeadline = time.Time{}
-	ct.authRetryAt = m.now().Add(delay)
+	now := m.now()
+	ct.authRetryAt = now.Add(delay)
+	if delay == 0 {
+		// Honor the first 0x84 immediately. Repeated replies cannot
+		// create a write/read spin even if new packets keep arriving.
+		if ct.authRetryAt.Before(ct.nextImmediateRetry) {
+			ct.authRetryAt = ct.nextImmediateRetry
+		}
+		ct.nextImmediateRetry = ct.authRetryAt.Add(minImmediateRetryInterval)
+	}
 	return true
 }
 
-func (m *conntrackMgr) removeExpired() {
+// A nil owner denotes the group reconnect worker, which runs even when
+// no connection is available to perform heartbeat maintenance.
+func (m *conntrackMgr) removeExpired(owner *l3TunnelConn) {
 	m.mu.Lock()
-	m.removeExpiredLocked(m.now())
-	m.mu.Unlock()
-}
-
-func (m *conntrackMgr) removeExpiredLocked(now time.Time) {
+	defer m.mu.Unlock()
+	if owner != nil && owner.epoch != m.epoch {
+		return
+	}
+	now := m.now()
 	for element := m.lru.Front(); element != nil; {
 		next := element.Next()
 		ct := element.Value.(*conntrack)
 		if !now.Before(ct.expiresAt) {
 			m.removeLocked(ct, errConntrackEvicted)
+		} else {
+			m.trimPendingLocked(ct, now)
 		}
 		element = next
 	}
+}
+
+// Queues are FIFO. Clear references before slicing so the backing array
+// cannot retain packet buffers after their shared budget has been returned.
+func (m *conntrackMgr) trimPendingLocked(ct *conntrack, now time.Time) {
+	for len(ct.pending) > 0 && m.expiredPacket(ct.pending[0], now) {
+		size := int64(len(ct.pending[0].data))
+		ct.pending[0] = pendingPacket{}
+		ct.pending = ct.pending[1:]
+		ct.pendingSize -= size
+		m.pendingBytes.Add(-size)
+	}
+}
+
+func (m *conntrackMgr) expiredPacket(packet pendingPacket, now time.Time) bool {
+	if now.Sub(packet.queued) < maxPendingAge {
+		return false
+	}
+	if m.drops != nil {
+		m.drops.totals[l3DropAuthExpired].Add(1)
+	}
+	return true
 }
 
 func (m *conntrackMgr) clearPendingLocked(ct *conntrack) {
 	m.pendingBytes.Add(-ct.pendingSize)
 	ct.pendingSize = 0
 	ct.pending = nil
-}
-
-func (m *conntrackMgr) removeOldestLocked() {
-	if element := m.lru.Front(); element != nil {
-		m.removeLocked(element.Value.(*conntrack), errConntrackEvicted)
-	}
 }
 
 func (m *conntrackMgr) removeLocked(ct *conntrack, err error) {

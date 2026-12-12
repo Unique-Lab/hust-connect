@@ -25,7 +25,7 @@ func TestEnhancedAuthStepEndpoint(t *testing.T) {
 	defer server.Close()
 
 	session := newTLSTestSession(server)
-	step, err := session.requestStep(authStep{Service: "auth/preEnhancedAuth", AuthID: "pre-id"}, true)
+	step, err := session.requestStep(authStep{Service: "auth/preEnhancedAuth", AuthID: "pre-id"})
 	if err != nil {
 		t.Fatal(err)
 	}

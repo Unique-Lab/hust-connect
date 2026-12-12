@@ -9,12 +9,18 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"math/big"
 	"net"
+	"net/netip"
 	"strings"
 	"sync"
 	"testing"
@@ -332,17 +338,43 @@ func TestTCPTunnelNonReuseHalfCloseUsesTransport(t *testing.T) {
 	}
 }
 
-func TestTCPTunnelHandshakeDeadlineUsesEarlierContextDeadline(t *testing.T) {
-	now := time.Now()
-	ctxDeadline := now.Add(2 * time.Second)
-	ctx, cancel := context.WithDeadline(context.Background(), ctxDeadline)
-	defer cancel()
-
-	if got := tcpTunnelHandshakeDeadline(ctx, now); !got.Equal(ctxDeadline) {
-		t.Fatalf("handshake deadline = %v, want context deadline %v", got, ctxDeadline)
+func TestTCPTunnelHandshakeDeadline(t *testing.T) {
+	for _, timeout := range []time.Duration{2 * time.Second, time.Minute} {
+		ctx, cancel := context.WithTimeout(t.Context(), timeout)
+		defer cancel()
+		parent, _ := ctx.Deadline()
+		start := time.Now()
+		dp := &DataPlane{setup: TransportSetup{
+			ctx: t.Context(),
+			snapshot: func() gatewaySnapshot {
+				return gatewaySnapshot{nodes: nodeSnapshot{addresses: map[string]string{"group": "node:441"}}}
+			},
+			dialer: probeDialFunc(func(ctx context.Context, _, _ string) (net.Conn, error) {
+				got, ok := ctx.Deadline()
+				earliest := start.Add(tcpTunnelHandshakeTimeout)
+				latest := time.Now().Add(tcpTunnelHandshakeTimeout)
+				if timeout < tcpTunnelHandshakeTimeout {
+					earliest, latest = parent, parent
+				}
+				if !ok || got.Before(earliest) || got.After(latest) {
+					t.Fatalf("unexpected handshake deadline %v for parent deadline %v", got, parent)
+				}
+				return nil, net.ErrClosed
+			}),
+		}}
+		_, err := dp.DialTCP(ctx, netip.MustParseAddrPort("192.0.2.1:443"), TCPRoute{AppID: "app", NodeGroupID: "group"})
+		if !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("did not reach dialer: %v", err)
+		}
 	}
-	if got := tcpTunnelHandshakeDeadline(context.Background(), now); !got.Equal(now.Add(tcpTunnelHandshakeTimeout)) {
-		t.Fatalf("handshake deadline = %v, want %v", got, now.Add(tcpTunnelHandshakeTimeout))
+}
+
+func TestTCPTunnelReadFrameBoundariesAndTruncation(t *testing.T) {
+	wire := []byte{1, 0, 0, 0, 1, 0, 0, 2, 'a', 'b', 1, 0, 0, 1, 'c', 1, 0, 0, 5, 'd'}
+	conn := &tcpTunnelConn{reader: bufio.NewReader(bytes.NewReader(wire))}
+	got, err := io.ReadAll(conn)
+	if string(got) != "abcd" || !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("read = %q, %v", got, err)
 	}
 }
 
@@ -409,7 +441,7 @@ func TestMarshalTCPTunnelAuthRequestEscapesFieldsAndSignsUnsignedJSON(t *testing
 }
 
 func TestTCPTunnelAuthDestinationsMatchResourceType(t *testing.T) {
-	addr := &net.TCPAddr{IP: net.IPv4(10, 75, 11, 237), Port: 443}
+	addr := netip.MustParseAddrPort("10.75.11.237:443")
 	for _, test := range []struct {
 		name         string
 		domain       string
@@ -423,8 +455,7 @@ func TestTCPTunnelAuthDestinationsMatchResourceType(t *testing.T) {
 		{name: "pretend domain resource", domain: "service.internal", addrPretend: true, wantDestAddr: "service.internal:443", wantHost: "service.internal"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			host := tcpTunnelRealDstHost(addr, test.domain, test.addrPretend)
-			destAddr, destIP := tcpTunnelAuthDestinations(host, addr.Port, test.domain, test.addrPretend)
+			host, destAddr, destIP := tcpTunnelDestinations(addr, TCPRoute{Host: test.domain, AddrPretend: test.addrPretend})
 			if destAddr != test.wantDestAddr || destIP != test.wantDestIP {
 				t.Fatalf("destinations = (%q, %q), want (%q, %q)", destAddr, destIP, test.wantDestAddr, test.wantDestIP)
 			}
@@ -469,9 +500,9 @@ func (shortWriter) Write(data []byte) (int, error) {
 }
 
 func TestWriteTCPTunnelHandshakeMessageRejectsShortWrite(t *testing.T) {
-	err := writeHandshake(shortWriter{}, []byte{1, 2, 3})
+	err := writeFull(shortWriter{}, []byte{1, 2, 3})
 	if !errors.Is(err, io.ErrShortWrite) {
-		t.Fatalf("writeHandshake() error = %v, want io.ErrShortWrite", err)
+		t.Fatalf("writeFull() error = %v, want io.ErrShortWrite", err)
 	}
 }
 
@@ -813,9 +844,8 @@ func TestWaitForTCPConnectRejectsMalformedResponse(t *testing.T) {
 }
 
 func TestDialTCPUsesSelectedRoute(t *testing.T) {
-	ip := net.IPv4(10, 0, 0, 1)
 	atrustClient := &DataPlane{setup: TransportSetup{snapshot: func() gatewaySnapshot { return gatewaySnapshot{} }}}
-	addr := &net.TCPAddr{IP: ip, Port: 443}
+	addr := netip.MustParseAddrPort("10.0.0.1:443")
 	_, err := atrustClient.DialTCP(context.Background(), addr, TCPRoute{AppID: "selected", NodeGroupID: "selected-node"})
 	if err == nil || !strings.Contains(err.Error(), "selected-node") {
 		t.Fatalf("selected node error = %v", err)
@@ -859,5 +889,77 @@ func TestTCPTunnelFullCloseInterruptsWrite(t *testing.T) {
 	}
 	if err := <-wrote; err == nil {
 		t.Fatal("blocked write succeeded on a closed transport")
+	}
+}
+
+func TestTCPHandshakeRejectionChecksTarget(t *testing.T) {
+	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
+	temp := &x509.Certificate{SerialNumber: big.NewInt(1)}
+	der, err := x509.CreateCertificate(rand.Reader, temp, temp, pub, priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tt := range []struct {
+		name   string
+		change func(*Control)
+	}{
+		{"current", nil},
+		{"new SID", func(c *Control) { c.setSessionSID("new", nil) }},
+		{"new node", func(c *Control) {
+			c.publishNodes(nodeSnapshot{addresses: map[string]string{"group": "new.example:441"}})
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			c := newSessionTestClient()
+			defer c.Close()
+			c.publishNodes(nodeSnapshot{addresses: map[string]string{"group": "old.example:441"}})
+			client, peer := net.Pipe()
+			defer client.Close()
+			defer peer.Close()
+			server := tls.Server(peer, &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: priv}}})
+			go func() {
+				defer peer.Close()
+				if _, err := server.Read(make([]byte, 4096)); err != nil {
+					return
+				}
+				if tt.change != nil {
+					tt.change(c)
+				}
+				msg, _ := appendSizedPayload([]byte{5, 0x81, 0x53, 0}, []byte(`{"code":75500002}`))
+				_, _ = server.Write(msg)
+			}()
+			dp := &DataPlane{setup: TransportSetup{
+				snapshot: c.snapshot, ctx: c.Context(), tunnelTLS: c.tunnelTLSConfig(),
+				dialer:          probeDialFunc(func(context.Context, string, string) (net.Conn, error) { return client, nil }),
+				rejectHandshake: c.invalidateTunnelSession, rejectSession: c.invalidateSession,
+			}}
+			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+			defer cancel()
+			_, err := dp.DialTCP(ctx, netip.MustParseAddrPort("192.0.2.1:443"), TCPRoute{AppID: "app", NodeGroupID: "group"})
+			if !errors.Is(err, auth.ErrSessionInvalid) {
+				t.Fatalf("handshake error = %v", err)
+			}
+			if cause := context.Cause(c.Context()); errors.Is(cause, auth.ErrSessionInvalid) != (tt.change == nil) {
+				t.Fatalf("session cause = %v", cause)
+			}
+		})
+	}
+}
+
+func BenchmarkTunnelFrameWrite(b *testing.B) {
+	for _, size := range []int{1400, 32768} {
+		b.Run(fmt.Sprint(size), func(b *testing.B) {
+			out := new(recordingConn)
+			c := tcpTunnelConn{Conn: out}
+			buf := make([]byte, size)
+			b.ReportAllocs()
+			for b.Loop() {
+				out.Reset()
+				if _, err := c.Write(buf); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
 	}
 }

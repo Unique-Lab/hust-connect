@@ -29,7 +29,7 @@ func TestBindAuthDeviceRejectsManualUnbind(t *testing.T) {
 	}))
 	defer server.Close()
 
-	if _, err := newTLSTestSession(server).bindAuthDevice(); err == nil || !strings.Contains(err.Error(), "device limit") {
+	if _, err := newTLSTestSession(server).requestStep(authStep{Service: "auth/bindAuthDevice"}); err == nil || !strings.Contains(err.Error(), "device limit") {
 		t.Fatalf("device quota should be reported: %v", err)
 	}
 	if got := requests.Load(); got != 1 {
@@ -48,7 +48,7 @@ func TestBindAuthDeviceWithoutQuota(t *testing.T) {
 
 	session := newTLSTestSession(server)
 
-	step, err := session.bindAuthDevice()
+	step, err := session.requestStep(authStep{Service: "auth/bindAuthDevice"})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -80,12 +80,14 @@ func (i ServerVersionInfo) TCPTunnelZeroRTT() bool {
 }
 
 type Session struct {
-	ctx          context.Context
-	client       *http.Client
-	deviceID     string
-	macAddresses []string
-	signKey      []byte
-	username     string
+	// OnGatewayCheckFailure reports an application-layer warning. Transport
+	// certificate errors still terminate the request before this check.
+	OnGatewayCheckFailure func()
+	ctx                   context.Context
+	client                *http.Client
+	deviceID              string
+	macAddresses          []string
+	signKey               []byte
 
 	baseHost string
 	baseURL  string
@@ -99,7 +101,7 @@ type Session struct {
 }
 
 func NewSessionContext(ctx context.Context, server string, roots *x509.CertPool, dial func(context.Context, string, string) (net.Conn, error)) *Session {
-	tr := &http.Transport{TLSClientConfig: &tls.Config{RootCAs: roots}, DialContext: dial}
+	tr := &http.Transport{TLSClientConfig: &tls.Config{RootCAs: roots}, DialContext: dial, IdleConnTimeout: 90 * time.Second}
 	jar, _ := cookiejar.New(nil)
 	httpClient := &http.Client{Transport: tr, Jar: jar, Timeout: 20 * time.Second,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
@@ -120,6 +122,10 @@ func NewSessionContext(ctx context.Context, server string, roots *x509.CertPool,
 		baseURL:  "https://" + server,
 		rid:      base64.StdEncoding.EncodeToString([]byte(server)),
 	}
+}
+
+func (s *Session) CloseIdleConnections() {
+	s.client.CloseIdleConnections()
 }
 
 type AuthInfo struct {
@@ -154,21 +160,12 @@ func traceID() string {
 }
 
 func (s *Session) continueAuth(step authStep) error {
-	for attempt := 0; attempt < maxAuthSteps; attempt++ {
-
-		var err error
-		switch step.Service {
-		case "":
+	for range maxAuthSteps {
+		if step.Service == "" {
 			return nil
-		case "auth/authCheck", "auth/accessCheck":
-			step, err = s.requestStep(step, false)
-		case "auth/preEnhancedAuth", "auth/enhancedConfirm", "auth/enhancedDone":
-			step, err = s.requestStep(step, true)
-		case "auth/bindAuthDevice":
-			step, err = s.bindAuthDevice()
-		default:
-			return fmt.Errorf("unsupported next authentication service: %s", step.Service)
 		}
+		var err error
+		step, err = s.requestStep(step)
 		if err != nil {
 			return err
 		}
@@ -178,16 +175,10 @@ func (s *Session) continueAuth(step authStep) error {
 }
 
 func (s *Session) Login(method LoginMethod, opts LoginOptions) (LoginResult, error) {
-	if len(opts.Cookies) > 0 {
-		for _, cookie := range opts.Cookies {
-			c := &http.Cookie{
-				Name:  cookie.Name,
-				Value: cookie.Value,
-			}
-			s.client.Jar.SetCookies(&url.URL{Host: cookie.Host, Scheme: cookie.Scheme}, []*http.Cookie{c})
-		}
+	for _, cookie := range opts.Cookies {
+		c := &http.Cookie{Name: cookie.Name, Value: cookie.Value}
+		s.client.Jar.SetCookies(&url.URL{Host: cookie.Host, Scheme: cookie.Scheme}, []*http.Cookie{c})
 	}
-
 	s.deviceID = opts.DeviceID
 	s.macAddresses = opts.MACAddresses
 	s.challengeHandler = opts.ChallengeHandler
@@ -218,18 +209,15 @@ func (s *Session) Login(method LoginMethod, opts LoginOptions) (LoginResult, err
 		return LoginResult{}, err
 	}
 	log.Printf("Starting aTrust OAuth2 login in domain %q", authInfo.LoginDomain)
-	err = s.loginOAuth2(authInfo)
-	if err != nil {
+	if err := s.loginOAuth2(authInfo); err != nil {
 		return LoginResult{}, err
 	}
 
-	err = s.reportEnv()
-	if err != nil {
+	if err := s.reportEnv(); err != nil {
 		return LoginResult{}, err
 	}
 
-	err = s.continueAuth(authStep{Service: "auth/authCheck"})
-	if err != nil {
+	if err := s.continueAuth(authStep{Service: "auth/authCheck"}); err != nil {
 		return LoginResult{}, err
 	}
 

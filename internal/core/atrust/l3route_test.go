@@ -34,9 +34,10 @@ func TestL3DomainFlowsSharingDestinationKeepTheirRoutes(t *testing.T) {
 
 func TestReusedTupleCannotReuseOtherApplicationToken(t *testing.T) {
 	m := newConntrackMgr()
-	original := m.getOrCreate(testPacketKey("tuple"), "old")
-	m.completeAuth(original.authID, "old-token", nil)
-	newFlow := m.getOrCreate(testPacketKey("tuple"), "new")
+	original := m.getOrCreate(m.epoch, testPacketKey("tuple"), "old")
+	original.authStarted = true
+	m.completeAuth(m.epoch, original.authID, "old-token", nil)
+	newFlow := m.getOrCreate(m.epoch, testPacketKey("tuple"), "new")
 	if newFlow.authID == original.authID || newFlow.connectToken != "" || m.getByID(original.authID) != nil {
 		t.Fatal("old authorization survived tuple reuse")
 	}

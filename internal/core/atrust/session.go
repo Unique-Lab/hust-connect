@@ -30,15 +30,14 @@ type gatewaySnapshot struct {
 }
 
 func (c *Control) snapshot() gatewaySnapshot {
-	c.snapshotMu.RLock()
-	defer c.snapshotMu.RUnlock()
-	return c.current
+	if current := c.current.Load(); current != nil {
+		return *current
+	}
+	return gatewaySnapshot{}
 }
 
-// withSnapshot serializes a local transport publication with gateway changes.
-// The publication gate excludes writers without holding snapshotMu over local
-// VIP application. The callback may read snapshots but must not mutate Control
-// or perform network I/O.
+// Serialize transport publication with gateway changes. The local VIP
+// callback may read snapshots, but must not mutate Control or do network I/O.
 func (c *Control) withSnapshot(publish func(gatewaySnapshot) bool) bool {
 	c.publicationMu.Lock()
 	defer c.publicationMu.Unlock()
@@ -47,17 +46,8 @@ func (c *Control) withSnapshot(publish func(gatewaySnapshot) bool) bool {
 
 func (s gatewaySnapshot) sessionSID() (sessionTicket, error) { return s.ticket, s.sessionErr }
 
-func (c *Control) setSessionSID(sid string, err error) {
-	c.publicationMu.Lock()
-	defer c.publicationMu.Unlock()
-	c.snapshotMu.Lock()
-	defer c.snapshotMu.Unlock()
-	c.current.ticket = sessionTicket{sid, c.current.ticket.generation + 1}
-	c.current.sessionErr = err
-}
-
 func (c *Control) invalidateSession(generation uint64, err error) {
-	c.updateSession(generation, "", err)
+	c.updateSessionForNode(generation, "", "", "", err)
 }
 
 // A handshake failure can invalidate Control only if the target node is still
@@ -67,21 +57,17 @@ func (c *Control) invalidateTunnelSession(generation uint64, group, addr string,
 	c.updateSessionForNode(generation, "", group, addr, err)
 }
 
-func (c *Control) updateSession(generation uint64, sid string, err error) bool {
-	return c.updateSessionForNode(generation, sid, "", "", err)
-}
-
 func (c *Control) updateSessionForNode(generation uint64, sid, group, addr string, err error) bool {
 	c.publicationMu.Lock()
 	defer c.publicationMu.Unlock()
-	c.snapshotMu.Lock()
-	defer c.snapshotMu.Unlock()
-	if c.current.ticket.generation != generation ||
-		(addr != "" && c.current.nodes.nodeForGroup(group) != addr) {
+	next := c.snapshot()
+	if next.ticket.generation != generation ||
+		(addr != "" && next.nodes.nodeForGroup(group) != addr) {
 		return false
 	}
-	c.current.ticket = sessionTicket{sid, generation + 1}
-	c.current.sessionErr = err
+	next.ticket = sessionTicket{sid, generation + 1}
+	next.sessionErr = err
+	c.current.Store(&next)
 	if err != nil {
 		c.lifecycleCancel(err)
 	}
@@ -89,9 +75,7 @@ func (c *Control) updateSessionForNode(generation uint64, sid, group, addr strin
 }
 
 func (c *Control) startSessionRefresh(refresh func(context.Context) (auth.LoginResult, error), data auth.ClientAuthData, save func([]byte) error, interval time.Duration) {
-	c.refreshDone = make(chan struct{})
-	go func() {
-		defer close(c.refreshDone)
+	c.workers.Go(func() {
 		timer := time.NewTimer(interval)
 		defer timer.Stop()
 		for {
@@ -111,26 +95,40 @@ func (c *Control) startSessionRefresh(refresh func(context.Context) (auth.LoginR
 				continue
 			}
 			if err != nil {
-				log.Printf("aTrust authConfig refresh failed: %v", err)
+				c.refreshFailed.Store(true)
+				log.Print("aTrust session refresh failed, retrying")
 				timer.Reset(min(interval, time.Minute))
 				continue
 			}
-			if !c.updateSession(ticket.generation, snapshot.SID, nil) {
+			if !c.updateSessionForNode(ticket.generation, snapshot.SID, "", "", nil) {
 				timer.Reset(interval)
 				continue
 			}
+			c.refreshFailed.Store(false)
+			c.refreshCount.Add(1)
 			log.Printf("aTrust session refreshed (SID changed: %t)", ticket.sid != snapshot.SID)
 			data.Cookies = snapshot.Cookies
-			if save != nil {
-				encoded, err := json.Marshal(data)
-				if err == nil {
-					err = save(encoded)
-				}
-				if err != nil {
-					log.Printf("Failed to save refreshed aTrust cookies: %v", err)
-				}
+			if err := saveSession(data, save); err != nil {
+				log.Printf("Failed to save refreshed aTrust cookies: %v", err)
 			}
 			timer.Reset(interval)
 		}
-	}()
+	})
 }
+
+func saveSession(data auth.ClientAuthData, save func([]byte) error) error {
+	if save == nil {
+		return nil
+	}
+	encoded, err := json.Marshal(data)
+	if err != nil {
+		return err
+	}
+	return save(encoded)
+}
+
+func (c *Control) RefreshStatus() (uint64, bool) {
+	return c.refreshCount.Load(), c.refreshFailed.Load()
+}
+
+func (c *Control) GatewayCheckFailed() bool { return c.gatewayCheckFailed.Load() }

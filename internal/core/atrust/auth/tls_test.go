@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -25,11 +26,11 @@ func TestAuthenticationTLSRequiresTrustedCertificate(t *testing.T) {
 	defer server.Close()
 
 	untrusted := newDefaultTestSession(strings.TrimPrefix(server.URL, "https://"))
-	if _, err := untrusted.requestStep(authStep{Service: "auth/accessCheck"}, false); err == nil {
+	if _, err := untrusted.requestStep(authStep{Service: "auth/accessCheck"}); err == nil {
 		t.Fatal("authentication accepted an untrusted server")
 	}
 	session := newTLSTestSession(server)
-	if _, err := session.requestStep(authStep{Service: "auth/accessCheck"}, false); err != nil {
+	if _, err := session.requestStep(authStep{Service: "auth/accessCheck"}); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -163,8 +164,13 @@ func TestAuthConfigAcceptsMatchingAntiMITMCertificate(t *testing.T) {
 	encodedCertificate = base64.StdEncoding.EncodeToString(server.Certificate().Raw)
 
 	session := newTLSTestSession(server)
+	warned := false
+	session.OnGatewayCheckFailure = func() { warned = true }
 	if _, _, err := session.authConfig(session.ctx, authDiscovery); err != nil {
 		t.Fatal(err)
+	}
+	if warned != false {
+		t.Errorf("gateway warning = %t", warned)
 	}
 }
 
@@ -181,8 +187,13 @@ func TestAuthConfigReportsButDoesNotPropagateSecondStageFailure(t *testing.T) {
 	encodedCertificate = base64.StdEncoding.EncodeToString(server.Certificate().Raw)
 
 	session := newTLSTestSession(server)
+	warned := false
+	session.OnGatewayCheckFailure = func() { warned = true }
 	if _, _, err := session.authConfig(session.ctx, authDiscovery); err != nil {
 		t.Fatalf("official authentication caller does not propagate the check result: %v", err)
+	}
+	if warned != true {
+		t.Errorf("gateway warning = %t", warned)
 	}
 }
 
@@ -190,13 +201,26 @@ func TestAuthConfigReportsButDoesNotPropagateMismatchedAntiMITMCertificate(t *te
 	encodedCertificate := base64.StdEncoding.EncodeToString([]byte("not the peer certificate"))
 
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = fmt.Fprintf(w, `{"code":0,"data":{"antiMITMAttackData":%s}}`, signedAntiMITMJSON(t, 1, "", encodedCertificate))
+		_, _ = fmt.Fprintf(w, `{"code":0,"data":{"antiMITMAttackData":%s}}`, signedAntiMITMJSON(t, 1, encodedCertificate, ""))
 	}))
 	defer server.Close()
 
+	var output strings.Builder
+	previous := log.Writer()
+	log.SetOutput(&output)
+	defer log.SetOutput(previous)
 	session := newTLSTestSession(server)
+	warned := false
+	session.OnGatewayCheckFailure = func() { warned = true }
 	if _, _, err := session.authConfig(session.ctx, authDiscovery); err != nil {
 		t.Fatalf("official authentication caller does not propagate the check result: %v", err)
+	}
+	digest := sangforCertificateDigest(server.Certificate().Raw)
+	if !strings.Contains(output.String(), "anti-MITM check failed") || strings.Contains(strings.ToLower(output.String()), hex.EncodeToString(digest)) {
+		t.Error("expected a warning without the certificate fingerprint")
+	}
+	if warned != true {
+		t.Errorf("gateway warning = %t", warned)
 	}
 }
 
