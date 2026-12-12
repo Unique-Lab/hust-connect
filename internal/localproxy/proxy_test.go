@@ -22,7 +22,7 @@ import (
 
 func TestProxiesUseCoreDialer(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprint(w, r.Host)
+		fmt.Fprint(w, r.Host, r.URL.RawQuery)
 	}))
 	defer upstream.Close()
 
@@ -63,11 +63,12 @@ func TestProxiesUseCoreDialer(t *testing.T) {
 			transport := &http.Transport{Proxy: http.ProxyURL(&url.URL{Scheme: p.scheme, Host: p.addr})}
 			defer transport.CloseIdleConnections()
 			client := &http.Client{Transport: transport, Timeout: 5 * time.Second}
-			resp, err := client.Get("http://" + destination + "/")
+			const query = "filters=red;green&count=10&filters=%3b%20+&empty="
+			resp, err := client.Get("http://" + destination + "/?" + query)
 			if err != nil {
 				t.Fatal(err)
 			}
-			assertBody(t, resp, destination)
+			assertBody(t, resp, destination+query)
 		})
 	}
 

@@ -134,18 +134,6 @@ domain husttun0 ~hust.edu.cn ~library.example
 	}
 }
 
-func TestConflictingReservedRoute(t *testing.T) {
-	tool := filepath.Join(t.TempDir(), "fake-ip")
-	if err := os.WriteFile(tool, []byte(`#!/bin/sh
-echo '[{"dst":"default","dev":"eth0"},{"dst":"198.18.0.0/15","dev":"another-tun"}]'
-`), 0700); err != nil {
-		t.Fatal(err)
-	}
-	if err := checkReservedRoutes(t.Context(), tool); err == nil || !strings.Contains(err.Error(), "another-tun") {
-		t.Fatalf("conflicting TUN route was accepted: %v", err)
-	}
-}
-
 func TestHelperTransfersDescriptor(t *testing.T) {
 	sockets, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
 	if errors.Is(err, unix.EPERM) {

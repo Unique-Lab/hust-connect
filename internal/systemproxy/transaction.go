@@ -12,6 +12,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"time"
 
@@ -32,23 +33,29 @@ type value struct {
 	Text    string
 }
 
-type setting struct {
-	Key   string
-	Value value
+type change struct {
+	Key           string
+	Before, After value
+}
+
+func set(key, text string) change {
+	return change{Key: key, After: value{Present: true, Text: text}}
 }
 
 type backend interface {
 	ID() string
 	Read(context.Context, string) (value, error)
-	Write(context.Context, string, value) error
-	Plan(host, port string) []setting
+	// Write checks Before again as close to the write as the OS permits.
+	Write(ctx context.Context, entry change, installing bool) error
+	Plan(host, port string) []change
 	Notify(context.Context) error
 }
 
-type change struct {
-	Key    string
-	Before value
-	After  value
+// Only a backend that can prove the entire snapshot was replaced may
+// retire it, and it must protect the replacement on the next Apply.
+type takeoverPolicy interface {
+	superseded(current, installed value) bool
+	allowRetry(current, desired value) bool
 }
 
 type journal struct {
@@ -61,15 +68,8 @@ type Transaction struct {
 	backend          backend
 	path             string
 	unlock           func()
-	externalTakeover bool
-}
-
-func journalPath() (string, error) {
-	session, err := state.DefaultPath()
-	if err != nil {
-		return "", err
-	}
-	return filepath.Join(filepath.Dir(session), "system-proxy.json"), nil
+	externalTakeover takeoverPolicy
+	expected         []change
 }
 
 // ValidateEndpoint restricts automatic proxy settings to loopback TCP endpoints.
@@ -84,38 +84,136 @@ func ValidateEndpoint(addr string) (netip.AddrPort, error) {
 // Prepare claims the per-user proxy and restores an interrupted transaction
 // before a browser can start authentication through stale settings.
 func Prepare(ctx context.Context) (*Transaction, error) {
-	return prepare(ctx, false)
-}
-
-func prepare(ctx context.Context, keepSupersededJournal bool) (*Transaction, error) {
-	path, err := journalPath()
+	paths, err := proxyPaths()
 	if err != nil {
 		return nil, err
 	}
-	b, err := platformBackend()
+	t, err := paths.prepare(ctx, false)
 	if err != nil {
-		return nil, possibleRecoveryError(path, err)
+		return nil, err
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
-		return nil, possibleRecoveryError(path, err)
-	}
-	unlock, err := lock(path + ".lock")
-	if err != nil {
-		return nil, possibleRecoveryError(path, err)
-	}
-	t := &Transaction{backend: b, path: path, unlock: unlock}
-	if err := t.restoreJournal(ctx, keepSupersededJournal); err != nil {
-		unlock()
-		return nil, fmt.Errorf("%w: %w", ErrRecoveryBlocked, err)
+	// Pin the primary service before login only for a new transaction.
+	if b, ok := t.backend.(interface{ selectService() error }); ok {
+		if err := b.selectService(); err != nil {
+			t.unlock()
+			return nil, err
+		}
 	}
 	return t, nil
 }
 
-func possibleRecoveryError(path string, err error) error {
-	if _, statErr := os.Stat(path); !errors.Is(statErr, os.ErrNotExist) {
-		return fmt.Errorf("%w: %w", ErrRecoveryBlocked, err)
+// Keep the lock in the proxy configuration scope, independent of the
+// session directory. A legacy journal is only replayed under both locks.
+type journalPaths struct {
+	current, legacy string
+}
+
+func proxyPaths() (journalPaths, error) {
+	dir, err := proxyConfigDir()
+	if err != nil {
+		return journalPaths{}, fmt.Errorf("%w: %w", ErrRecoveryBlocked, err)
 	}
-	return err
+	session, err := state.DefaultPath()
+	if err != nil {
+		return journalPaths{}, fmt.Errorf("%w: %w", ErrRecoveryBlocked, err)
+	}
+	const name = "system-proxy.json"
+	return journalPaths{
+		current: filepath.Join(dir, "hust-connect", name),
+		legacy:  filepath.Join(filepath.Dir(session), name),
+	}, nil
+}
+
+func journalPossible(path string) bool {
+	_, err := os.Stat(path)
+	return !errors.Is(err, os.ErrNotExist)
+}
+
+func (p journalPaths) possible() bool {
+	return journalPossible(p.current) || journalPossible(p.legacy) || machineClaimPending()
+}
+
+func (paths journalPaths) prepare(ctx context.Context, keepSupersededJournal bool) (*Transaction, error) {
+	var t *Transaction
+	b, err := platformBackend()
+	if err == nil {
+		t, err = paths.claim(ctx, b, keepSupersededJournal)
+	}
+	if err != nil && paths.possible() {
+		err = fmt.Errorf("%w: %w", ErrRecoveryBlocked, err)
+	}
+	return t, err
+}
+
+func lock(path string) (func(), error) {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return nil, err
+	}
+	if err := state.TryLock(f); err != nil {
+		f.Close()
+		if errors.Is(err, state.ErrLockBusy) {
+			return nil, ErrActive
+		}
+		return nil, err
+	}
+	return func() { _ = f.Close() }, nil
+}
+
+func (p journalPaths) claim(ctx context.Context, b backend, keep bool) (*Transaction, error) {
+	if err := os.MkdirAll(filepath.Dir(p.current), 0700); err != nil {
+		return nil, err
+	}
+	unlock, err := lock(p.current + ".lock")
+	if err != nil {
+		return nil, err
+	}
+	t := &Transaction{backend: b, path: p.current, unlock: unlock}
+	if err = claimMachine(t); err == nil {
+		err = p.checkLegacy(t)
+	}
+	if err == nil {
+		err = t.restoreJournal(ctx, keep)
+	}
+	if err != nil {
+		t.unlock()
+		return nil, err
+	}
+	t.path = p.current
+	return t, nil
+}
+
+func (p journalPaths) checkLegacy(t *Transaction) error {
+	if p.legacy == p.current {
+		return nil
+	}
+	// Older clients lock only the legacy path, even on first use.
+	if err := os.MkdirAll(filepath.Dir(p.legacy), 0700); err != nil {
+		return err
+	}
+	// The two directories can be aliases (including case on Windows).
+	current, err := os.Stat(filepath.Dir(p.current))
+	if err != nil {
+		return err
+	}
+	legacy, err := os.Stat(filepath.Dir(p.legacy))
+	if err != nil || os.SameFile(current, legacy) {
+		return err
+	}
+	release, err := lock(p.legacy + ".lock")
+	if err != nil {
+		return err
+	}
+	previous := t.unlock
+	t.unlock = func() { release(); previous() }
+	if journalPossible(p.legacy) {
+		// There is no trustworthy ordering between independent records.
+		if journalPossible(p.current) {
+			return fmt.Errorf("%w: multiple system proxy recovery journals", ErrConflict)
+		}
+		t.path = p.legacy
+	}
+	return nil
 }
 
 func Recover(ctx context.Context) error {
@@ -129,16 +227,14 @@ func RecoverOnStartup(ctx context.Context) error {
 }
 
 func recoverProxy(ctx context.Context, keepSupersededJournal bool) error {
-	path, err := journalPath()
+	paths, err := proxyPaths()
 	if err != nil {
 		return err
 	}
-	if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
+	if !paths.possible() {
 		return nil
-	} else if err != nil {
-		return err
 	}
-	t, err := prepare(ctx, keepSupersededJournal)
+	t, err := paths.prepare(ctx, keepSupersededJournal)
 	if err != nil {
 		return err
 	}
@@ -147,24 +243,24 @@ func recoverProxy(ctx context.Context, keepSupersededJournal bool) error {
 }
 
 func (t *Transaction) Apply(ctx context.Context, endpoint netip.AddrPort) error {
-	if b, ok := t.backend.(interface{ ValidateApply(context.Context) error }); ok {
-		if err := b.ValidateApply(ctx); err != nil {
-			return err
-		}
+	if t.unlock == nil {
+		return os.ErrClosed
 	}
-	record := journal{Backend: t.backend.ID()}
-	for _, desired := range t.backend.Plan(endpoint.Addr().String(), strconv.Itoa(int(endpoint.Port()))) {
-		before, err := t.backend.Read(ctx, desired.Key)
+	if err := t.checkService(ctx); err != nil {
+		return err
+	}
+	plan := t.backend.Plan(endpoint.Addr().String(), strconv.Itoa(int(endpoint.Port())))
+	for i, entry := range plan {
+		before, err := t.backend.Read(ctx, entry.Key)
 		if err != nil {
-			return fmt.Errorf("read system proxy setting %s: %w", desired.Key, err)
+			return fmt.Errorf("read system proxy setting %s: %w", entry.Key, err)
 		}
-		if guard, ok := t.backend.(interface{ validateSnapshot(value, value) error }); ok && t.externalTakeover {
-			if err := guard.validateSnapshot(before, desired.Value); err != nil {
-				return err
-			}
+		if t.externalTakeover != nil && !t.externalTakeover.allowRetry(before, entry.After) {
+			return ErrConflict
 		}
-		record.Changes = append(record.Changes, change{Key: desired.Key, Before: before, After: desired.Value})
+		plan[i].Before = before
 	}
+	record := journal{Backend: t.backend.ID(), Changes: plan}
 	data, err := json.Marshal(record)
 	if err != nil {
 		return err
@@ -172,15 +268,11 @@ func (t *Transaction) Apply(ctx context.Context, endpoint netip.AddrPort) error 
 	if err := state.Save(t.path, data); err != nil {
 		return fmt.Errorf("save system proxy recovery journal: %w", err)
 	}
-	for _, entry := range record.Changes {
-		if entry.Before == entry.After {
-			continue
-		}
-		if err := replace(ctx, t.backend, entry.Key, entry.Before, entry.After); err != nil {
-			return err
-		}
+	if err := commit(ctx, t.backend, plan, true); err != nil {
+		return err
 	}
-	return t.backend.Notify(ctx)
+	t.expected = plan
+	return nil
 }
 
 // Close restores previous settings with a fresh context, then releases ownership.
@@ -188,21 +280,21 @@ func (t *Transaction) Close() error {
 	if t.unlock == nil {
 		return nil
 	}
-	unlock := t.unlock
+	err := t.Rollback()
+	t.unlock()
 	t.unlock = nil
-	defer unlock()
-	return t.Rollback()
+	return err
 }
 
 // Rollback undoes a partial apply without releasing the transaction lock.
 // No writes are made when another application has clearly taken over.
 func (t *Transaction) Rollback() error {
+	if t.unlock == nil {
+		return nil
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	return t.restore(ctx)
-}
-
-func (t *Transaction) restore(ctx context.Context) error {
+	t.expected = nil
 	return t.restoreJournal(ctx, false)
 }
 
@@ -212,7 +304,7 @@ func (t *Transaction) restoreJournal(ctx context.Context, keepSupersededJournal 
 		return err
 	}
 	var record journal
-	if err := json.Unmarshal(data, &record); err != nil || len(record.Changes) == 0 {
+	if err := json.Unmarshal(data, &record); err != nil || record.Backend == "" || len(record.Changes) == 0 {
 		return fmt.Errorf("%w: recovery journal cannot be used in this desktop session", ErrConflict)
 	}
 	b := t.backend
@@ -248,15 +340,15 @@ func (t *Transaction) restoreJournal(ctx context.Context, keepSupersededJournal 
 		switch current {
 		case entry.Before:
 		case entry.After:
-			owned = append(owned, entry)
+			owned = append(owned, change{Key: entry.Key, Before: entry.After, After: entry.Before})
 		default:
-			if rules, ok := b.(interface{ preserveExternalChange(string) bool }); ok && rules.preserveExternalChange(entry.Key) {
+			if preserveExternalChange(b, entry.Key) {
 				continue
 			}
 			// A single independently replaced snapshot (WinINet) can be
 			// retired, but never consider a partially owned group superseded.
-			if rules, ok := b.(interface{ superseded(value, value) bool }); ok && len(record.Changes) == 1 && rules.superseded(current, entry.After) {
-				t.externalTakeover = true
+			if rules, ok := b.(takeoverPolicy); ok && len(record.Changes) == 1 && rules.superseded(current, entry.After) {
+				t.externalTakeover = rules
 				if keepSupersededJournal {
 					return nil
 				}
@@ -265,43 +357,66 @@ func (t *Transaction) restoreJournal(ctx context.Context, keepSupersededJournal 
 			return ErrConflict
 		}
 	}
-	for i := len(owned) - 1; i >= 0; i-- {
-		entry := owned[i]
-		if err := replace(ctx, b, entry.Key, entry.After, entry.Before); err != nil {
-			return err
-		}
-	}
-	if err := b.Notify(ctx); err != nil {
+	slices.Reverse(owned)
+	if err := commit(ctx, b, owned, false); err != nil {
 		return err
 	}
 	return os.Remove(t.path)
 }
 
-func replace(ctx context.Context, b backend, key string, from, to value) error {
-	if atomic, ok := b.(interface {
-		CompareAndSwap(context.Context, string, value, value) error
-	}); ok {
-		if err := atomic.CompareAndSwap(ctx, key, from, to); err != nil {
-			return fmt.Errorf("write system proxy setting %s: %w", key, err)
+func commit(ctx context.Context, b backend, changes []change, installing bool) error {
+	for _, entry := range changes {
+		if entry.Before == entry.After {
+			continue
 		}
-	} else {
-		current, err := b.Read(ctx, key)
-		if err != nil {
-			return fmt.Errorf("read system proxy setting %s: %w", key, err)
+		if err := b.Write(ctx, entry, installing); err != nil {
+			return fmt.Errorf("write system proxy setting %s: %w", entry.Key, err)
 		}
-		if current != from {
-			return ErrConflict
-		}
-		if err := b.Write(ctx, key, to); err != nil {
-			return fmt.Errorf("write system proxy setting %s: %w", key, err)
+		if err := verify(ctx, b, entry.Key, entry.After); err != nil {
+			return err
 		}
 	}
+	return b.Notify(ctx)
+}
+
+func verify(ctx context.Context, b backend, key string, want value) error {
 	current, err := b.Read(ctx, key)
 	if err != nil {
 		return fmt.Errorf("verify system proxy setting %s: %w", key, err)
 	}
-	if current != to {
-		return fmt.Errorf("system proxy setting %s did not retain the expected value", key)
+	if current != want {
+		return fmt.Errorf("%w: %s", ErrConflict, key)
+	}
+	return nil
+}
+
+func (t *Transaction) checkService(ctx context.Context) error {
+	if b, ok := t.backend.(interface{ checkActiveService(context.Context) error }); ok {
+		return b.checkActiveService(ctx)
+	}
+	return ctx.Err()
+}
+
+func preserveExternalChange(b backend, key string) bool {
+	rules, ok := b.(interface{ preserveExternalChange(string) bool })
+	return ok && rules.preserveExternalChange(key)
+}
+
+// Check is read-only. A change in ownership must never trigger a new Apply.
+func (t *Transaction) Check(ctx context.Context) error {
+	if len(t.expected) == 0 {
+		return os.ErrClosed
+	}
+	if err := t.checkService(ctx); err != nil {
+		return err
+	}
+	for _, entry := range t.expected {
+		if preserveExternalChange(t.backend, entry.Key) {
+			continue
+		}
+		if err := verify(ctx, t.backend, entry.Key, entry.After); err != nil {
+			return err
+		}
 	}
 	return nil
 }

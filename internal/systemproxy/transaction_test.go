@@ -24,7 +24,11 @@ func (*fakeBackend) ID() string { return "fake" }
 func (b *fakeBackend) Read(_ context.Context, key string) (value, error) {
 	return b.values[key], nil
 }
-func (b *fakeBackend) Write(_ context.Context, key string, v value) error {
+func (b *fakeBackend) Write(ctx context.Context, entry change, _ bool) error {
+	if err := verify(ctx, b, entry.Key, entry.Before); err != nil {
+		return err
+	}
+	key, v := entry.Key, entry.After
 	b.writes = append(b.writes, key)
 	if key != b.ignore {
 		b.values[key] = v
@@ -32,8 +36,8 @@ func (b *fakeBackend) Write(_ context.Context, key string, v value) error {
 	return nil
 }
 func (*fakeBackend) Notify(context.Context) error { return nil }
-func (*fakeBackend) Plan(host, port string) []setting {
-	return []setting{{"host", value{true, host + ":" + port}}, {"mode", value{true, "manual"}}}
+func (*fakeBackend) Plan(host, port string) []change {
+	return []change{set("host", host+":"+port), set("mode", "manual")}
 }
 
 type switchedBackend struct {
@@ -49,13 +53,13 @@ func TestSystemProxyRecoversOriginalBackendAfterSwitch(t *testing.T) {
 	previous := &fakeBackend{values: map[string]value{"mode": {true, "auto"}}}
 	current := switchedBackend{fakeBackend: &fakeBackend{values: make(map[string]value)}, previous: previous}
 	path := filepath.Join(t.TempDir(), "proxy.json")
-	first := &Transaction{backend: previous, path: path}
+	first := &Transaction{unlock: func() {}, backend: previous, path: path}
 	endpoint := netip.MustParseAddrPort("127.0.0.1:1081")
 	if err := first.Apply(t.Context(), endpoint); err != nil {
 		t.Fatal(err)
 	}
-	restarted := &Transaction{backend: current, path: path}
-	if err := restarted.restore(t.Context()); err != nil {
+	restarted := &Transaction{unlock: func() {}, backend: current, path: path}
+	if err := restarted.Rollback(); err != nil {
 		t.Fatal(err)
 	}
 	if previous.values["host"].Present || previous.values["mode"].Text != "auto" || len(current.writes) != 0 {
@@ -72,15 +76,15 @@ func TestSystemProxyRecoversOriginalBackendAfterSwitch(t *testing.T) {
 func TestInterruptedSystemProxyRecovery(t *testing.T) {
 	b := &fakeBackend{values: map[string]value{"mode": {true, "auto"}}}
 	path := filepath.Join(t.TempDir(), "proxy.json")
-	first := &Transaction{backend: b, path: path}
+	first := &Transaction{unlock: func() {}, backend: b, path: path}
 	if err := first.Apply(t.Context(), netip.MustParseAddrPort("127.0.0.1:1081")); err != nil {
 		t.Fatal(err)
 	}
 	if got := b.values["host"]; got != (value{true, "127.0.0.1:1081"}) {
 		t.Fatalf("proxy host was not set: %+v", got)
 	}
-	restarted := &Transaction{backend: b, path: path}
-	if err := restarted.restore(t.Context()); err != nil {
+	restarted := &Transaction{unlock: func() {}, backend: b, path: path}
+	if err := restarted.Rollback(); err != nil {
 		t.Fatal(err)
 	}
 	if got := b.values["host"]; got.Present {
@@ -112,15 +116,21 @@ func TestSystemProxyFailureRollsBackPartialWrite(t *testing.T) {
 	}
 }
 
-func TestSystemProxyRecoveryPreservesExternalChanges(t *testing.T) {
+func TestLiveProxyCheckNeverReclaimsExternalSettings(t *testing.T) {
 	b := &fakeBackend{values: make(map[string]value)}
 	path := filepath.Join(t.TempDir(), "proxy.json")
-	txn := &Transaction{backend: b, path: path}
+	txn := &Transaction{unlock: func() {}, backend: b, path: path}
 	if err := txn.Apply(t.Context(), netip.MustParseAddrPort("127.0.0.1:1081")); err != nil {
 		t.Fatal(err)
 	}
+	if err := txn.Check(t.Context()); err != nil {
+		t.Fatal(err)
+	}
 	b.values["host"] = value{true, "other-proxy:8888"}
-	if err := txn.restore(t.Context()); !errors.Is(err, ErrConflict) {
+	if err := txn.Check(t.Context()); !errors.Is(err, ErrConflict) || len(b.writes) != 2 {
+		t.Fatalf("external change: %v writes %v", err, b.writes)
+	}
+	if err := txn.Rollback(); !errors.Is(err, ErrConflict) {
 		t.Fatalf("restore returned %v, want ownership conflict", err)
 	}
 	if len(b.writes) != 2 || b.values["host"].Text != "other-proxy:8888" {

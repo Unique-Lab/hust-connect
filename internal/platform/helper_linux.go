@@ -52,16 +52,16 @@ func (cfg tunnelConfig) validate() error {
 	for _, prefix := range cfg.Prefixes {
 		if !prefix.Addr().Is4() || prefix.Bits() < 1 || prefix != prefix.Masked() ||
 			prefix.Overlaps(linkPrefix.Masked()) || prefix.Overlaps(domainPrefix) {
-			return fmt.Errorf("unsupported or conflicting TUN route %s", prefix)
+			return errors.New("unsupported or conflicting TUN route")
 		}
 	}
 	for _, domain := range cfg.Domains {
 		if len(domain) > 253 || !strings.Contains(domain, ".") {
-			return fmt.Errorf("invalid split DNS domain %q", domain)
+			return errors.New("invalid split DNS domain")
 		}
 		for label := range strings.SplitSeq(domain, ".") {
 			if !domainLabel.MatchString(label) {
-				return fmt.Errorf("invalid split DNS domain %q", domain)
+				return errors.New("invalid split DNS domain")
 			}
 		}
 	}
@@ -260,6 +260,8 @@ func openTUN() (int, error) {
 	return fd, nil
 }
 
+var errActiveSession = fmt.Errorf("%w: another husttun0 session is active, disconnect it before retrying", ErrTUNRouteConflict)
+
 func checkReservedRoutes(ctx context.Context, ip string) error {
 	output, err := runTool(ctx, ip, "-json", "-4", "route", "show", "table", "all")
 	if err != nil {
@@ -274,7 +276,7 @@ func checkReservedRoutes(ctx context.Context, ip string) error {
 	}
 	for _, route := range routes {
 		if route.Dev == deviceName {
-			return fmt.Errorf("another %s session is active", deviceName)
+			return errActiveSession
 		}
 		prefix, err := netip.ParsePrefix(route.Dst)
 		if err != nil {
@@ -283,7 +285,7 @@ func checkReservedRoutes(ctx context.Context, ip string) error {
 			}
 		}
 		if prefix.Overlaps(domainPrefix) || prefix.Overlaps(linkPrefix.Masked()) {
-			return fmt.Errorf("route %s on %s overlaps addresses reserved for HUST Connect TUN", route.Dst, route.Dev)
+			return fmt.Errorf("%w: route %s on %s", ErrTUNRouteConflict, route.Dst, route.Dev)
 		}
 	}
 	return nil

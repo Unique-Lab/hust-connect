@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net"
 	"runtime"
 	"strings"
 	"syscall"
@@ -18,7 +17,6 @@ import (
 	"golang.org/x/sys/windows/registry"
 )
 
-const windowsKey = "wininet-lan"
 const perConnection = 75
 
 var (
@@ -29,7 +27,7 @@ var (
 	rasEnum     = windows.NewLazySystemDLL("rasapi32.dll").NewProc("RasEnumConnectionsW")
 )
 
-type windowsBackend struct{}
+type nativeWinINET struct{}
 type winOption struct {
 	Option uint32
 	Value  uintptr
@@ -42,25 +40,15 @@ type winList struct {
 	Options    *winOption
 }
 
-func platformBackend() (backend, error) { return windowsBackend{}, nil }
-func (windowsBackend) ID() string       { return "wininet-lan" }
-func (windowsBackend) Plan(host, port string) []setting {
-	address := net.JoinHostPort(host, port)
-	b, _ := json.Marshal(winOptions{Flags: 3, Server: "http=" + address + ";https=" + address})
-	return []setting{{Key: windowsKey, Value: value{Present: true, Text: string(b)}}}
+func proxyConfigDir() (string, error) {
+	return windows.KnownFolderPath(windows.FOLDERID_LocalAppData, 0)
 }
 
-func (windowsBackend) superseded(current, after value) bool {
-	return winINETSuperseded(current, after)
-}
+func platformBackend() (backend, error) { return windowsBackend{nativeWinINET{}}, nil }
 
-func (windowsBackend) validateSnapshot(current, desired value) error {
-	return validateWinINETSnapshot(current, desired)
-}
-
-// WinINet's NULL connection only changes LAN, so refuse active RAS connections
-// and policy-managed proxy configuration instead of pretending they were changed.
-func windowsSupported() error {
+// NULL Connection always targets LAN. RAS prevents enabling a new proxy,
+// but cannot prevent restoring LAN settings from an earlier transaction.
+func (nativeWinINET) checkRAS() error {
 	var size, count uint32
 	rc, _, _ := rasEnum.Call(0, uintptr(unsafe.Pointer(&size)), uintptr(unsafe.Pointer(&count)))
 	if rc != 0 && rc != 603 {
@@ -69,7 +57,7 @@ func windowsSupported() error {
 	if count != 0 || size != 0 {
 		return errors.New("Windows system proxy: active RAS connections are unsupported")
 	}
-	return checkWindowsProxyPolicies(readWindowsPolicy)
+	return nil
 }
 
 const (
@@ -113,16 +101,8 @@ func checkWindowsProxyPolicies(read func(registry.Key, string, string) (uint64, 
 	return nil
 }
 
-func (windowsBackend) Read(ctx context.Context, key string) (value, error) {
-	if err := ctx.Err(); err != nil {
-		return value{}, err
-	}
-	if key != windowsKey {
-		return value{}, errors.New("unknown WinINet setting")
-	}
-	if err := windowsSupported(); err != nil {
-		return value{}, err
-	}
+func (nativeWinINET) checkPolicy() error { return checkWindowsProxyPolicies(readWindowsPolicy) }
+func (nativeWinINET) readLAN() (value, error) {
 	opts := []winOption{{Option: 10}, {Option: 2}, {Option: 3}, {Option: 4}}
 	list := winList{Size: uint32(unsafe.Sizeof(winList{})), Count: uint32(len(opts)), Options: &opts[0]}
 	size := list.Size
@@ -142,12 +122,8 @@ func (windowsBackend) Read(ctx context.Context, key string) (value, error) {
 		return windows.UTF16PtrToString(*(**uint16)(unsafe.Pointer(&opt.Value)))
 	}
 	state := winOptions{Flags: uint32(opts[0].Value), Server: str(&opts[1]), Bypass: str(&opts[2]), AutoURL: str(&opts[3])}
-	// Do not persist strings containing user information, including PAC URLs.
-	if strings.Contains(state.Server, "@") || strings.Contains(state.Bypass, "@") || state.AutoURL != "" {
-		return value{}, errors.New("Windows system proxy: settings containing credentials are unsupported")
-	}
-	if state.Flags & ^uint32(15) != 0 {
-		return value{}, errors.New("Windows system proxy: unsupported connection flags")
+	if err := state.validate(); err != nil {
+		return value{}, err
 	}
 	data, err := json.Marshal(state)
 	if err != nil {
@@ -156,22 +132,24 @@ func (windowsBackend) Read(ctx context.Context, key string) (value, error) {
 	return value{Present: true, Text: string(data)}, nil
 }
 
-func (windowsBackend) Write(ctx context.Context, key string, v value) error {
-	if err := ctx.Err(); err != nil {
-		return err
+func (state winOptions) validate() error {
+	// Do not persist strings containing user information, including PAC URLs.
+	if strings.Contains(state.Server, "@") || strings.Contains(state.Bypass, "@") || state.AutoURL != "" {
+		return errors.New("Windows system proxy: settings containing credentials are unsupported")
 	}
-	if key != windowsKey || !v.Present {
-		return errors.New("invalid WinINet setting")
+	if state.Flags & ^uint32(15) != 0 {
+		return errors.New("Windows system proxy: unsupported connection flags")
 	}
-	if err := windowsSupported(); err != nil {
-		return err
-	}
+	return nil
+}
+
+func (nativeWinINET) writeLAN(v value) error {
 	var state winOptions
 	if err := json.Unmarshal([]byte(v.Text), &state); err != nil {
 		return errors.New("invalid WinINet options")
 	}
-	if strings.Contains(state.Server, "@") || strings.Contains(state.Bypass, "@") || state.AutoURL != "" || state.Flags & ^uint32(15) != 0 {
-		return errors.New("unsupported WinINet options")
+	if err := state.validate(); err != nil {
+		return err
 	}
 	stringsUTF16 := make([][]uint16, 3)
 	for i, s := range []string{state.Server, state.Bypass, state.AutoURL} {
@@ -191,7 +169,7 @@ func (windowsBackend) Write(ctx context.Context, key string, v value) error {
 	return nil
 }
 
-func (windowsBackend) Notify(ctx context.Context) error {
+func (nativeWinINET) Notify(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}

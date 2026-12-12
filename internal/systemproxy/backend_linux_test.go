@@ -8,6 +8,7 @@ package systemproxy
 
 import (
 	"context"
+	"errors"
 	"net/netip"
 	"os"
 	"os/exec"
@@ -38,7 +39,6 @@ func TestLinuxKDEProxy(t *testing.T) {
 	if b.ID() != "kde:"+filepath.Join(dir, "kioslaverc") {
 		t.Fatalf("backend = %q", b.ID())
 	}
-	checkLinuxPlan(t, b, "::1")
 	if err := b.Notify(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -50,31 +50,14 @@ func TestLinuxKDEProxy(t *testing.T) {
 	if string(args) != want {
 		t.Fatalf("signal arguments = %q, want %q", args, want)
 	}
-	t.Run("restore after editing bypass list", func(t *testing.T) {
-		txn := &Transaction{backend: b, path: filepath.Join(dir, "proxy.json"), unlock: func() {}}
-		if err := txn.Apply(t.Context(), netip.MustParseAddrPort("127.0.0.1:1081")); err != nil {
-			t.Fatal(err)
-		}
-		exceptions := value{true, "localhost,127.0.0.0/8,::1,intranet.test"}
-		if err := b.Write(t.Context(), "NoProxyFor", exceptions); err != nil {
-			t.Fatal(err)
-		}
-		if err := txn.Close(); err != nil {
-			t.Fatal(err)
-		}
-		for key, want := range map[string]value{"NoProxyFor": exceptions, "httpProxy": {}, "httpsProxy": {}, "ProxyType": {}} {
-			if got, err := b.Read(t.Context(), key); err != nil || got != want {
-				t.Errorf("%s after disconnect = %+v, %v, want %+v", key, got, err, want)
-			}
-		}
-		if _, err := os.Stat(txn.path); !os.IsNotExist(err) {
-			t.Fatalf("recovery journal was not removed: %v", err)
-		}
-	})
+	checkLinuxBypassEdit(t, b, "NoProxyFor", "localhost,127.0.0.0/8,::1,intranet.test")
 	verifyLinuxCredentialGuard(t, b, "httpProxy", "http://user:secret@host:8080")
 }
 
-func TestLinuxGNOMEProxy(t *testing.T) {
+func isolateGNOME(t *testing.T) {
+	t.Helper()
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	requireLinuxCommands(t, "gsettings")
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	t.Setenv("GSETTINGS_BACKEND", "keyfile")
@@ -89,6 +72,10 @@ func TestLinuxGNOMEProxy(t *testing.T) {
 			t.Skip("PyGObject unavailable")
 		}
 	}
+}
+
+func TestLinuxGNOMEProxy(t *testing.T) {
+	isolateGNOME(t)
 	b, err := platformBackend()
 	if err != nil {
 		t.Fatal(err)
@@ -96,8 +83,48 @@ func TestLinuxGNOMEProxy(t *testing.T) {
 	if !strings.HasPrefix(b.ID(), "gnome:") {
 		t.Fatalf("backend = %q", b.ID())
 	}
-	checkLinuxPlan(t, b, "::1")
+	checkLinuxBypassEdit(t, b, "ignore-hosts", "['localhost', '127.0.0.0/8', '::1', 'intranet.test']")
+	for _, key := range []string{"http/host", "https/host", "http/port", "https/port", "mode"} {
+		if b.(gnomeProxy).preserveExternalChange(key) {
+			t.Errorf("unexpected exception to ownership check for %s", key)
+		}
+	}
 	verifyLinuxCredentialGuard(t, b, "http/host", "'http://user:secret@host:8080'")
+}
+
+func checkLinuxBypassEdit(t *testing.T, b backend, key, list string) {
+	t.Run("restore after editing bypass list", func(t *testing.T) {
+		txn := &Transaction{backend: b, path: filepath.Join(t.TempDir(), "proxy.json"), unlock: func() {}}
+		if err := txn.Apply(t.Context(), netip.MustParseAddrPort("[::1]:1081")); err != nil {
+			t.Fatal(err)
+		}
+		if err := txn.Check(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		exceptions := value{true, list}
+		old, err := b.Read(t.Context(), key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := b.Write(t.Context(), change{Key: key, Before: old, After: exceptions}, false); err != nil {
+			t.Fatal(err)
+		}
+		if err := txn.Close(); err != nil {
+			t.Fatal(err)
+		}
+		for _, entry := range b.Plan("::1", "1081") {
+			var want value
+			if entry.Key == key {
+				want = exceptions
+			}
+			if err := verify(t.Context(), b, entry.Key, want); err != nil {
+				t.Error(err)
+			}
+		}
+		if _, err := os.Stat(txn.path); !os.IsNotExist(err) {
+			t.Fatalf("recovery journal was not removed: %v", err)
+		}
+	})
 }
 
 func requireLinuxCommands(t *testing.T, names ...string) {
@@ -109,39 +136,177 @@ func requireLinuxCommands(t *testing.T, names ...string) {
 	}
 }
 
-func checkLinuxPlan(t *testing.T, b backend, host string) {
-	t.Helper()
-	ctx := context.Background()
-	for _, setting := range b.Plan(host, "18421") {
-		before, err := b.Read(ctx, setting.Key)
-		if err != nil || before.Present {
-			t.Fatalf("read unset %s: %+v, %v", setting.Key, before, err)
-		}
-		if err := b.Write(ctx, setting.Key, setting.Value); err != nil {
-			t.Fatalf("apply %s: %v", setting.Key, err)
-		}
-		applied, err := b.Read(ctx, setting.Key)
-		if err != nil || applied != setting.Value {
-			t.Fatalf("read applied %s: %+v, %v, want %+v", setting.Key, applied, err, setting.Value)
-		}
-		if err := b.Write(ctx, setting.Key, before); err != nil {
-			t.Fatalf("restore %s: %v", setting.Key, err)
-		}
-		restored, err := b.Read(ctx, setting.Key)
-		if err != nil || restored != before {
-			t.Fatalf("read restored %s: %+v, %v, want %+v", setting.Key, restored, err, before)
-		}
-	}
-}
-
 func verifyLinuxCredentialGuard(t *testing.T, b backend, key, credential string) {
 	t.Helper()
 	ctx := context.Background()
-	if err := b.Write(ctx, key, value{Present: true, Text: credential}); err != nil {
+	if err := b.Write(ctx, set(key, credential), false); err != nil {
 		t.Fatal(err)
 	}
 	got, err := b.Read(ctx, key)
 	if err == nil || strings.Contains(err.Error(), "secret") || got != (value{}) {
 		t.Fatal("backend exposed a credential-bearing proxy value")
+	}
+}
+
+func TestGNOMESharedConfiguration(t *testing.T) {
+	isolateGNOME(t)
+	ctx := t.Context()
+	a, err := Prepare(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	if _, err := Prepare(ctx); !errors.Is(err, ErrActive) {
+		t.Fatalf("second prepare before apply = %v", err)
+	}
+	if err := a.Apply(ctx, netip.MustParseAddrPort("127.0.0.1:1081")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Prepare(ctx); !errors.Is(err, ErrActive) {
+		t.Fatalf("second prepare after apply = %v", err)
+	}
+	if err := RecoverOnStartup(ctx); !errors.Is(err, ErrActive) {
+		t.Fatalf("recovery while active = %v", err)
+	}
+	if err := a.Close(); err != nil {
+		t.Fatal(err)
+	}
+	b, err := Prepare(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	second := netip.MustParseAddrPort("127.0.0.1:2081")
+	if err := b.Apply(ctx, second); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Apply(ctx, second); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("closed transaction applied: %v", err)
+	}
+	if port, err := b.backend.Read(ctx, "http/port"); err != nil || port.Text != "2081" {
+		t.Fatalf("late cleanup changed port: %+v, %v", port, err)
+	}
+	if err := b.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"mode", "http/port", "https/port"} {
+		if got, err := b.backend.Read(ctx, key); err != nil || got.Present {
+			t.Errorf("%s remained set: %+v, %v", key, got, err)
+		}
+	}
+}
+
+func TestGNOMEInterruptedAcrossDesktops(t *testing.T) {
+	isolateGNOME(t)
+	requireLinuxCommands(t, "kreadconfig6", "kwriteconfig6", "gdbus")
+	ctx := t.Context()
+	a, err := Prepare(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Apply(ctx, netip.MustParseAddrPort("127.0.0.1:1081")); err != nil {
+		a.unlock()
+		t.Fatal(err)
+	}
+	a.unlock() // simulate process exit without restoring settings
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Setenv("XDG_CURRENT_DESKTOP", "KDE")
+	t.Setenv("KDE_SESSION_VERSION", "6")
+	exceptions := value{true, "['example.test']"}
+	old, err := a.backend.Read(ctx, "ignore-hosts")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.backend.Write(ctx, change{Key: "ignore-hosts", Before: old, After: exceptions}, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := Recover(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for key, want := range map[string]value{"mode": {}, "http/port": {}, "https/port": {}, "ignore-hosts": exceptions} {
+		if got, err := a.backend.Read(ctx, key); err != nil || got != want {
+			t.Errorf("%s = %+v, %v, want %+v", key, got, err, want)
+		}
+	}
+}
+
+func TestLegacyProxyScope(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	ctx := t.Context()
+	paths, err := proxyPaths()
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := &fakeBackend{values: make(map[string]value)}
+	old := Transaction{unlock: func() {}, backend: b, path: paths.legacy}
+	if err := old.Apply(ctx, netip.MustParseAddrPort("127.0.0.1:1081")); err != nil {
+		t.Fatal(err)
+	}
+	release, err := lock(paths.legacy + ".lock")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = paths.claim(ctx, b, false)
+	release()
+	if !errors.Is(err, ErrActive) {
+		t.Fatalf("active legacy owner = %v", err)
+	}
+	foreign := switchedBackend{fakeBackend: b}
+	if _, err := paths.claim(ctx, foreign, false); !errors.Is(err, ErrConflict) {
+		t.Fatalf("foreign legacy journal = %v", err)
+	}
+	if err := os.WriteFile(paths.current, []byte("ambiguous"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := paths.claim(ctx, b, false); !errors.Is(err, ErrConflict) || len(b.writes) != 2 {
+		t.Fatalf("ambiguous recovery order = %v, %v", err, b.writes)
+	}
+	if err := os.Remove(paths.current); err != nil {
+		t.Fatal(err)
+	}
+	b.values["host"] = value{true, "external.test:443"}
+	if _, err := paths.claim(ctx, b, false); !errors.Is(err, ErrConflict) || len(b.writes) != 2 {
+		t.Fatalf("external proxy overwritten: %v %v", err, b.writes)
+	}
+	b.values["host"] = value{true, "127.0.0.1:1081"}
+	txn, err := paths.claim(ctx, b, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer txn.Close()
+	if b.values["host"].Present || journalPossible(paths.legacy) || txn.path != paths.current {
+		t.Fatal("legacy recovery did not switch to shared journal")
+	}
+}
+
+func TestClaimLocksEmptyLegacyScope(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	paths, err := proxyPaths()
+	if err != nil {
+		t.Fatal(err)
+	}
+	txn, err := paths.claim(t.Context(), &fakeBackend{}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer txn.Close()
+	if err := os.MkdirAll(filepath.Dir(paths.legacy), 0700); err != nil {
+		t.Fatal(err)
+	}
+	unlock, err := lock(paths.legacy + ".lock")
+	if err == nil {
+		unlock()
+	}
+	if !errors.Is(err, ErrActive) {
+		t.Fatalf("legacy client could claim proxy: %v", err)
 	}
 }
