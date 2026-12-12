@@ -15,7 +15,9 @@
 
 ## 桌面使用
 
-GUI 点击 **Connect**。CLI 运行 `hust-connect`（Windows 使用 `hust-connect.exe`），用 `--help` 查看参数。默认网关为 `vpn1.hust.edu.cn:443`。浏览器登录使用 Chrome 或 Chromium，无桌面环境可用 `--login=qr` 扫码。
+GUI 点击 **Connect**。CLI 运行 `hust-connect`（Windows 使用 `hust-connect.exe`），用 `--help` 查看参数。默认网关为 `vpn1.hust.edu.cn:443`。浏览器登录使用 Chrome 或 Chromium。
+
+使用 `--login=qr` 时，用企业微信扫描终端中的二维码。窗口过小、无法获取尺寸或标准错误被重定向时，CLI 会给出临时 PNG 路径，并在扫码等待结束后删除文件。如果方块字符显示异常或扫码困难，可设置 `TERM=dumb` 强制使用 PNG。
 
 - **Manual proxy**（默认）使用 HTTP `127.0.0.1:1081` 或 SOCKS5 `127.0.0.1:1080`。CLI 与 GUI 共用这两个默认端口。
 - **System proxy** 在 Settings 中切换，CLI 使用 `--mode system-proxy`。断开时恢复原设置，异常退出后可运行 `hust-connect --recover-system-proxy`。Linux 支持 KDE Plasma 6 和 GNOME，macOS 修改设置时需要系统授权。

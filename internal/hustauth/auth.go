@@ -17,6 +17,8 @@ import (
 	"github.com/Unique-Lab/hust-connect/internal/core/atrust/auth"
 	"github.com/Unique-Lab/hust-connect/internal/core/authchallenge"
 	"github.com/Unique-Lab/hust-connect/internal/hustauth/caslogin"
+	"github.com/Unique-Lab/hust-connect/internal/hustauth/qrdisplay"
+	"github.com/boombuler/barcode"
 )
 
 const DefaultDomain = caslogin.DefaultDomain
@@ -29,7 +31,7 @@ type handler struct {
 	timeout           time.Duration
 	output            io.Writer
 	browserExecutable string
-	presentQR         func(context.Context, image.Image) (func(), error)
+	presentQR         func(context.Context, barcode.Barcode) (func(), error)
 }
 
 // NewHandler uses a mode-specific timeout when timeout is zero.
@@ -51,8 +53,11 @@ func NewHandler(mode string, timeout time.Duration, output io.Writer) (authchall
 		output = io.Discard
 	}
 	h.output = output
-	h.presentQR = func(_ context.Context, img image.Image) (func(), error) {
-		return presentCLIQR(output, img)
+	h.presentQR = func(ctx context.Context, code barcode.Barcode) (func(), error) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		return qrdisplay.PresentTerminal(output, code)
 	}
 	return h, nil
 }
@@ -72,7 +77,15 @@ func NewDesktopHandler(mode string, timeout time.Duration, browserExecutable str
 		return nil, errors.New("QR login requires an image presenter")
 	}
 	h.browserExecutable = browserExecutable
-	h.presentQR = presentQR
+	if presentQR != nil {
+		h.presentQR = func(ctx context.Context, code barcode.Barcode) (func(), error) {
+			img, err := qrdisplay.Render(code)
+			if err != nil {
+				return nil, err
+			}
+			return presentQR(ctx, img)
+		}
+	}
 	return h, nil
 }
 
