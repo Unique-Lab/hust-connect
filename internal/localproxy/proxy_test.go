@@ -316,3 +316,124 @@ func TestServeStopsBackpressuredHTTPUpgrade(t *testing.T) {
 		t.Fatal("Serve did not stop while the upgraded client was backpressured")
 	}
 }
+
+func TestConnectReplyAfterClientHalfClose(t *testing.T) {
+	listeners, err := Listen("127.0.0.1:0", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listeners.Close()
+	origin, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer origin.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- listeners.Serve(ctx, func(ctx context.Context, network, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, network, origin.Addr().String())
+		})
+	}()
+	defer func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	}()
+	c, err := net.DialTimeout("tcp", listeners.http.Addr().String(), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	deadline, _ := ctx.Deadline()
+	c.SetDeadline(deadline)
+	fmt.Fprint(c, "CONNECT campus.test:80 HTTP/1.1\r\nHost: campus.test:80\r\n\r\nrequest")
+	r := bufio.NewReader(c)
+	resp, err := http.ReadResponse(r, nil)
+	if err != nil || resp.StatusCode != 200 {
+		t.Fatalf("CONNECT: %v, %v", resp, err)
+	}
+	if err := c.(*net.TCPConn).CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
+	origin.(*net.TCPListener).SetDeadline(deadline)
+	peer, err := origin.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peer.Close()
+	peer.SetDeadline(deadline)
+	if data, err := io.ReadAll(peer); err != nil || string(data) != "request" {
+		t.Fatalf("request %q: %v", data, err)
+	}
+	fmt.Fprintln(peer, "reply")
+	if line, err := r.ReadString('\n'); err != nil || line != "reply\n" {
+		t.Fatalf("reply %q: %v", line, err)
+	}
+}
+
+// A streaming origin can send the first part of its response before the
+// transport has finished reading the incoming POST body.
+func TestProxyDuplexPOST(t *testing.T) {
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rc := http.NewResponseController(w)
+		if err := rc.EnableFullDuplex(); err != nil {
+			t.Error(err)
+			return
+		}
+		if _, err := io.CopyN(io.Discard, r.Body, 4096); err != nil {
+			return
+		}
+		io.WriteString(w, "ready\n")
+		if err := rc.Flush(); err != nil {
+			return
+		}
+		if _, err := io.CopyN(io.Discard, r.Body, 4096); err != nil {
+			return
+		}
+		io.WriteString(w, "done\n")
+	}))
+	defer origin.Close()
+	listeners, err := Listen("127.0.0.1:0", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listeners.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	done := make(chan error, 1)
+	go func() { done <- listeners.Serve(ctx, (&net.Dialer{}).DialContext) }()
+	defer func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	}()
+	c, err := net.DialTimeout("tcp", listeners.http.Addr().String(), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	c.SetDeadline(time.Now().Add(3 * time.Second))
+	fmt.Fprintf(c, "POST %s/ HTTP/1.1\r\nHost: %s\r\nContent-Length: 8192\r\n\r\n", origin.URL, origin.Listener.Addr())
+	block := make([]byte, 4096)
+	if _, err = c.Write(block); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(c), nil)
+	if err != nil {
+		t.Fatalf("waiting for early response: %v", err)
+	}
+	defer resp.Body.Close()
+	first := make([]byte, 6)
+	if _, err := io.ReadFull(resp.Body, first); err != nil || string(first) != "ready\n" {
+		t.Fatalf("early response %q: %v", first, err)
+	}
+	if _, err = c.Write(block); err != nil {
+		t.Fatal(err)
+	}
+	if rest, err := io.ReadAll(resp.Body); err != nil || string(rest) != "done\n" {
+		t.Fatalf("final response %q: %v", rest, err)
+	}
+}

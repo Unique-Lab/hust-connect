@@ -63,6 +63,10 @@ adb -d install -r android/app/build/outputs/apk/debug/app-debug.apk
 
 正式 APK 位于 `android/app/build/outputs/apk/release/app-release-unsigned.apk`，安装前须签名。同一包名的后续升级须使用相同签名。
 
+## 离线端到端测试
+
+Linux amd64 可用 `./scripts/test-e2e.sh /absolute/path/to/hust-connect` 验证已解包的 CLI。运行依赖、断网隔离、系统代理及 QEMU TUN 测试见 [E2E 说明](e2e.md)。
+
 ## 来源与许可
 
 本项目衍生自 [zju-connect](https://github.com/Mythologyli/zju-connect) 的 `8576e7a16076c4175d6dbe276573a353cf7260be`。感谢 zju-connect 和 [EasierConnect](https://github.com/lyc8503/EasierConnect) 的贡献者。
