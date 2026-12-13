@@ -179,6 +179,15 @@ jobs:
           path: ${{ steps.package.outputs.archive }}
           compression-level: 0
           if-no-files-found: error
+      - name: Record Linux archive digest for offline acceptance
+        if: matrix.target == 'linux' && matrix.arch == 'amd64'
+        run: sha256sum "dist/hust-connect-$BUILD_ID-linux-amd64.tar.gz" | cut -d' ' -f1 > dist/e2e.sha256
+      - uses: actions/upload-artifact@v7
+        if: matrix.target == 'linux' && matrix.arch == 'amd64'
+        with:
+          name: e2e-input-linux-amd64
+          path: dist/e2e.sha256
+          if-no-files-found: error
       - name: Archive corresponding source
         if: matrix.target == 'linux' && matrix.arch == 'amd64'
         run: |
@@ -197,6 +206,184 @@ jobs:
           name: hust-connect-source
           path: dist/hust-connect-${{ env.BUILD_ID }}-source.tar.gz
           compression-level: 0
+          if-no-files-found: error
+
+  offline:
+    name: Offline CLI / linux-amd64
+    needs: desktop
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      HUST_CONNECT_E2E_REPORT: dist/e2e-report
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - uses: actions/download-artifact@v8
+        with:
+          name: hust-connect-linux-amd64
+          path: dist
+      - uses: actions/download-artifact@v8
+        with:
+          name: e2e-input-linux-amd64
+          path: dist
+      - name: Prepare isolation tools and check report validator
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bubblewrap iproute2 jq
+          bash scripts/e2e/check-report-test.sh
+      - name: Exercise packaged CLI offline
+        run: bash scripts/e2e/ci-archive.sh
+      - name: Summarize offline coverage
+        if: always()
+        run: |
+          echo '### Offline CLI / linux-amd64' >> "$GITHUB_STEP_SUMMARY"
+          echo 'Not run offline — Linux arm64, Windows amd64 and arm64, macOS arm64 and Android arm64. Linux GUI, system proxy and TUN have separate jobs.' >> "$GITHUB_STEP_SUMMARY"
+          jq -r '"\(.status) — \(.cases | length) scenarios", (.cases[] | select(.result != "PASS") | "- \(.id) \(.name) \(.result) in \(.failure_stage)")' \
+            "$HUST_CONNECT_E2E_REPORT/summary.json" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: e2e-report-linux-amd64
+          path: dist/e2e-report
+          if-no-files-found: error
+
+  offline-gate:
+    name: Verify offline acceptance
+    if: always()
+    needs: [desktop, offline]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Require successful dependencies
+        env:
+          DESKTOP: ${{ needs.desktop.result }}
+          OFFLINE: ${{ needs.offline.result }}
+        run: test "$DESKTOP" = success && test "$OFFLINE" = success
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: hust-connect-linux-amd64
+          path: dist
+      - uses: actions/download-artifact@v8
+        with:
+          name: e2e-report-linux-amd64
+          path: dist/e2e-report
+      - name: Check required cases and archive identity
+        run: bash scripts/e2e/gate.sh
+
+  offline-desktop:
+    name: Offline system proxy / KDE 6 and GNOME
+    needs: desktop
+    runs-on: ubuntu-26.04
+    timeout-minutes: 8
+    env:
+      HUST_CONNECT_E2E_DESKTOP: '1'
+      HUST_CONNECT_E2E_REPORT: dist/e2e-desktop
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - uses: actions/download-artifact@v8
+        with:
+          name: hust-connect-linux-amd64
+          path: dist
+      - uses: actions/download-artifact@v8
+        with:
+          name: e2e-input-linux-amd64
+          path: dist
+      - name: Prepare private desktop tools
+        id: desktop-tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bubblewrap iproute2 jq dbus-daemon libkf6config-bin libglib2.0-bin gsettings-desktop-schemas python3-gi
+      - name: Check KDE integration and packaged CLI through Chrome
+        run: |
+          bash scripts/e2e/ci-archive.sh -test.run '^TestCLISystemProxy$'
+          for desktop in KDE GNOME; do
+            for scenario in normal crash edit; do
+              grep -F $'pass\t'"TestCLISystemProxy/$desktop/$scenario"$'\t' "$HUST_CONNECT_E2E_REPORT/results.log"
+            done
+          done
+      - name: Exercise the packaged X11 window and verify Chrome access
+        if: ${{ !cancelled() && steps.desktop-tools.outcome == 'success' }}
+        env:
+          HUST_CONNECT_E2E_DESKTOP: '0'
+          HUST_CONNECT_E2E_GUI: '1'
+          HUST_CONNECT_E2E_REPORT: dist/e2e-gui
+        run: |
+          sudo apt-get install -y --no-install-recommends xvfb xdotool imagemagick libgl1-mesa-dri libgl1 libxcursor1 libxi6 libxinerama1 libxxf86vm1 libxrandr2 libwayland-cursor0 libwayland-egl1 libxkbcommon0
+          bash scripts/e2e/ci-archive.sh
+          jq -e '.status == "PASS" and .cases[0].id == "S03" and (.gui_sha256 | length == 64)' dist/e2e-gui/summary.json
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: e2e-report-linux-amd64-gui
+          path: dist/e2e-gui
+          if-no-files-found: error
+      - name: Summarize desktop coverage
+        if: always()
+        run: |
+          echo '### Offline system proxy / KDE 6 and GNOME' >> "$GITHUB_STEP_SUMMARY"
+          cat "$HUST_CONNECT_E2E_REPORT/results.log" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: e2e-report-linux-amd64-desktop
+          path: dist/e2e-desktop
+          if-no-files-found: error
+
+  offline-tun:
+    name: Offline Linux TUN / QEMU
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref_type == 'tag')
+    needs: offline-gate
+    runs-on: ubuntu-24.04
+    container: debian:trixie-slim
+    timeout-minutes: 12
+    env:
+      DEBIAN_FRONTEND: noninteractive
+      HUST_CONNECT_E2E_TUN: '1'
+      HUST_CONNECT_E2E_REPORT: dist/e2e-tun
+      TUN_VM_ACCEL: tcg
+    steps:
+      - name: Prepare guest tools inside the disposable container
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates git jq busybox-static util-linux cpio dbus-daemon dbus-bin pkexec qemu-system-x86 iproute2 polkitd libpam-modules systemd-resolved xz-utils zstd linux-image-amd64
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - uses: actions/download-artifact@v8
+        with:
+          name: hust-connect-linux-amd64
+          path: dist
+      - uses: actions/download-artifact@v8
+        with:
+          name: e2e-input-linux-amd64
+          path: dist
+      - name: Exercise the CLI and helper from the same release
+        shell: bash
+        run: |
+          kernels=(/boot/vmlinuz-*-amd64)
+          [[ ${#kernels[@]} == 1 && -r ${kernels[0]} ]]
+          export KERNEL_RELEASE=${kernels[0]#/boot/vmlinuz-}
+          bash scripts/e2e/run-archive.sh
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: e2e-report-tun-linux-amd64
+          path: dist/e2e-tun
           if-no-files-found: error
 
   android:

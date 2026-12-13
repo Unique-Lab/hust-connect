@@ -84,7 +84,7 @@ func (l *Listeners) Serve(ctx context.Context, dial DialContext) error {
 				return
 			}
 			if r.Method == http.MethodConnect {
-				serveConnect(w, r, dial)
+				serveConnect(ctx, w, r, dial)
 				return
 			}
 			if (r.URL.Scheme != "http" && r.URL.Scheme != "https") || r.URL.Host == "" || r.URL.User != nil {
@@ -97,6 +97,15 @@ func (l *Listeners) Serve(ctx context.Context, dial DialContext) error {
 				client := r.Context().Value(clientConnKey{}).(net.Conn)
 				stop := context.AfterFunc(ctx, func() { _ = client.Close() })
 				defer stop()
+			}
+			// The transport can still be reading the upload when the origin
+			// starts replying. Do not let net/http drain and close the body
+			// underneath it on the first response flush.
+			if r.Body != http.NoBody {
+				if err := http.NewResponseController(w).EnableFullDuplex(); err != nil {
+					http.Error(w, "cannot stream request", http.StatusInternalServerError)
+					return
+				}
 			}
 			forward.ServeHTTP(w, r)
 		}),
@@ -203,7 +212,7 @@ func closeWrite(conn net.Conn) error {
 	return conn.Close()
 }
 
-func serveConnect(w http.ResponseWriter, r *http.Request, dial DialContext) {
+func serveConnect(ctx context.Context, w http.ResponseWriter, r *http.Request, dial DialContext) {
 	if host, port, err := net.SplitHostPort(r.Host); err != nil || host == "" || port == "" {
 		http.Error(w, "CONNECT requires host:port", http.StatusBadRequest)
 		return
@@ -219,7 +228,9 @@ func serveConnect(w http.ResponseWriter, r *http.Request, dial DialContext) {
 		return
 	}
 	defer client.Close()
-	stop := context.AfterFunc(r.Context(), func() {
+	// The hijacked reader cancels the request context on client EOF.
+	// Keep the reply path open until upstream EOF or proxy shutdown.
+	stop := context.AfterFunc(ctx, func() {
 		_ = client.Close()
 		_ = upstream.Close()
 	})

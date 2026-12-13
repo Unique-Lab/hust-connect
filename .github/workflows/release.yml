@@ -31,6 +31,19 @@ jobs:
           pattern: hust-connect-*
           path: dist
           merge-multiple: true
+      - uses: actions/download-artifact@v8
+        with:
+          name: e2e-report-linux-amd64
+          path: e2e-report
+      - name: Match release archive to the accepted digest
+        shell: bash
+        run: |
+          archive="dist/hust-connect-$GITHUB_REF_NAME-linux-amd64.tar.gz"
+          digest=$(sha256sum "$archive" | cut -d' ' -f1)
+          jq -e --arg digest "$digest" --arg commit "$GITHUB_SHA" --arg build "$GITHUB_REF_NAME" '
+            .status == "PASS" and .full == true and .archive_sha256 == $digest and
+            .commit == $commit and .build_id == $build
+          ' e2e-report/summary.json
       - name: Publish archives, APKs, source and checksums
         working-directory: dist
         shell: bash

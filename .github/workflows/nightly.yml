@@ -1,0 +1,43 @@
+# SPDX-FileCopyrightText: 2026 hc authors
+#
+# SPDX-License-Identifier: AGPL-3.0-only
+
+name: Nightly offline stability
+
+on:
+  schedule:
+    - cron: '27 18 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  stability:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      BUILD_ID: sha-${{ github.sha }}
+      HUST_CONNECT_E2E_NIGHTLY: '1'
+      HUST_CONNECT_E2E_REPORT: dist/e2e-report
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: Build the desktop archive
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bubblewrap iproute2 jq libgl1-mesa-dev libwayland-dev libxkbcommon-dev pkg-config xorg-dev
+          archive=$(scripts/build-desktop.sh linux amd64 "$BUILD_ID")
+          sha256sum "$archive" | cut -d' ' -f1 > dist/e2e.sha256
+      - name: Run offline suite and stability workloads
+        run: bash scripts/e2e/ci-archive.sh
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: e2e-report-linux-amd64
+          path: dist/e2e-report
+          if-no-files-found: error

@@ -1,0 +1,123 @@
+#!/bin/sh
+# SPDX-FileCopyrightText: 2026 hc authors
+#
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# PID 1 in the disposable initramfs only.
+set -eu
+[ "$$" = 1 ] && [ -e /veth.ko ] && [ -e /tun.ko ] && [ -x /driver ] || exit 1
+[ "${hust_tun_test:-}" = 1 ] || exit 1
+export SYSTEMD_PAGER=cat SYSTEMD_COLORS=0
+export PATH=/usr/sbin:/usr/bin:/bin
+/bin/busybox --install -s /bin
+trap 'echo "TUN-VM FAIL"; poweroff -f' EXIT
+mount -t devtmpfs devtmpfs /dev
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t tmpfs tmpfs /run
+mkdir -p /run/dbus /run/systemd/resolve /run/netns /var/lib /home/tester /etc/systemd
+ln -s /run /var/run
+ln -s /proc/self/fd /dev/fd
+chmod 1777 /tmp
+ln -s /usr/sbin/ip /usr/bin/ip
+chown 1000:1000 /home/tester
+chown 102:102 /run/systemd/resolve
+# No pre-existing network link other than loopback is allowed.
+[ "$(ls /sys/class/net)" = lo ] || exit 1
+touch /etc/hust-connect-test-vm
+cat >/etc/passwd <<'USERS'
+root:x:0:0::/root:/bin/sh
+polkitd:x:101:101::/:/bin/sh
+systemd-resolve:x:102:102::/:/bin/sh
+tester:x:1000:1000::/home/tester:/bin/sh
+USERS
+awk -F: '{print $1":x:"$4":"}' /etc/passwd >/etc/group
+tr -d '-' </proc/sys/kernel/random/uuid >/etc/machine-id
+echo '127.0.0.1 localhost' >/etc/hosts
+echo 'nameserver 127.0.0.53' >/etc/resolv.conf
+insmod /tun.ko
+insmod /veth.ko
+test -c /dev/net/tun
+/usr/sbin/ip link set lo up
+/usr/sbin/ip netns add lab
+/usr/sbin/ip link add uplink type veth peer name peer netns lab
+/usr/sbin/ip addr add 10.77.0.1/24 dev uplink
+/usr/sbin/ip link set uplink up
+/usr/sbin/ip -n lab link set lo up
+/usr/sbin/ip -n lab addr add 192.0.2.10/32 dev lo
+/usr/sbin/ip -n lab addr add 10.90.0.1/32 dev lo
+/usr/sbin/ip -n lab addr add 10.77.0.2/24 dev peer
+/usr/sbin/ip -n lab link set peer up
+/usr/sbin/ip route add default via 10.77.0.2 dev uplink
+
+cat >/etc/bus.conf <<'BUS'
+<busconfig>
+ <type>system</type>
+ <listen>unix:path=/run/dbus/system_bus_socket</listen>
+ <auth>EXTERNAL</auth>
+ <policy context="default">
+  <allow user="*"/>
+  <allow send_destination="*"/>
+  <allow receive_sender="*"/>
+ </policy>
+ <policy user="root"><allow own="*"/></policy>
+ <policy user="polkitd"><allow own="org.freedesktop.PolicyKit1"/></policy>
+ <policy user="systemd-resolve"><allow own="org.freedesktop.resolve1"/></policy>
+</busconfig>
+BUS
+dbus-daemon --config-file=/etc/bus.conf --fork
+mkdir -p /etc/polkit-1/rules.d /usr/share/polkit-1/actions /usr/share/polkit-1/rules.d
+cat >/usr/share/polkit-1/actions/test.policy <<'POLICY'
+<policyconfig>
+ <action id="org.freedesktop.policykit.exec">
+  <description>Execute the TUN helper</description>
+  <message>Run TUN helper</message>
+  <defaults><allow_any>no</allow_any><allow_inactive>no</allow_inactive><allow_active>no</allow_active></defaults>
+ </action>
+</policyconfig>
+POLICY
+cat >/etc/polkit-1/rules.d/10-test.rules <<'RULE'
+polkit.addRule(function(action, subject) {
+    if (action.id == "org.freedesktop.policykit.exec" &&
+        action.lookup("program") == "/usr/libexec/hust-connect-tun" &&
+        subject.user == "tester") return polkit.Result.YES
+})
+RULE
+mkdir -p /etc/pam.d
+echo "session required pam_permit.so" >/etc/pam.d/other
+chmod 4755 /usr/bin/pkexec
+/usr/lib/polkit-1/polkitd --no-debug &
+cat >/etc/systemd/resolved.conf <<'RESOLVE'
+[Resolve]
+FallbackDNS=
+LLMNR=no
+MulticastDNS=no
+DNSSEC=no
+RESOLVE
+SYSTEMD_LOG_LEVEL=warning /usr/lib/systemd/systemd-resolved &
+wait_bus() {
+  for _ in $(seq 1 80); do
+    if dbus-send --system --print-reply --dest=org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus.NameHasOwner string:"$1" | grep -q 'boolean true'; then
+      return
+    fi
+    sleep 0.1
+  done
+  echo "Missing D-Bus name $1"
+  exit 1
+}
+wait_bus org.freedesktop.PolicyKit1
+wait_bus org.freedesktop.resolve1
+resolvectl dns uplink 10.77.0.2
+export HOME=/home/tester USER=tester HUST_CONNECT_E2E_TUN=1 HUST_CONNECT_E2E_BINARY=/cli
+set -- /usr/bin/setpriv --reuid=1000 --regid=1000 --clear-groups
+[ "$("$@" /bin/id -u)" = 1000 ]
+"$@" resolvectl dns uplink
+"$@" /bin/sh -c 'pkexec /usr/libexec/hust-connect-tun --protocol-version; exit $?'
+"$@" /cli --version
+/usr/sbin/ip netns exec lab "$@" /driver -test.run '^TestTUNPeer$' -test.v -test.timeout=100s &
+peer=$!
+"$@" /driver -test.run '^TestCLITUN$' -test.v -test.timeout=100s
+wait "$peer"
+trap - EXIT
+echo 'TUN-VM PASS'
+poweroff -f
