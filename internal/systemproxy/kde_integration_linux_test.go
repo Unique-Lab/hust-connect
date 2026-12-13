@@ -101,6 +101,12 @@ func TestKDEBrowserSystemProxy(t *testing.T) {
 	})
 	ready := bufio.NewScanner(stdout)
 	if !ready.Scan() || ready.Text() != "PROXY_READY" {
+		// A failed child prints the test header before its assertion.
+		for ready.Scan() {
+			if strings.Contains(ready.Text(), "kde_integration_linux_test.go:") {
+				t.Log(ready.Text())
+			}
+		}
 		t.Fatalf("proxy process did not become ready: %v", ready.Err())
 	}
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
@@ -111,6 +117,14 @@ func TestKDEBrowserSystemProxy(t *testing.T) {
 		"--user-data-dir="+t.TempDir(), "--host-resolver-rules=MAP browser-proxy-fixture.invalid ~NOTFOUND", "http://browser-proxy-fixture.invalid/test")
 	out, err := browser.Output()
 	if err != nil || !strings.Contains(string(out), marker) {
+		var exit *exec.ExitError
+		if errors.As(err, &exit) {
+			for line := range strings.SplitSeq(string(exit.Stderr), "\n") {
+				if strings.Contains(line, "FATAL:") || strings.Contains(line, "error while loading shared libraries") {
+					t.Log(line)
+				}
+			}
+		}
 		t.Fatalf("Chromium did not reach the fixture through KDE system proxy (proxy received %d requests): %v", requests.Load(), err)
 	}
 	if err := child.Process.Kill(); err != nil {

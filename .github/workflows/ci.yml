@@ -236,7 +236,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends bubblewrap iproute2 jq
           bash scripts/e2e/check-report-test.sh
       - name: Exercise packaged CLI offline
-        run: bash scripts/e2e/run-archive.sh
+        run: bash scripts/e2e/ci-archive.sh
       - name: Summarize offline coverage
         if: always()
         run: |
@@ -279,7 +279,7 @@ jobs:
 
   offline-desktop:
     name: Offline system proxy / KDE 6 and GNOME
-    needs: offline-gate
+    needs: desktop
     runs-on: ubuntu-26.04
     timeout-minutes: 8
     env:
@@ -301,25 +301,27 @@ jobs:
           name: e2e-input-linux-amd64
           path: dist
       - name: Prepare private desktop tools
+        id: desktop-tools
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends bubblewrap iproute2 jq dbus-daemon libkf6config-bin libglib2.0-bin gsettings-desktop-schemas python3-gi
       - name: Check KDE integration and packaged CLI through Chrome
         run: |
-          bash scripts/e2e/run-archive.sh -test.run '^TestCLISystemProxy$'
+          bash scripts/e2e/ci-archive.sh -test.run '^TestCLISystemProxy$'
           for desktop in KDE GNOME; do
             for scenario in normal crash edit; do
               grep -F $'pass\t'"TestCLISystemProxy/$desktop/$scenario"$'\t' "$HUST_CONNECT_E2E_REPORT/results.log"
             done
           done
       - name: Exercise the packaged X11 window and verify Chrome access
+        if: ${{ !cancelled() && steps.desktop-tools.outcome == 'success' }}
         env:
           HUST_CONNECT_E2E_DESKTOP: '0'
           HUST_CONNECT_E2E_GUI: '1'
           HUST_CONNECT_E2E_REPORT: dist/e2e-gui
         run: |
           sudo apt-get install -y --no-install-recommends xvfb xdotool imagemagick libgl1-mesa-dri libgl1 libxcursor1 libxi6 libxinerama1 libxxf86vm1 libxrandr2 libwayland-cursor0 libwayland-egl1 libxkbcommon0
-          bash scripts/e2e/run-archive.sh
+          bash scripts/e2e/ci-archive.sh
           jq -e '.status == "PASS" and .cases[0].id == "S03" and (.gui_sha256 | length == 64)' dist/e2e-gui/summary.json
       - uses: actions/upload-artifact@v7
         if: always()
