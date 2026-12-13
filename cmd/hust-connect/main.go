@@ -11,7 +11,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"log"
+	stdlog "log"
 	"net"
 	"os"
 	"os/signal"
@@ -23,6 +23,7 @@ import (
 	"github.com/Unique-Lab/hust-connect/internal/controller"
 	"github.com/Unique-Lab/hust-connect/internal/core"
 	"github.com/Unique-Lab/hust-connect/internal/core/atrust"
+	"github.com/Unique-Lab/hust-connect/internal/core/log"
 	"github.com/Unique-Lab/hust-connect/internal/hustauth"
 	"github.com/Unique-Lab/hust-connect/internal/hustauth/caslogin"
 	"github.com/Unique-Lab/hust-connect/internal/platform"
@@ -140,11 +141,14 @@ func loadRootCAs(path string) (*x509.CertPool, error) {
 // Never interpolate an underlying platform or authentication error here.
 func diagnosticResult(err error) string {
 	var cleanup *core.TUNCloseError
+	var closed *controller.ConnectionCloseError
 	switch {
 	case errors.Is(err, controller.ErrSystemProxyRestore):
 		return "proxy-restore-failed"
 	case errors.As(err, &cleanup):
 		return "tun-cleanup-failed"
+	case errors.As(err, &closed):
+		return "connection-close-failed"
 	case errors.Is(err, systemproxy.ErrRecoveryBlocked):
 		return "proxy-recovery-blocked"
 	case errors.Is(err, platform.ErrTUNUplink):
@@ -158,15 +162,40 @@ func diagnosticResult(err error) string {
 	}
 }
 
+func diagnosticTime(t time.Time) string {
+	if t.IsZero() {
+		return "none"
+	}
+	return log.Timestamp(t)
+}
+
+func writeMetrics(diag *stdlog.Logger, h core.HealthSnapshot) {
+	diag.Printf("tracked_flows=%d reconnect_attempts=%d dns_cache_hits=%d dns_cache_misses=%d refreshes=%d last_session_refresh=%s last_node_refresh=%s",
+		h.TrackedFlows, h.ReconnectAttempts, h.DNSCacheHits, h.DNSCacheMisses, h.Refreshes,
+		diagnosticTime(h.LastSessionRefresh), diagnosticTime(h.LastNodeRefresh))
+}
+
 func run(ctx context.Context, cfg options) (result error) {
-	diag := log.New(io.Discard, "", 0)
+	diag := log.New(io.Discard, log.Info, "diagnostics")
 	if cfg.diagnostics {
-		diag.SetOutput(os.Stdout)
+		diag = log.New(os.Stdout, log.Info, "diagnostics")
+		cfg.OnDiagnostics = func(d controller.Diagnostics) {
+			if d.Stage != "stopped" {
+				diag.Printf("stage=%s", d.Stage)
+				return
+			}
+			at := d.FailedAt
+			if at == "" {
+				at = "none"
+			}
+			diag.Printf("stage=stopped reason=%s online_ms=%d failed_at=%s", d.Reason, d.Online().Milliseconds(), at)
+			writeMetrics(diag, d.Metrics)
+		}
 		diag.Printf("version=%s platform=%s mode=%s verify_node=%t", version, runtime.GOOS, cfg.Mode, cfg.caFile != "" || cfg.TunnelServerName != "")
 		defer func() { diag.Printf("result=%s", diagnosticResult(result)) }()
 	}
 	if cfg.allowLAN && cfg.Mode == controller.ModeManual {
-		log.Print("LAN sharing enabled. HTTP and SOCKS5 clients do not need credentials.")
+		log.Warnf("cli", "LAN sharing enabled. HTTP and SOCKS5 clients do not need credentials.")
 	}
 	var err error
 	cfg.RootCAs, err = loadRootCAs(cfg.caFile)
@@ -185,7 +214,7 @@ func run(ctx context.Context, cfg options) (result error) {
 			ready = true
 			diag.Printf("ready=%s proxy=%s", status.EffectiveMode, diagnosticResult(status.ProxyIssue))
 			if message := controller.ProxyWarning(status.ProxyIssue); message != "" {
-				log.Printf("%s Effective mode: %s", message, status.EffectiveMode)
+				log.Warnf("cli", "%s Effective mode: %s", message, status.EffectiveMode)
 			}
 			return
 		}
@@ -193,11 +222,14 @@ func run(ctx context.Context, cfg options) (result error) {
 		next := h.Warning()
 		if next != warning {
 			if next == "" {
-				log.Print("Network checks recovered")
+				log.Infof("cli", "Network checks recovered")
 			} else {
-				log.Print(next)
+				log.Warnf("cli", "%v", next)
 			}
 			warning = next
+		}
+		if cfg.diagnostics {
+			writeMetrics(diag, h.HealthSnapshot)
 		}
 		diag.Printf("refreshes=%d unavailable_groups=%d refresh_failed=%t dns_failed=%t proxy_changed=%t pool_full=%t store_failed=%t gateway_check_failed=%t", h.Refreshes, h.UnavailableGroups, h.RefreshFailed, h.DNSFailed, h.ProxyChanged, h.DomainFull, h.DomainWriteFailed, h.GatewayCheckFailed)
 	})
@@ -213,7 +245,7 @@ func main() {
 		return
 	}
 	if err != nil {
-		log.Print(err)
+		log.Errorf("cli", "%v", err)
 		os.Exit(2)
 	}
 	if cfg.showVersion {
@@ -230,14 +262,14 @@ func main() {
 	} else if cfg.recoverProxy {
 		err = systemproxy.Recover(ctx)
 		if cfg.diagnostics {
-			fmt.Printf("proxy_recovery=%s\n", diagnosticResult(err))
+			log.New(os.Stdout, log.Info, "diagnostics").Printf("proxy_recovery=%s", diagnosticResult(err))
 		}
 	} else {
 		err = run(ctx, cfg)
 	}
 	stop()
 	if err != nil && !controller.IsOnlyCanceled(err) {
-		log.Print(err)
+		log.Errorf("cli", "%v", err)
 		os.Exit(1)
 	}
 }

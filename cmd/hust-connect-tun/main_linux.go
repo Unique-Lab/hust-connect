@@ -8,9 +8,9 @@ package main
 
 import (
 	"fmt"
-	"log"
 	"os"
 
+	"github.com/Unique-Lab/hust-connect/internal/core/log"
 	"github.com/Unique-Lab/hust-connect/internal/platform"
 )
 
@@ -20,9 +20,9 @@ func main() {
 		return
 	}
 	if len(os.Args) != 2 {
-		log.Fatal("expected one TUN control socket")
+		log.Fatal("tun-helper", "expected one TUN control socket")
 	}
 	if err := platform.RunHelper(os.Args[1]); err != nil {
-		log.Fatal(err)
+		log.Fatal("tun-helper", err)
 	}
 }

@@ -21,7 +21,7 @@ import (
 	"time"
 
 	"github.com/Unique-Lab/hust-connect/internal/core/authchallenge"
-	"log"
+	"github.com/Unique-Lab/hust-connect/internal/core/log"
 )
 
 const (
@@ -190,7 +190,7 @@ func (s *Session) Login(method LoginMethod, opts LoginOptions) (LoginResult, err
 	resuming := len(opts.Cookies) > 0
 	result, authInfoList, err := s.loginState(resuming)
 	if errors.Is(err, ErrSessionInvalid) && resuming && method != nil {
-		log.Println("Saved aTrust session expired; starting a new login")
+		log.Warnf("auth", "Saved aTrust session expired; starting a new login")
 		s.client.Jar, _ = cookiejar.New(nil)
 		result, authInfoList, err = s.loginState(false)
 	}
@@ -208,7 +208,7 @@ func (s *Session) Login(method LoginMethod, opts LoginOptions) (LoginResult, err
 	if err != nil {
 		return LoginResult{}, err
 	}
-	log.Printf("Starting aTrust OAuth2 login in domain %q", authInfo.LoginDomain)
+	log.Infof("auth", "Starting aTrust OAuth2 login in domain %q", authInfo.LoginDomain)
 	if err := s.loginOAuth2(authInfo); err != nil {
 		return LoginResult{}, err
 	}

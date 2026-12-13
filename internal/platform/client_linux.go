@@ -13,7 +13,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
 	"net"
 	"net/netip"
 	"os"
@@ -25,6 +24,8 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/Unique-Lab/hust-connect/internal/core/log"
 )
 
 const Supported = true
@@ -237,7 +238,7 @@ func boundDialer(iface string, dns netip.AddrPort) *net.Dialer {
 
 func (Platform) Open(ctx context.Context, prefixes []netip.Prefix, domains []string) (Attachment, error) {
 	cfg := tunnelConfig{Prefixes: prefixes, Domains: splitDNSSuffixes(domains)}
-	log.Printf("Linux TUN resources: %d IPv4 routes, %d DNS suffixes from %d domains", len(prefixes), len(cfg.Domains), len(domains))
+	log.Infof("tun", "Linux TUN resources: %d IPv4 routes, %d DNS suffixes from %d domains", len(prefixes), len(cfg.Domains), len(domains))
 	if err := cfg.validate(); err != nil {
 		return Attachment{}, fmt.Errorf("%w: %w, use manual proxy mode", ErrTUNPolicy, err)
 	}

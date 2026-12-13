@@ -11,7 +11,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
-	"log"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -61,9 +60,9 @@ func RouteDebugEnabled() bool { return routeEnv || routeSink.Load() != nil }
 
 func writeRouteEvent(event string) {
 	if sink := routeSink.Load(); sink != nil {
-		(*sink)(event)
+		(*sink)(Line(Debug, "route", event))
 	} else if routeEnv {
-		log.Print(event)
+		runtimeLog.Print(Line(Debug, "route", event))
 	}
 }
 

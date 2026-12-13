@@ -104,3 +104,19 @@ func TestSetupFailureReleasesIdleGatewayConnection(t *testing.T) {
 		t.Fatal("gateway connection remained idle after failed setup")
 	}
 }
+
+func TestSetupObserverCancellationPrecedesGatewayIO(t *testing.T) {
+	c := NewControl(ControlOptions{UnderlayDialer: blockingUnderlayDialer{}})
+	defer c.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	_, _, err := c.SetupContext(ctx, SetupOptions{ServerAddress: "gateway.invalid", ServerPort: 443, OnStage: func(stage SetupStage) error {
+		if stage != SetupGateway {
+			t.Fatalf("unexpected stage %q", stage)
+		}
+		return context.Canceled
+	}})
+	if !errors.Is(err, context.Canceled) || ctx.Err() != nil {
+		t.Fatalf("stage cancellation lost: %v", err)
+	}
+}

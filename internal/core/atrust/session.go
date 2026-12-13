@@ -10,10 +10,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
 	"time"
 
 	"github.com/Unique-Lab/hust-connect/internal/core/atrust/auth"
+	"github.com/Unique-Lab/hust-connect/internal/core/log"
 )
 
 type sessionTicket struct {
@@ -95,8 +95,8 @@ func (c *Control) startSessionRefresh(refresh func(context.Context) (auth.LoginR
 				continue
 			}
 			if err != nil {
-				c.refreshFailed.Store(true)
-				log.Print("aTrust session refresh failed, retrying")
+				c.recordRefresh(false)
+				log.Warnf("session", "aTrust session refresh failed, retrying")
 				timer.Reset(min(interval, time.Minute))
 				continue
 			}
@@ -104,12 +104,11 @@ func (c *Control) startSessionRefresh(refresh func(context.Context) (auth.LoginR
 				timer.Reset(interval)
 				continue
 			}
-			c.refreshFailed.Store(false)
-			c.refreshCount.Add(1)
-			log.Printf("aTrust session refreshed (SID changed: %t)", ticket.sid != snapshot.SID)
+			c.recordRefresh(true)
+			log.Infof("session", "aTrust session refreshed (SID changed: %t)", ticket.sid != snapshot.SID)
 			data.Cookies = snapshot.Cookies
 			if err := saveSession(data, save, true); err != nil {
-				log.Printf("Failed to save refreshed aTrust cookies: %v", err)
+				log.Warnf("session", "Failed to save refreshed aTrust cookies: %v", err)
 			}
 			timer.Reset(interval)
 		}
@@ -127,8 +126,35 @@ func saveSession(data auth.ClientAuthData, save func([]byte, bool) error, resume
 	return save(encoded, resumed)
 }
 
+// RefreshSnapshot describes one complete observation. A failed attempt
+// preserves both the count and timestamp of the last successful publication.
+type RefreshSnapshot struct {
+	Count       uint64
+	LastSuccess time.Time
+	Failed      bool
+}
+
+// The session refresh worker is the sole writer.
+func (c *Control) recordRefresh(success bool) {
+	next := c.SessionRefresh()
+	next.Failed = !success
+	if success {
+		next.Count++
+		next.LastSuccess = time.Now()
+	}
+	c.refresh.Store(&next)
+}
+
+func (c *Control) SessionRefresh() RefreshSnapshot {
+	if s := c.refresh.Load(); s != nil {
+		return *s
+	}
+	return RefreshSnapshot{}
+}
+
 func (c *Control) RefreshStatus() (uint64, bool) {
-	return c.refreshCount.Load(), c.refreshFailed.Load()
+	s := c.SessionRefresh()
+	return s.Count, s.Failed
 }
 
 func (c *Control) GatewayCheckFailed() bool { return c.gatewayCheckFailed.Load() }

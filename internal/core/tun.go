@@ -26,7 +26,7 @@ type TUNOptions = tun.Options
 // TUNCapture returns destination prefixes and split DNS suffixes for the
 // authenticated session. Resource authorization still happens per flow.
 func (c *Connection) TUNCapture() ([]netip.Prefix, []string) {
-	policy := c.router.policy
+	policy := c.data.router.policy
 	domains := slices.Clone(campusDNSSuffixes)
 	for key := range policy.domain.bySuffix {
 		if domain := strings.TrimPrefix(key, "."); domain != "" {
@@ -42,7 +42,7 @@ func (c *Connection) RunTUN(ctx context.Context, device PacketDevice, options TU
 	if device == nil {
 		return tun.ErrDeviceRequired
 	}
-	if !c.tunReady {
+	if !c.data.tunReady {
 		return errors.Join(tun.ErrConfig, CloseTUNDevice(device))
 	}
 
@@ -53,10 +53,10 @@ func (c *Connection) RunTUN(ctx context.Context, device PacketDevice, options TU
 	if err := c.Err(); err != nil {
 		cancel(err)
 	}
-	return tun.Run(ctx, device, options, ready, c.router.policy.generation, c.router.LookupTUNHost, isCampusHost,
+	return tun.Run(ctx, device, options, ready, c.data.router.policy.generation, c.data.router.LookupTUNHost, isCampusHost,
 		func(ctx context.Context, network, host string, dst netip.AddrPort) (net.Conn, error) {
 			allowDeniedFallback := network == "tcp4" && host == "" && IsPublicTUNIPv4(dst.Addr())
-			return c.router.dial(ctx, network, host, dst, allowDeniedFallback)
+			return c.data.router.dial(ctx, network, host, dst, allowDeniedFallback)
 		})
 }
 

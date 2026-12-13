@@ -17,11 +17,11 @@ import (
 	"net/url"
 	"strings"
 
-	"log"
+	"github.com/Unique-Lab/hust-connect/internal/core/log"
 )
 
 func (s *Session) ServerVersionInfo() ([]byte, error) {
-	log.Println("Perform GET /public/manifest")
+	log.Infof("auth", "Perform GET /public/manifest")
 
 	req, err := http.NewRequestWithContext(s.ctx, http.MethodGet, s.baseURL+"/public/manifest", nil)
 	if err != nil {
@@ -116,7 +116,7 @@ func (s *Session) authConfig(ctx context.Context, mode authConfigMode) (int, []A
 		if err := s.checkAntiMITMAuthConfig(ctx, resp, re.Data.AntiMITM, responseCSRFToken); err != nil {
 			// Official desktop and Android clients report this through their
 			// event/UI layer, but their authentication callers continue.
-			log.Print("aTrust anti-MITM check failed. Verify the gateway with your administrator.")
+			log.Warnf("auth", "aTrust anti-MITM check failed. Verify the gateway with your administrator.")
 			if s.OnGatewayCheckFailure != nil {
 				s.OnGatewayCheckFailure()
 			}
@@ -287,7 +287,7 @@ func (s *Session) controlRequest(ctx context.Context, method, path string, param
 	if err != nil {
 		return nil, err
 	}
-	log.Printf("Perform %s %s", method, path)
+	log.Infof("auth", "Perform %s %s", method, path)
 	s.setControlHeaders(req)
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json;charset=utf-8")

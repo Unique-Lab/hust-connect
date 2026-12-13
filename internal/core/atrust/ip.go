@@ -17,9 +17,8 @@ import (
 	"slices"
 	"time"
 
-	"log"
-
 	"github.com/Unique-Lab/hust-connect/internal/core/atrust/auth"
+	"github.com/Unique-Lab/hust-connect/internal/core/log"
 )
 
 func readL3SessionReply(reader io.Reader, ipv4Only bool) ([]net.IP, error) {
@@ -128,7 +127,7 @@ func requestVIP(ctx context.Context, dialer UnderlayDialer, config *tls.Config, 
 	if err != nil {
 		return nil, err
 	}
-	log.Printf("Received IP: %s", vip)
+	log.Infof("tunnel", "Received IP: %s", vip)
 	return vip, nil
 }
 

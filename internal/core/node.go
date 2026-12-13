@@ -56,3 +56,5 @@ func (s *nodeStack) dialVPN(ctx context.Context, network string, dest netip.Addr
 		return s.link.BindRoute(proto, srcPort, dst, l3)
 	})
 }
+
+func (s *nodeStack) Stats() atrust.TransportStats { return s.transport.Stats() }

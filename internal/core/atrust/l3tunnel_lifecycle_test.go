@@ -197,6 +197,9 @@ func TestTunnelReconnectUsesFixedIntervalUntilSuccessAndSharesResult(t *testing.
 		if err != nil || got != want {
 			t.Fatalf("getConn() = %p, %v, want %p, nil", got, err, want)
 		}
+		if got := tunnel.Stats().ReconnectAttempts; got != 7 {
+			t.Fatalf("got %d reconnect attempts", got)
+		}
 		if calls != 7 || tunnel.UnavailableGroups() != 0 {
 			t.Fatalf("calls = %d, unavailable = %d", calls, tunnel.UnavailableGroups())
 		}
@@ -260,6 +263,9 @@ func TestTunnelReconnectPreservesConntrackAndToken(t *testing.T) {
 	if first != conn || second != reconnected || calls.Load() != 2 {
 		t.Fatalf("connections = first %p second %p calls %d", first, second, calls.Load())
 	}
+	if got := tunnel.Stats(); got.TrackedFlows != 1 || got.ReconnectAttempts != 1 {
+		t.Fatalf("flow lost or double counted after reconnect: %+v", got)
+	}
 	if reconnected.conntrackMgr != manager {
 		t.Fatal("reconnect replaced the node group's conntrack manager")
 	}
@@ -280,6 +286,9 @@ func TestTunnelReconnectPreservesConntrackAndToken(t *testing.T) {
 	manager.mu.Lock()
 	closedAfterTunnelClose := manager.closed
 	manager.mu.Unlock()
+	if got := tunnel.Stats(); got.TrackedFlows != 0 {
+		t.Fatalf("flows after close: %+v", got)
+	}
 	if !closedAfterTunnelClose {
 		t.Fatal("tunnel close did not close the shared conntrack manager")
 	}

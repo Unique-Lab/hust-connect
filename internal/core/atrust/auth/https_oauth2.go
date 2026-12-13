@@ -10,7 +10,7 @@ import (
 	"net/http"
 
 	"github.com/Unique-Lab/hust-connect/internal/core/authchallenge"
-	"log"
+	"github.com/Unique-Lab/hust-connect/internal/core/log"
 )
 
 const httpsOauth2Path = "/passport/v1/auth/httpsOauth2"
@@ -67,7 +67,7 @@ func (s *Session) httpsOauth2(callback string) error {
 	if err := authchallenge.ValidateOAuth2Callback(callback, s.baseURL+httpsOauth2Path); err != nil {
 		return err
 	}
-	log.Println("Perform GET /passport/v1/auth/httpsOauth2")
+	log.Infof("auth", "Perform GET /passport/v1/auth/httpsOauth2")
 
 	req, err := http.NewRequestWithContext(s.ctx, http.MethodGet, callback, nil)
 	if err != nil {

@@ -19,6 +19,15 @@ import (
 	"github.com/Unique-Lab/hust-connect/internal/core/log"
 )
 
+// FormatLog formats a local Android event without enabling private core logs.
+func FormatLog(event string, warning bool) string {
+	level := log.Info
+	if warning {
+		level = log.Warn
+	}
+	return log.Line(level, "android", event)
+}
+
 // Client owns one Go connection and its Android-private session file.
 type Client struct {
 	statePath string
@@ -33,12 +42,18 @@ type Client struct {
 // ClientSnapshot is one immutable view of an accepted VPN attempt. The attempt
 // ID stays the same through cleanup and changes only when a new start is accepted.
 type ClientSnapshot struct {
-	attemptID int64
-	status    string
-	errorCode string
-	login     *LoginRequest
+	stage, failedAt, reason string
+	onlineMillis            int64
+	attemptID               int64
+	status                  string
+	errorCode               string
+	login                   *LoginRequest
 }
 
+func (s *ClientSnapshot) Stage() string               { return s.stage }
+func (s *ClientSnapshot) FailedAt() string            { return s.failedAt }
+func (s *ClientSnapshot) Reason() string              { return s.reason }
+func (s *ClientSnapshot) OnlineMillis() int64         { return s.onlineMillis }
 func (s *ClientSnapshot) AttemptID() int64            { return s.attemptID }
 func (s *ClientSnapshot) Status() string              { return s.status }
 func (s *ClientSnapshot) ErrorCode() string           { return s.errorCode }
@@ -76,9 +91,13 @@ func (c *Client) Snapshot() *ClientSnapshot {
 	defer c.loginMu.Unlock()
 	state := c.session.State()
 	view := &ClientSnapshot{
-		attemptID: c.attemptID,
-		status:    statusName(state.Status),
-		errorCode: errorCode(state.Err),
+		stage:        state.Diagnostics.Stage,
+		failedAt:     state.Diagnostics.FailedAt,
+		reason:       state.Diagnostics.Reason,
+		onlineMillis: state.Diagnostics.Online().Milliseconds(),
+		attemptID:    c.attemptID,
+		status:       statusName(state.Status),
+		errorCode:    errorCode(state.Err),
 	}
 	if state.Status == controller.Connecting {
 		view.login = c.pendingLoginLocked()

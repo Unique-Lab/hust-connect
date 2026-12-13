@@ -225,3 +225,20 @@ func TestStopPreservesConcurrentFailure(t *testing.T) {
 		}
 	}
 }
+
+func TestDiagnosticFailureAndReset(t *testing.T) {
+	var c Controller
+	for _, tc := range []struct {
+		mode  Mode
+		stage string
+	}{{ModeManual, "listen"}, {ModeTUN, "prepare"}} {
+		opts := Options{Mode: tc.mode, StateFile: t.TempDir() + "/state", HTTPAddr: "private.invalid:bad", SOCKSAddr: "127.0.0.1:0", TUN: &TUNConfig{}}
+		if err := c.Start(t.Context(), opts); err != nil {
+			t.Fatal(err)
+		}
+		got := waitForState(t, &c, Disconnected).Diagnostics
+		if got.Stage != "stopped" || got.FailedAt != tc.stage || got.Reason == "stopped" || got.Reason == "" || got.Online() != 0 {
+			t.Fatalf("unexpected result %+v", got)
+		}
+	}
+}

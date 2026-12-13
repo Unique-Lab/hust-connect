@@ -31,7 +31,11 @@ func TestRouteTracePreservesFlowAndPolicyAcrossRetries(t *testing.T) {
 	readEvent := func() string {
 		select {
 		case event := <-events:
-			return event
+			_, body, ok := strings.Cut(event, " [route] ")
+			if !ok || !strings.HasPrefix(event, "DEBUG ") {
+				t.Fatalf("unformatted route event: %q", event)
+			}
+			return body
 		case <-time.After(time.Second):
 			t.Fatal("missing route trace event")
 			return ""

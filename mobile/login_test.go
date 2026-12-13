@@ -153,7 +153,7 @@ func TestSnapshotKeepsStateAndLoginWithinAttempt(t *testing.T) {
 		case <-tick.C:
 		}
 	}
-	if failed.ErrorCode() != "connection" || failed.PendingLogin() != nil {
+	if failed.Stage() != "stopped" || failed.FailedAt() != "prepare" || failed.OnlineMillis() != 0 || failed.ErrorCode() != "connection" || failed.PendingLogin() != nil {
 		t.Fatalf("unexpected failure view: %+v", failed)
 	}
 
@@ -173,14 +173,14 @@ func TestSnapshotKeepsStateAndLoginWithinAttempt(t *testing.T) {
 	defer cancelLogin()
 	request, result := beginLogin(t, client, loginCtx, "https://vpn.test/callback")
 	connecting := client.Snapshot()
-	if connecting.AttemptID() != 2 || connecting.Status() != "connecting" || connecting.ErrorCode() != "" || connecting.PendingLogin() != request {
+	if connecting.FailedAt() != "" || connecting.Reason() != "" || connecting.AttemptID() != 2 || connecting.Status() != "connecting" || connecting.ErrorCode() != "" || connecting.PendingLogin() != request {
 		t.Fatalf("unexpected connecting view: %+v", connecting)
 	}
 	if !client.Stop() {
 		t.Fatal("could not stop second attempt")
 	}
 	stopped := client.Snapshot()
-	if stopped.AttemptID() != 2 || stopped.Status() != "disconnected" || stopped.ErrorCode() != "" || stopped.PendingLogin() != nil {
+	if stopped.Reason() != "stopped" || stopped.AttemptID() != 2 || stopped.Status() != "disconnected" || stopped.ErrorCode() != "" || stopped.PendingLogin() != nil {
 		t.Fatalf("unexpected stopped view: %+v", stopped)
 	}
 	cancelLogin()
@@ -212,5 +212,16 @@ func beginLogin(t *testing.T, client *Client, ctx context.Context, callback stri
 			t.Fatal("no login attempt became pending")
 		case <-tick.C:
 		}
+	}
+}
+
+func TestMobileLogFormat(t *testing.T) {
+	if !strings.HasPrefix(FormatLog("problem", true), "WARN ") {
+		t.Fatal("missing warning level")
+	}
+	line := FormatLog("one\ntwo", false)
+	stamp, body, _ := strings.Cut(strings.TrimPrefix(line, "INFO "), " [android] ")
+	if _, err := time.Parse("2006-01-02T15:04:05.000Z", stamp); err != nil || body != "one\\ntwo" {
+		t.Fatal(line)
 	}
 }

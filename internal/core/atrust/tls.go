@@ -45,8 +45,11 @@ func withHandshakeDeadline(ctx context.Context, conn net.Conn, exchange func() e
 
 func (c *Control) tunnelTLSConfig() *tls.Config {
 	return &tls.Config{
-		// Match upstream for nodes advertised by IP with certificates that lack IP SANs.
-		// Explicit trust settings opt in to normal certificate verification.
+		// HUST tunnel nodes present a self-signed certificate for
+		// sdp.ssl.com without IP SANs, so standard TLS verification fails.
+		// Match the behavior of the official aTrust Windows client
+		// and upstream zju-connect by skipping verification unless
+		// a CA file or tunnel server name is explicitly provided.
 		InsecureSkipVerify:     c.rootCAs == nil && c.tunnelServerName == "",
 		RootCAs:                c.rootCAs,
 		ServerName:             c.tunnelServerName,

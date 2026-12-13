@@ -47,6 +47,9 @@ func TestResolverExpiresCachedAnswers(t *testing.T) {
 			t.Fatalf("resolve = %v, %v; want %v", got, err, want)
 		}
 	}
+	if hits, misses := r.dnsStats(); hits != 1 || misses != 1 {
+		t.Fatalf("hits=%d misses=%d", hits, misses)
+	}
 	if lookupCalls != 1 {
 		t.Fatalf("lookups = %d, want 1", lookupCalls)
 	}
@@ -238,7 +241,7 @@ func TestCloseJoinsResolverAndRejectsLateAnswer(t *testing.T) {
 func TestDNSHealthTracksLiveQueries(t *testing.T) {
 	r := testDNSResolver(failingLookup, nil)
 	defer r.Close()
-	c := &Connection{router: r, control: &atrust.Control{}, stack: &nodeStack{transport: &atrust.DataPlane{}}}
+	c := &Connection{control: &atrust.Control{}, data: dataSession{router: r, stack: &nodeStack{transport: &atrust.DataPlane{}}}}
 	lookup := func(name string, want bool) {
 		t.Helper()
 		_, _, err := r.LookupTUNHost(t.Context(), name)

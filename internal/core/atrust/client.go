@@ -24,7 +24,7 @@ import (
 
 	"github.com/Unique-Lab/hust-connect/internal/core/atrust/auth"
 	"github.com/Unique-Lab/hust-connect/internal/core/authchallenge"
-	"log"
+	"github.com/Unique-Lab/hust-connect/internal/core/log"
 )
 
 type ControlOptions struct {
@@ -35,6 +35,7 @@ type ControlOptions struct {
 }
 
 type SetupOptions struct {
+	OnStage                  func(SetupStage) error
 	ServerAddress            string
 	ServerPort               int
 	LoginMethod              auth.LoginMethod
@@ -47,12 +48,25 @@ type SetupOptions struct {
 
 var ErrInvalidClientData = errors.New("invalid saved session format. Move the session file aside and sign in again")
 
+func (o SetupOptions) report(ctx context.Context, stage SetupStage) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if o.OnStage != nil {
+		if err := o.OnStage(stage); err != nil {
+			return err
+		}
+	}
+	return ctx.Err()
+}
+
 type SetupStage string
 
 const (
 	SetupGateway   SetupStage = "gateway"
 	SetupSignIn    SetupStage = "sign-in"
 	SetupResources SetupStage = "resources"
+	SetupProbe     SetupStage = "probe"
 	SetupTunnel    SetupStage = "tunnel"
 )
 
@@ -76,8 +90,8 @@ type Control struct {
 	setupMu            sync.Mutex
 	ready              bool
 	workers            sync.WaitGroup
-	refreshCount       atomic.Uint64
-	refreshFailed      atomic.Bool
+	refresh            atomic.Pointer[RefreshSnapshot]
+	lastNodeRefresh    atomic.Pointer[time.Time]
 	gatewayCheckFailed atomic.Bool
 	underlayDialer     UnderlayDialer
 	rootCAs            *x509.CertPool
@@ -151,13 +165,16 @@ func (c *Control) SetupContext(ctx context.Context, options SetupOptions) (*Clie
 	clientAuthData = scopeClientAuthData(clientAuthData, authServerHost)
 	sess := auth.NewSessionContext(setupCtx, authServerHost, c.rootCAs, c.underlayDialer.DialContext)
 	defer func() { sess.CloseIdleConnections() }()
+	if err := options.report(setupCtx, SetupGateway); err != nil {
+		return nil, nil, err
+	}
 	serverVersionInfo, manifestErr := sess.ServerVersionInfo()
 	serverVersionInfo, err := resolveServerVersionInfo(clientAuthData.ServerVersionInfo, serverVersionInfo, manifestErr)
 	if err != nil {
 		return nil, nil, &SetupError{Stage: SetupGateway, Err: err}
 	}
 	if manifestErr != nil {
-		log.Printf("Failed to refresh aTrust server manifest, using cached version: %v", manifestErr)
+		log.Warnf("gateway", "Failed to refresh aTrust server manifest, using cached version: %v", manifestErr)
 	}
 	clientAuthData.ServerVersionInfo = serverVersionInfo
 	parsedServerVersion, err := auth.ParseServerVersionInfo(serverVersionInfo)
@@ -165,7 +182,7 @@ func (c *Control) SetupContext(ctx context.Context, options SetupOptions) (*Clie
 		return nil, nil, &SetupError{Stage: SetupGateway, Err: err}
 	}
 	zeroRTT := parsedServerVersion.TCPTunnelZeroRTT()
-	log.Printf("aTrust TCP tunnel zero-RTT: %t", zeroRTT)
+	log.Infof("gateway", "aTrust TCP tunnel zero-RTT: %t", zeroRTT)
 
 	if clientAuthData.DeviceID == "" {
 		var deviceID [16]byte
@@ -178,7 +195,7 @@ func (c *Control) SetupContext(ctx context.Context, options SetupOptions) (*Clie
 	tls := c.tunnelTLSConfig()
 	login, prepared, err := c.loginAndPrepare(setupCtx, sess, options, clientAuthData, tls)
 	if login.Resumed && len(clientAuthData.Cookies) > 0 && options.LoginMethod != nil && errors.Is(err, auth.ErrSessionInvalid) {
-		log.Println("Saved aTrust session rejected during startup; starting a new login")
+		log.Warnf("gateway", "Saved aTrust session rejected during startup; starting a new login")
 		sess.CloseIdleConnections()
 		sess = auth.NewSessionContext(setupCtx, authServerHost, c.rootCAs, c.underlayDialer.DialContext)
 		clientAuthData.Cookies = nil
@@ -224,6 +241,9 @@ type preparedSession struct {
 func (c *Control) loginAndPrepare(ctx context.Context, sess *auth.Session, options SetupOptions, data auth.ClientAuthData, tunnelTLS *tls.Config) (auth.LoginResult, preparedSession, error) {
 	// Retain the warning through retries and refreshes for this connection.
 	sess.OnGatewayCheckFailure = func() { c.gatewayCheckFailed.Store(true) }
+	if err := options.report(ctx, SetupSignIn); err != nil {
+		return auth.LoginResult{}, preparedSession{}, err
+	}
 	login, err := sess.Login(options.LoginMethod, auth.LoginOptions{
 		DeviceID:         data.DeviceID,
 		MACAddresses:     data.MACAddresses,
@@ -232,6 +252,9 @@ func (c *Control) loginAndPrepare(ctx context.Context, sess *auth.Session, optio
 	})
 	if err != nil {
 		return login, preparedSession{}, &SetupError{Stage: SetupSignIn, Err: fmt.Errorf("aTrust login: %w", err)}
+	}
+	if err := options.report(ctx, SetupResources); err != nil {
+		return login, preparedSession{}, err
 	}
 	raw, err := sess.ClientResource()
 	if err != nil {
@@ -247,6 +270,9 @@ func (c *Control) loginAndPrepare(ctx context.Context, sess *auth.Session, optio
 		return login, preparedSession{}, &SetupError{Stage: SetupResources, Err: err}
 	}
 	catalog := resources.nodes
+	if err := options.report(ctx, SetupProbe); err != nil {
+		return login, preparedSession{}, err
+	}
 	nodes, failures := c.probeNodes(ctx, catalog, tunnelTLS, nil)
 	if err := ctx.Err(); err != nil {
 		return login, preparedSession{}, err
@@ -255,6 +281,9 @@ func (c *Control) loginAndPrepare(ctx context.Context, sess *auth.Session, optio
 		return login, preparedSession{}, &SetupError{Stage: SetupTunnel, Err: failures}
 	}
 	selected := nodeSnapshot{major: catalog.major, addresses: nodes}
+	if err := options.report(ctx, SetupTunnel); err != nil {
+		return login, preparedSession{}, err
+	}
 	vip, err := initialVIP(ctx, c.underlayDialer, tunnelTLS, selected, snapshot.SID)
 	if err != nil {
 		return login, preparedSession{}, &SetupError{Stage: SetupTunnel, Err: err}
