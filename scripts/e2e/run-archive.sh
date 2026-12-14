@@ -10,19 +10,22 @@ name=hust-connect-$BUILD_ID-linux-amd64
 archive=dist/$name.tar.gz
 hash=$(sha256sum "$archive" | cut -d' ' -f1)
 [[ $hash == "$(cat dist/e2e.sha256)" ]]
-# Extract only the requested release binaries.
-entries=$(tar -tzf "$archive" | grep -E '(^|/)hust-connect$')
-[[ $entries == "$name/hust-connect" ]]
+entries=$(tar -tzf "$archive")
 tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
-tar -xzf "$archive" -C "$tmp" -- "$entries"
-[[ -f $tmp/$entries && ! -L $tmp/$entries && -x $tmp/$entries ]]
+extract_binary() {
+  local path="$name/$1"
+  # Require exactly one matching name at the expected location.
+  [[ $(grep -E "(^|/)$1$" <<< "$entries") == "$path" ]]
+  tar -xzf "$archive" -C "$tmp" -- "$path"
+  [[ -f $tmp/$path && ! -L $tmp/$path && -x $tmp/$path ]]
+}
+
+extract_binary hust-connect
+cli=$tmp/$name/hust-connect
 if [[ ${HUST_CONNECT_E2E_TUN:-0} == 1 ]]; then
   [[ $# == 0 ]]
-  helper=$name/hust-connect-tun
-  [[ $(tar -tzf "$archive" | grep -E '(^|/)hust-connect-tun$') == "$helper" ]]
-  tar -xzf "$archive" -C "$tmp" -- "$helper"
-  [[ -f $tmp/$helper && ! -L $tmp/$helper && -x $tmp/$helper ]]
+  extract_binary hust-connect-tun
   report=${HUST_CONNECT_E2E_REPORT:-$(mktemp -d dist/e2e-tun.XXXXXXXX)}
   mkdir -p "$report"
   [[ ! -e $report/summary.json ]]
@@ -34,7 +37,7 @@ if [[ ${HUST_CONNECT_E2E_TUN:-0} == 1 ]]; then
   test -s "$report/events.jsonl"
   elapsed=$(awk '/^--- PASS: TestCLITUN / {gsub(/[^0-9.]/,"",$4); print int($4*1000+0.5)}' "$report/results.log")
   jq -n -L scripts/e2e --argjson elapsed "$elapsed" --arg commit "$(git rev-parse HEAD)" --arg build "$BUILD_ID" --arg archive "$hash" \
-    --arg cli "$(sha256sum "$tmp/$entries" | cut -d' ' -f1)" --arg helper "$(sha256sum "$tmp/$helper" | cut -d' ' -f1)" \
+    --arg cli "$(sha256sum "$cli" | cut -d' ' -f1)" --arg helper "$(sha256sum "$tmp/$name/hust-connect-tun" | cut -d' ' -f1)" \
     'include "manifest";
     {status:"PASS",suite:suite_version,seed:null,full:false,platform:"linux",arch:"amd64",isolation:"qemu-no-nic",commit:$commit,
       build_id:$build,archive_sha256:$archive,binary_sha256:$cli,helper_sha256:$helper,
@@ -45,10 +48,8 @@ if [[ ${HUST_CONNECT_E2E_TUN:-0} == 1 ]]; then
 fi
 if [[ ${HUST_CONNECT_E2E_GUI:-0} == 1 ]]; then
   [[ $# == 0 ]]
-  gui=$name/hust-connect-gui
-  [[ $(tar -tzf "$archive" | grep -E '(^|/)hust-connect-gui$') == "$gui" ]]
-  tar -xzf "$archive" -C "$tmp" -- "$gui"
+  extract_binary hust-connect-gui
   set -- -test.run '^TestGUI$'
 fi
 export HUST_CONNECT_E2E_ARCHIVE="$archive"
-scripts/test-e2e.sh "$tmp/$entries" "$@"
+scripts/test-e2e.sh "$cli" "$@"

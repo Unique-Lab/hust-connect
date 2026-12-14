@@ -1,57 +1,125 @@
 # hust-connect
 
-华中科技大学 aTrust VPN 的非官方客户端，提供桌面 CLI、GUI 和 Android 系统 VPN。若遇到联网或登录问题，可以暂时停用本客户端，回到[学校指引中的官方 aTrust 客户端](https://ncc.hust.edu.cn/wlyjsfw/fwlb/xbVPN.htm)。
+华中科技大学 aTrust VPN 的轻量级非官方客户端，方便同学在校外访问校内网站和服务。
 
 ## 下载
 
-| 平台 | 架构 | 产物 |
+在 [Actions](https://github.com/Unique-Lab/hust-connect/actions) 页面，打开一次构建成功的记录，在 **Artifacts** 中下载对应平台的压缩包，解压后再按下表操作。
+
+| 设备 | 文件名末尾 | 下载后打开 |
 | --- | --- | --- |
-| Linux | amd64、arm64 | CLI、GUI、TUN helper（`.tar.gz`） |
-| Windows | amd64、arm64 | CLI、GUI（`.zip`） |
-| macOS | Apple Silicon（arm64） | CLI、`HUST Connect.app`（`.tar.gz`，未经 Apple 公证） |
-| Android | arm64-v8a | 调试 APK、未签名 release APK（Android 8.0+） |
+| Windows（Intel 或 AMD） | `windows-amd64.zip` | 解压后双击 `hust-connect-gui.exe` |
+| Windows（ARM） | `windows-arm64.zip` | 解压后双击 `hust-connect-gui.exe` |
+| Mac（Apple 芯片） | `darwin-arm64.tar.gz` | 解压后打开 `HUST Connect.app` |
+| Linux（Intel 或 AMD） | `linux-amd64.tar.gz` | 解压后运行 `./hust-connect-gui` |
+| Linux（64 位 ARM） | `linux-arm64.tar.gz` | 解压后运行 `./hust-connect-gui` |
+| Android 8.0 及以上（64 位 ARM） | `android-arm64-debug.apk` | 安装后打开 **HUST Connect** |
 
-日常构建从 [Actions](https://github.com/Unique-Lab/hust-connect/actions) 下载。推送 `vMAJOR.MINOR.PATCH` 标签会在构建通过后将各平台产物、对应源码和 `SHA256SUMS` 发布到 [Releases](https://github.com/Unique-Lab/hust-connect/releases)。
+macOS 版未经 Apple 公证。Linux 图形界面需要 GTK 4.14 或更高版本。Android 请选表中的调试版，带 `unsigned` 的安装包尚未签名，无法直接安装。
 
-## 桌面使用
+## 快速开始
 
-GUI 点击橙色开关连接，再次点击可取消或断开。左下角查看日志，右下角设置登录方式和外观。点击状态下方的提示可查看错误详情或复制手动代理地址。
+### 电脑
 
-CLI 运行 `hust-connect`（Windows 使用 `hust-connect.exe`），用 `--help` 查看参数。默认网关为 `vpn1.hust.edu.cn:443`。浏览器登录使用 Chrome 或 Chromium。Linux GUI 优先使用 Wayland，可用 `FYNE_PLATFORM=x11 ./hust-connect-gui` 指定 X11。桌面版统一使用系统边框和标题栏。
+1. 如果想用浏览器访问校内网站，先点 **网络模式 → 系统代理**。默认的「手动代理」需要在应用里另填代理地址。
+2. 点击橙色开关，按提示完成学校登录。浏览器登录需要 Chrome 或 Chromium。也可以在连接前点右下角的 **设置 → 登录设置 → 企业微信扫码**，保存后再连接。
+3. 显示「已连接」后，用遵循系统代理设置的浏览器打开校内网站。用完后再次点击开关即可断开。
 
-使用 `--login=qr` 时，用企业微信扫描终端中的二维码。窗口过小、无法获取尺寸或标准错误被重定向时，CLI 会给出临时 PNG 路径，并在扫码等待结束后删除文件。如果方块字符显示异常或扫码困难，可设置 `TERM=dumb` 强制使用 PNG。
+### Android
 
-- **手动代理**（默认）使用 HTTP `127.0.0.1:1081` 或 SOCKS5 `127.0.0.1:1080`。CLI 监听非回环地址需加 `--allow-lan`。两种代理均无身份验证，请只向可信设备开放。
-- **系统代理** 在断开后点击「网络模式」切换，CLI 使用 `--mode system-proxy`。断开时恢复原设置，异常退出后可运行 `hust-connect --recover-system-proxy`。Linux 支持 KDE Plasma 6 和 GNOME，macOS 修改设置时需要系统授权。
-- **TUN** 目前仅支持 Linux IPv4。需要 `/dev/net/tun`、iproute2、polkit（含桌面授权代理）和已启用 `127.0.0.53` stub 的 systemd-resolved。安装发布包中的 helper 后，在「网络模式」选择 **TUN**，或运行 `hust-connect --mode tun`。
+1. 点击连接开关，按系统提示允许建立 VPN 连接。
+2. 在学校统一身份认证页面登录，连接成功后即可用浏览器或其他应用访问校内资源，无需另设代理。
+3. 再次点击开关即可断开。如需清除登录信息，断开后进入 **设置 → 账户 → 清除登录信息**。
+
+电脑和手机断开连接后都会保留登录状态。
+
+## 常见问题与反馈
+
+**已连接，为什么打不开校内网站？**
+
+- 电脑上先看「网络模式」。如果显示「手动代理」，可断开后切换到「系统代理」再连接，或点击「查看代理端口」，把地址填入需要联网的应用。若显示「系统代理设置失败」，点击提示查看详情。
+- Android 的「私人 DNS」（部分系统称「专用 DNS」）和浏览器的「安全 DNS」可能绕过校内域名解析。若只有校内域名打不开，请检查这两项设置。
+
+**登录或联网失败怎么办？**
+
+电脑上点击状态下方的「查看错误详情」。急需访问校内资源时，可先断开本客户端，按 [学校指引](https://ncc.hust.edu.cn/wlyjsfw/fwlb/xbVPN.htm) 使用官方 aTrust 客户端。
+
+**如何反馈问题？**
+
+电脑上点击窗口左下角的「连接记录」，Android 上点击「连接记录」。提交 [Issue](https://github.com/Unique-Lab/hust-connect/issues) 时请注明版本、操作系统、网络模式和复现步骤。分享前请检查日志和截图，删去账号、登录二维码、完整认证链接及校园资源清单。不要上传会话文件。涉及账号或安全的问题请私下联系维护者。
+
+## 高级使用
+
+### 桌面网络模式
+
+断开后可切换模式。桌面压缩包内也提供命令行程序 `hust-connect`（Windows 为 `hust-connect.exe`）。
+
+| 模式 | 适用场景 | 命令行参数 |
+| --- | --- | --- |
+| 手动代理（默认） | 只为指定应用配置代理 | `--mode manual` |
+| 系统代理 | 让遵循系统代理设置的应用使用 VPN | `--mode system-proxy` |
+| TUN（仅 Linux IPv4） | 让不支持代理的应用也能访问校内资源 | `--mode tun` |
+
+- **手动代理**提供 HTTP `127.0.0.1:1081` 和 SOCKS5 `127.0.0.1:1080`。命令行监听非回环地址需加 `--allow-lan`。两种代理均无身份验证，请只向可信设备开放。
+- **系统代理**在断开时恢复原设置。若异常退出后代理未恢复，运行 `hust-connect --recover-system-proxy`。Linux 支持 KDE Plasma 6 和 GNOME，macOS 修改设置时需要系统授权。
+
+<details>
+<summary>Linux TUN 安装与升级</summary>
+
+需要 `/dev/net/tun`、iproute2、polkit（含桌面授权代理）和启用 `127.0.0.53` stub 的 systemd-resolved。在解压目录中安装辅助程序并检查依赖：
 
 ```sh
 sudo install -D -o root -g root -m 0755 hust-connect-tun /usr/libexec/hust-connect-tun
+./hust-connect --check-tun
 ```
 
-升级 Linux 版时请同时替换安装在 `/usr/libexec` 的 TUN helper。可用 `hust-connect --check-tun` 检查本地依赖。
+检查通过后，在「网络模式」选择 TUN，或运行 `./hust-connect --mode tun`。每次升级客户端时，请用新包中的辅助程序重新执行安装命令。
 
-断开连接会保留登录会话。
+</details>
 
-aTrust 数据隧道默认跳过节点证书校验。用 `--tunnel-server-name` 启用校验，CLI 用 `--ca-file` 加载管理员提供的 CA 也会启用节点校验。登录网关始终校验证书。
+### 命令行与登录
 
-## Android 使用
-
-安装调试 APK，打开 **HUST Connect**，点 **Connect** 并授权系统 VPN。在学校页面登录后，通过手机浏览器或其他应用访问校园资源，例如 `http://gcxl.hust.edu.cn/`。Android 专用 DNS 和浏览器安全 DNS 可能绕过校内解析。
-
-**Disconnect** 会保留登录会话。需要清除时，先断开，再进入 **Settings → Account → Clear saved session**。**Logs** 可查看和复制近期连接事件。反馈前请检查日志，不要发送账号、会话文件、登录二维码、完整认证 URL 或校园资源清单。普通问题请注明版本、平台和接入方式；涉及账号或安全的细节请私下联系维护者，不要贴到公开 issue。
-
-## 从源码构建
-
-需要 Go 1.27.4 或更高版本。Linux GUI 需要 GCC、`pkg-config`、`libgl1-mesa-dev`、`libwayland-dev`、`libxkbcommon-dev` 和 `xorg-dev`。
+默认网关为 `vpn1.hust.edu.cn:443`。以下示例在 Linux 或 macOS 的解压目录中运行：
 
 ```sh
-GOWORK=off go build ./cmd/hust-connect  # macOS 系统代理需要启用 cgo
-# 仅 Linux TUN 需要
-GOWORK=off CGO_ENABLED=0 go build ./cmd/hust-connect-tun
-GOWORK=off CGO_ENABLED=1 go build -tags no_emoji ./cmd/hust-connect-gui
-GOWORK=off go test -race -tags ci,no_emoji ./...
+./hust-connect --help                         # 查看全部参数
+./hust-connect --login=qr --mode system-proxy # 企业微信扫码登录并启用系统代理
 ```
+
+扫码时若终端无法显示二维码，按提示打开临时 PNG。若显示异常，可用 `TERM=dumb ./hust-connect --login=qr` 强制生成 PNG。扫码等待结束后会自动删除该文件。
+
+Linux 图形界面如需指定 X11，可运行 `GDK_BACKEND=x11 ./hust-connect-gui`。Debian / Ubuntu 的 GTK 运行库包名为 `libgtk-4-1`。
+
+### 证书校验
+
+登录网关始终校验证书。**aTrust 数据隧道默认跳过节点证书校验**。命令行可用 `--tunnel-server-name` 指定证书名称并启用校验，或用 `--ca-file` 加载管理员提供的 CA 并启用校验。
+
+## 从源码构建与测试
+
+需要 Go 1.27.4 或更高版本。在仓库根目录运行以下命令。发布版附带对应源码和 `SHA256SUMS`。
+
+<details>
+<summary>桌面端构建与离线测试</summary>
+
+Linux 和 Windows 桌面版可禁用 cgo，macOS 系统代理和 Go 竞态检测需要启用 cgo。
+
+```sh
+GOWORK=off go build ./cmd/hust-connect
+GOWORK=off go build ./cmd/hust-connect-gui
+GOWORK=off CGO_ENABLED=0 go build ./cmd/hust-connect-tun  # 仅 Linux TUN 需要
+GOWORK=off go test -race ./...
+```
+
+在 Linux amd64 上，可对解压后的命令行程序运行离线端到端测试：
+
+```sh
+./scripts/test-e2e.sh /absolute/path/to/hust-connect
+```
+
+</details>
+
+<details>
+<summary>Android 构建与安装</summary>
 
 Android 需要 JDK 17、SDK Platform 36、Build Tools 36.0.0 和 NDK 28.2.13676358。设置 `JAVA_HOME`、`ANDROID_HOME` 和 `ANDROID_NDK_HOME`，将 Go 工具目录及 SDK 的 `platform-tools` 加入 `PATH`。
 
@@ -63,11 +131,9 @@ go install "golang.org/x/mobile/cmd/gobind@$version"
 adb -d install -r android/app/build/outputs/apk/debug/app-debug.apk
 ```
 
-正式 APK 位于 `android/app/build/outputs/apk/release/app-release-unsigned.apk`，安装前须签名。同一包名的后续升级须使用相同签名。
+未签名的发布版 APK 位于 `android/app/build/outputs/apk/release/app-release-unsigned.apk`，安装前须签名。同一包名的后续升级须使用相同签名。
 
-## 离线端到端测试
-
-Linux amd64 可用 `./scripts/test-e2e.sh /absolute/path/to/hust-connect` 验证已解包的 CLI。
+</details>
 
 ## 来源与许可
 

@@ -7,8 +7,6 @@ package main
 import (
 	"flag"
 
-	"fyne.io/fyne/v2/app"
-
 	"github.com/Unique-Lab/hust-connect/internal/controller"
 	"github.com/Unique-Lab/hust-connect/internal/core/log"
 	"github.com/Unique-Lab/hust-connect/internal/gui"
@@ -17,10 +15,7 @@ import (
 func main() {
 	tunnelServerName := flag.String("tunnel-server-name", "", "enable tunnel TLS verification against this certificate name")
 	flag.Parse()
-	if err := gui.PrepareDisplay(); err != nil {
-		log.Fatal("gui", err)
-	}
-	if err := gui.Run(app.NewWithID("io.github.uniquelab.hust-connect"), &controller.Controller{}, *tunnelServerName); err != nil {
+	if err := gui.Run(&controller.Controller{}, *tunnelServerName); err != nil {
 		log.Fatal("gui", err)
 	}
 }

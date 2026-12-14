@@ -1,0 +1,34 @@
+# SPDX-FileCopyrightText: 2026 hc authors
+# SPDX-License-Identifier: AGPL-3.0-only
+
+name: Set up offline tests
+description: Install test dependencies and download the same Linux archive and digest for each suite.
+inputs:
+  suite:
+    description: cli, desktop or tun
+    default: cli
+runs:
+  using: composite
+  steps:
+    - uses: actions/download-artifact@v8
+      with:
+        name: hust-connect-linux-amd64
+        path: dist
+    - uses: actions/download-artifact@v8
+      with:
+        name: e2e-input-linux-amd64
+        path: dist
+    # The TUN container installs its guest tools before checkout.
+    - name: Install isolation and desktop tools
+      if: inputs.suite != 'tun'
+      shell: bash
+      env:
+        SUITE: ${{ inputs.suite }}
+      run: |
+        packages=(bubblewrap iproute2 jq)
+        if [[ "$SUITE" == desktop ]]; then
+          packages+=(dbus-daemon libkf6config-bin libglib2.0-bin gsettings-desktop-schemas python3-gi
+                     xvfb xdotool imagemagick libgtk-4-1 libgl1-mesa-dri)
+        fi
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends "${packages[@]}"

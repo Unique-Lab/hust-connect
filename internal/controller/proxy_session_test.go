@@ -8,7 +8,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"image"
 	"io"
 	"net"
 	"net/http"
@@ -23,7 +22,7 @@ import (
 	"time"
 
 	"github.com/Unique-Lab/hust-connect/internal/core"
-	"github.com/Unique-Lab/hust-connect/internal/hustauth"
+	"github.com/Unique-Lab/hust-connect/internal/core/authchallenge"
 	"github.com/Unique-Lab/hust-connect/internal/systemproxy"
 )
 
@@ -237,19 +236,23 @@ func TestProxyRestoresBeforeListenerShutdown(t *testing.T) {
 	}
 }
 
+type desktopLoginStub struct {
+	authchallenge.HandlerFuncs
+	usesProxy bool
+}
+
+func (h desktopLoginStub) UsesSystemProxy() bool { return h.usesProxy }
+
 func TestDesktopProxyPreflightOnEveryAttempt(t *testing.T) {
 	for _, mode := range []Mode{ModeManual, ModeTUN} {
-		for _, login := range []string{"browser", "qr"} {
-			h, err := hustauth.NewDesktopHandler(login, 0, "", func(context.Context, image.Image) (func(), error) { return nil, nil })
-			if err != nil {
-				t.Fatal(err)
-			}
+		for _, usesProxy := range []bool{true, false} {
+			h := desktopLoginStub{usesProxy: usesProxy}
 			opts := Options{Mode: mode, ChallengeHandler: h}
 			for _, failure := range []error{nil, systemproxy.ErrUnavailable, systemproxy.ErrConflict, nil} {
 				called := false
 				warning, blocked := checkDesktopProxy(t.Context(), opts, func(context.Context) error { called = true; return failure })
-				if !called || (blocked != nil) != (failure != nil && login == "browser") || (warning != nil) != (failure != nil && login == "qr") {
-					t.Fatalf("%s/%s: warning=%v blocked=%v", mode, login, warning, blocked)
+				if !called || (blocked != nil) != (failure != nil && usesProxy) || (warning != nil) != (failure != nil && !usesProxy) {
+					t.Fatalf("%s usesProxy=%t: warning=%v blocked=%v", mode, usesProxy, warning, blocked)
 				}
 			}
 		}

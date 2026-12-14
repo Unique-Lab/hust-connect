@@ -11,16 +11,13 @@ import (
 	"fmt"
 	"net"
 	"os"
-	"path/filepath"
 	"runtime"
 	"runtime/debug"
 	"strings"
 	"time"
 
-	"fyne.io/fyne/v2"
-	"fyne.io/fyne/v2/canvas"
-	"fyne.io/fyne/v2/driver/desktop"
-	"fyne.io/fyne/v2/widget"
+	"github.com/egoist/mygo"
+	native "github.com/egoist/mygo/ui"
 
 	"github.com/Unique-Lab/hust-connect/internal/controller"
 	"github.com/Unique-Lab/hust-connect/internal/core"
@@ -38,9 +35,6 @@ const (
 	manualMode      = "手动代理"
 	systemProxyMode = "系统代理"
 	tunMode         = "TUN"
-	networkModeKey  = "network-mode"
-	loginKey        = "login-mode"
-	browserKey      = "browser-executable"
 	maxLogLines     = 500
 )
 
@@ -51,71 +45,74 @@ type sessionController interface {
 	Changed() <-chan struct{}
 }
 
-type sessionWindow struct {
-	app    fyne.App
-	window fyne.Window
-
-	controller       sessionController
-	ctx              context.Context
-	dispatch         func(func())
-	recovering       bool
-	stopping         bool
-	quitting         bool
-	closeToTray      bool
-	closeSettings    func()
-	tunnelServerName string
-
-	status                      *widget.Label
-	mode                        *widget.Label
-	session                     *widget.Label
-	issue                       string
-	detail                      *widget.Button
-	power, settings, modeButton *iconButton
-	thumb                       *canvas.Image
-	slideAnim                   *fyne.Animation
-	target                      float32
-	lamp                        *canvas.Circle
-	shell                       *canvas.LinearGradient
-	art                         map[*canvas.Image]string
-	skin                        string
-	tray                        *fyne.Menu
-	home                        *fyne.Container
-	trayItem                    *fyne.MenuItem
-	logView                     *widget.Label
-	logBackdrop                 *canvas.Rectangle
-	logs                        []string
-	last                        controller.Status
-	lastHealth                  controller.Health
+type face struct {
+	status, detail, mode, action, issue string
+	lamp                                uint32
+	travel                              float32
+	interactive, disabled               bool
 }
 
-// Run displays the window and owns the session until the desktop app exits.
-func Run(app fyne.App, session sessionController, tunnelServerName string) error {
+type sessionWindow struct {
+	show, hide, exit, minimize func()
+	applyTheme                 func()
+	prefs                      preferences
+	face                       *native.Signal[face]
+	dark                       *native.Signal[bool]
+	page                       *native.Signal[string]
+	qr                         *native.Signal[*native.Bitmap]
+	logText                    *native.Signal[string]
+	trayItem                   *mygo.MenuItem
+	issue                      string
+	logs                       []string
+	last                       controller.Status
+	lastHealth                 controller.Health
+	controller                 sessionController
+	ctx                        context.Context
+	dispatch                   func(func())
+	recovering                 bool
+	stopping                   bool
+	quitting                   bool
+	closeToTray                bool
+	tunnelServerName           string
+}
+
+// Run owns the desktop session, including cleanup after an OS quit.
+func Run(session sessionController, tunnelServerName string) error {
+	prefs, imported, prefsErr := loadPreferences()
+	if err := registerFonts(); err != nil {
+		return err
+	}
 	ctx, cancel := context.WithCancel(context.Background())
-	root := filepath.FromSlash(app.Storage().RootURI().Path())
-	if len(root) > 1 && root[0] == filepath.Separator && filepath.VolumeName(root[1:]) != "" {
-		root = root[1:]
-	}
-	old := filepath.Join(filepath.Dir(root), "io.github.hikaede.hust-connect", "preferences.json")
-	migrated := importPreferences(app.Preferences(), old)
-	ui := newSessionWindow(ctx, app, session, fyne.Do)
-	if migrated {
-		ui.showIssue("Imported desktop settings. Check the network mode and browser in Settings before connecting.")
-	}
-	ui.tunnelServerName = tunnelServerName
-	if tunnelServerName == "" {
-		ui.logAt(log.Warn, "Tunnel TLS verification disabled")
-	} else {
-		ui.log("Tunnel TLS verification required")
-	}
-	ui.window.SetOnClosed(cancel)
-	recovered := ui.recoverSystemProxy(systemproxy.RecoverOnStartup)
-	go ui.watch()
-	ui.window.ShowAndRun()
-	// An OS-level quit can end the event loop without using the window or tray action.
+	var recovered <-chan struct{}
+	mygo.App.SetName(appTitle)
+	mygo.App.WhenReady(func() {
+		// QR dismissal can run during Stop. Post it without waiting on the
+		// UI thread, which may itself be waiting for session cleanup.
+		var win *mygo.Window
+		w := newSessionWindow(ctx, session, func(fn func()) { win.Update(fn) })
+		w.prefs = prefs
+		w.tunnelServerName = tunnelServerName
+		if prefsErr != nil {
+			w.showIssue("Desktop settings could not be loaded. Using defaults. Check your network mode and login settings.")
+		} else if imported {
+			w.showIssue("Imported desktop settings. Check the network mode and browser in Settings before connecting.")
+		}
+		if tunnelServerName == "" {
+			w.logAt(log.Warn, "Tunnel TLS verification disabled")
+		} else {
+			w.log("Tunnel TLS verification required")
+		}
+		win = w.open()
+		recovered = w.recoverSystemProxy(systemproxy.RecoverOnStartup)
+		go w.watch()
+	})
+	err := mygo.App.Run()
 	cancel()
-	err := stopOnExit(session)
-	<-recovered
-	return err
+	cleanup := stopOnExit(session)
+	if recovered != nil {
+		<-recovered
+	}
+	return errors.Join(err, cleanup)
 }
 
 // Stop retains cleanup errors after the session ends. Keep platform details private.
@@ -134,48 +131,87 @@ func stopOnExit(session sessionController) error {
 	return errors.New("System proxy cleanup failed. Check desktop proxy settings or run hust-connect --recover-system-proxy.")
 }
 
-func newSessionWindow(ctx context.Context, app fyne.App, session sessionController, dispatch func(func())) *sessionWindow {
-
-	app.SetIcon(appIcon)
-	ui := &sessionWindow{app: app, controller: session, ctx: ctx}
-	ui.dispatch = func(update func()) {
+func newSessionWindow(ctx context.Context, session sessionController, dispatch func(func())) *sessionWindow {
+	w := &sessionWindow{
+		controller: session, ctx: ctx,
+		face:    native.NewSignal(face{}),
+		page:    native.NewSignal(""),
+		dark:    native.NewSignal(false),
+		qr:      native.NewSignal[*native.Bitmap](nil),
+		logText: native.NewSignal(""),
+	}
+	w.dispatch = func(update func()) {
 		dispatch(func() {
 			if ctx.Err() == nil {
 				update()
 			}
 		})
 	}
-	ui.window = app.NewWindow(appTitle)
-	ui.buildHome()
-	ui.window.SetCloseIntercept(ui.closeWindow)
-	ui.window.Canvas().SetOnTypedKey(func(k *fyne.KeyEvent) {
-		if k.Name == fyne.KeyEscape && ui.closeSettings != nil {
-			ui.closeSettings()
+	w.log("Desktop ready, build " + buildRevision())
+	w.log("Platform " + runtime.GOOS)
+	w.render()
+	return w
+}
+
+func (w *sessionWindow) open() *mygo.Window {
+	w.applyTheme = func() {
+		mygo.Theme.SetSource(mygo.ThemeSource(w.prefs.Appearance))
+		w.dark.Set(mygo.Theme.IsDark())
+	}
+	w.applyTheme()
+	mygo.Theme.OnUpdated(func() { w.dark.Set(mygo.Theme.IsDark()) })
+	win := mygo.NewWindow(mygo.WindowOptions{
+		Title: appTitle, Width: homeWidth, Height: windowHeight,
+		Hidden: true, Frameless: true, Transparent: true, CornerRadius: frameRadius,
+		DisableResize: true, DisableMaximize: true, DisableFullScreen: true,
+		Content: native.View(w.view),
+	})
+	win.OnReadyToShow(win.Show)
+	w.minimize = win.Minimize
+	w.show, w.hide, w.exit = win.Show, win.Hide, mygo.App.Quit
+	win.OnClose(func(e *mygo.CloseEvent) {
+		if !w.quitting || w.stopping {
+			e.PreventDefault()
+			w.closeWindow()
 		}
 	})
-	ui.window.Canvas().AddShortcut(&desktop.CustomShortcut{KeyName: fyne.KeyQ, Modifier: fyne.KeyModifierControl}, func(fyne.Shortcut) { ui.quit() })
-	if tray, ok := app.(desktop.App); ok {
-		ui.trayItem = fyne.NewMenuItem("Connect", ui.toggle)
-		quit := fyne.NewMenuItem("Quit", ui.quit)
-		quit.IsQuit = true
-		if runtime.GOOS == "darwin" {
-			ui.window.SetMainMenu(fyne.NewMainMenu(fyne.NewMenu(appTitle, quit)))
-		}
-		ui.tray = fyne.NewMenu(appTitle, fyne.NewMenuItem("Show", ui.window.Show), ui.trayItem,
-			fyne.NewMenuItem("Keep in tray", ui.keepInTray), fyne.NewMenuItemSeparator(), quit)
-		tray.SetSystemTrayIcon(appIcon)
-		tray.SetSystemTrayMenu(ui.tray)
+	mygo.App.OnBeforeQuit(w.beforeQuit)
+	icon := resource("icons/app.png")
+	_ = win.SetIcon(icon)
+	tray, err := mygo.NewTray(mygo.TrayOptions{Icon: icon, ToolTip: appTitle})
+	if err != nil {
+		w.logAt(log.Warn, "System tray unavailable")
+		return win
 	}
-	ui.log("Desktop ready, build " + buildRevision())
-	ui.log("Platform " + runtime.GOOS)
-	if runtime.GOOS == "linux" {
-		switch os.Getenv("FYNE_PLATFORM") {
-		case "wayland", "x11":
-			ui.log("Display preference " + os.Getenv("FYNE_PLATFORM"))
+	tray.SetMenu(w.trayMenu())
+	tray.OnClick(win.Show)
+	mygo.App.OnWillQuit(func(*mygo.QuitEvent) { tray.Destroy() })
+	return win
+}
+
+func (w *sessionWindow) beforeQuit(e *mygo.QuitEvent) {
+	if e.SessionEnding {
+		// Logout cannot be vetoed. Stop also waits for an in-flight disconnect.
+		w.quitting = true
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := w.controller.Stop(ctx); err != nil {
+			w.logAt(log.Warn, "Session cleanup did not complete successfully")
 		}
+		return
 	}
-	ui.render()
-	return ui
+	if !w.quitting || w.stopping {
+		e.PreventDefault()
+		w.quit()
+	}
+}
+
+func (w *sessionWindow) trayMenu() *mygo.Menu {
+	item := func(label string, fn func()) *mygo.MenuItem {
+		return &mygo.MenuItem{Label: label, Click: func(*mygo.MenuItem, *mygo.Window) { fn() }}
+	}
+	w.trayItem = item(w.face.Peek().action, w.toggle)
+	return mygo.NewMenu([]*mygo.MenuItem{item("Show", w.show), w.trayItem, item("Keep in tray", w.keepInTray), mygo.Separator(), item("Quit", w.quit)})
 }
 
 func buildRevision() string {
@@ -248,16 +284,13 @@ func (ui *sessionWindow) toggle() {
 }
 
 func (ui *sessionWindow) start() {
-	if ui.closeSettings != nil {
-		ui.closeSettings()
-	}
+	ui.page.Set("")
 	stateFile, err := state.DefaultPath()
 	if err != nil {
 		ui.showIssue("Could not find the local session directory.")
 		return
 	}
-	prefs := ui.app.Preferences()
-	handler, err := hustauth.NewDesktopHandler(prefs.StringWithFallback(loginKey, "browser"), 0, prefs.String(browserKey), ui.showQR)
+	handler, err := hustauth.NewDesktopHandler(ui.prefs.Login, 0, ui.prefs.Browser, ui.showQR)
 	if err != nil {
 		ui.showIssue(connectionIssue(err))
 		return
@@ -286,14 +319,14 @@ func (ui *sessionWindow) stop() {
 		ui.dispatch(func() {
 			ui.stopping = false
 			if err == nil && ui.quitting {
-				ui.app.Quit()
+				ui.exit()
 				return
 			}
 			ui.quitting = false
 			ui.render()
 			if err != nil {
 				ui.showIssue(connectionIssue(err))
-				ui.window.Show()
+				ui.show()
 			}
 		})
 	}()
@@ -307,7 +340,7 @@ func (ui *sessionWindow) quit() {
 	// A completed cleanup failure is retained by Stop. Allow an explicit
 	// quit after it was reported, instead of retrying an ended session forever.
 	if ui.controller.State().Status == controller.Disconnected && !ui.stopping {
-		ui.app.Quit()
+		ui.exit()
 		return
 	}
 	ui.stop()
@@ -317,13 +350,13 @@ func (ui *sessionWindow) keepInTray() {
 	if !ui.quitting {
 		// A tray action confirms that the user can reach the menu on this desktop.
 		ui.closeToTray = true
-		ui.window.Hide()
+		ui.hide()
 	}
 }
 
 func (ui *sessionWindow) closeWindow() {
 	if ui.closeToTray && !ui.quitting {
-		ui.window.Hide()
+		ui.hide()
 		return
 	}
 	ui.quit()
@@ -344,25 +377,21 @@ func (ui *sessionWindow) render() {
 	case controller.Disconnecting:
 		action, logStatus = "Disconnecting…", "Disconnecting"
 	}
-	if next := networkModeLabel(mode); next != ui.mode.Text {
-		ui.mode.SetText(next)
-	}
-	ui.power.label = action
-	if ui.recovering || state.Status == controller.Disconnecting {
-		ui.power.Disable()
-	} else {
-		ui.power.Enable()
-	}
-	if ui.tray != nil && (ui.trayItem.Label != action || ui.trayItem.Disabled != ui.power.Disabled()) {
-		ui.trayItem.Label = action
-		ui.trayItem.Disabled = ui.power.Disabled()
-		ui.tray.Refresh()
+	disabled := ui.recovering || state.Status == controller.Disconnecting
+	if ui.trayItem != nil {
+		prev := ui.face.Peek()
+		if prev.action != action {
+			ui.trayItem.SetLabel(action)
+		}
+		if prev.disabled != disabled {
+			ui.trayItem.SetEnabled(!disabled)
+		}
 	}
 	if ui.last != state.Status {
 		// Read-only settings reflect a snapshot. Dismiss it on transition
 		// so a fallback or disconnect cannot leave obsolete ports on screen.
-		if ui.closeSettings != nil {
-			ui.closeSettings()
+		if ui.page.Peek() != "连接记录" {
+			ui.page.Set("")
 		}
 		ui.log(logStatus + " (" + string(mode) + ")")
 	}
@@ -381,7 +410,7 @@ func (ui *sessionWindow) render() {
 	case ui.last == controller.Connected:
 		ui.setIssue("")
 	}
-	ui.updateFace(state)
+	ui.updateFace(state, face{mode: networkModeLabel(mode), action: action, disabled: disabled})
 	ui.last = state.Status
 	ui.lastHealth = state.Health
 }
@@ -485,7 +514,7 @@ func systemProxyIssue(err error) string {
 
 func (ui *sessionWindow) showIssue(message string) {
 	ui.setIssue(message)
-	ui.updateFace(ui.controller.State())
+	ui.updateFace(ui.controller.State(), ui.face.Peek())
 }
 
 func (ui *sessionWindow) setIssue(message string) {
@@ -498,24 +527,7 @@ func (ui *sessionWindow) setIssue(message string) {
 	}
 }
 
-func (ui *sessionWindow) slide(travel float32) {
-	if ui.target == travel {
-		return
-	}
-	ui.target = travel
-	if ui.slideAnim != nil {
-		ui.slideAnim.Stop()
-	}
-	dest := fyne.NewPos(93+travel, ui.thumb.Position().Y)
-	if !ui.app.Settings().ShowAnimations() {
-		ui.thumb.Move(dest)
-		return
-	}
-	ui.slideAnim = canvas.NewPositionAnimation(ui.thumb.Position(), dest, 180*time.Millisecond, ui.thumb.Move)
-	ui.slideAnim.Start()
-}
-
-func (ui *sessionWindow) updateFace(state controller.Snapshot) {
+func (ui *sessionWindow) updateFace(state controller.Snapshot, f face) {
 	status, detail := "未连接", ""
 	lamp := uint32(0xaaa99e)
 	travel := float32(0)
@@ -572,27 +584,9 @@ func (ui *sessionWindow) updateFace(state controller.Snapshot) {
 			}
 		}
 	}
-	if ui.status.Text != status {
-		ui.status.SetText(status)
-	}
-	if ui.lamp.FillColor != rgb(lamp) {
-		ui.lamp.FillColor = rgb(lamp)
-		ui.lamp.Refresh()
-	}
-	ui.slide(travel)
-	if interactive {
-		ui.session.Hide()
-		if text := detail + "  ›"; ui.detail.Text != text {
-			ui.detail.SetText(text)
-		}
-		ui.detail.Show()
-	} else {
-		ui.detail.Hide()
-		if ui.session.Text != detail {
-			ui.session.SetText(detail)
-		}
-		ui.session.Show()
-	}
+	f.issue = ui.issue
+	f.status, f.detail, f.interactive, f.lamp, f.travel = status, detail, interactive, lamp, travel
+	ui.face.Set(f)
 }
 
 func (ui *sessionWindow) log(event string) { ui.logAt(log.Info, event) }
@@ -603,7 +597,7 @@ func (ui *sessionWindow) logAt(level log.Level, event string) {
 		ui.logs = ui.logs[:maxLogLines-1]
 	}
 	ui.logs = append(ui.logs, log.Line(level, "gui", event))
-	if ui.logView != nil {
-		ui.logView.SetText(strings.Join(ui.logs, "\n"))
+	if ui.page.Peek() == "连接记录" {
+		ui.logText.Set(strings.Join(ui.logs, "\n"))
 	}
 }

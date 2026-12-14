@@ -31,7 +31,7 @@ def scenarios:
     ["R03","TestCLIDeniedFallback","No direct fallback after denial"],
     ["N01","TestNightlyRestart","100 restarts"],
     ["N02","TestNightlyConcurrent","1000 requests at concurrency 32"],
-    ["N03","TestNightlyStream","10 minute stream"],
+    ["N03","TestNightlyStream","60-second unthrottled stream"],
     ["N04","TestNightlyFaults","20 fault cycles"]
   ] | map({id:.[0],name:.[1],expected:.[2]});
 def required: scenarios | map(select(.id | startswith("N") | not));

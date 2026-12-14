@@ -13,7 +13,8 @@ case "${1:-debug}" in
     debug) tasks=(:app:assembleDebug) ;;
     release) tasks=(:app:assembleRelease) ;;
     all) tasks=(:app:assembleDebug :app:assembleRelease) ;;
-    *) echo "Usage: $0 [debug|release|all]" >&2
+    ci) tasks=(:app:assembleDebug :app:assembleRelease :app:lintRelease) ;;
+    *) echo "Usage: $0 [debug|release|all|ci]" >&2
        exit 2 ;;
 esac
 
@@ -28,9 +29,16 @@ for tool in gomobile gobind; do
     fi
 done
 
+start=$SECONDS
 gomobile bind -trimpath -target=android/arm64 -androidapi 26 -o "$build_dir/hustcore.aar" .
+bind_seconds=$((SECONDS - start))
 mkdir -p "$repo/android/app/libs"
 mv -- "$build_dir/hustcore.aar" "$repo/android/app/libs/hustcore.aar"
 
 cd "$repo/android"
+start=$SECONDS
 ./gradlew "${tasks[@]}"
+if [[ ${1:-} == ci && -n ${GITHUB_STEP_SUMMARY:-} ]]; then
+    printf 'gomobile bind took %ds, Gradle assembly and lint took %ds.\n' \
+        "$bind_seconds" "$((SECONDS - start))" >> "$GITHUB_STEP_SUMMARY"
+fi

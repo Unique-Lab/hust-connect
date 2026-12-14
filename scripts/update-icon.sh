@@ -12,10 +12,10 @@ trap 'rm -rf "$tmp"' EXIT
 magick -background none -density 384 internal/gui/icons/app.svg -resize 256x256 -strip "PNG32:$tmp/app.png"
 magick "$tmp/app.png" -define icon:auto-resize=256,64,48,32,24,16 "$tmp/app.ico"
 
-# GLFW looks up this resource name before Fyne sets the runtime window icon.
+# Embed the application icon for Windows Explorer.
 (
     cd "$tmp"
-    printf '%s\n' 'GLFW_ICON ICON "app.ico"' > app.rc
+    printf '%s\n' '1 ICON "app.ico"' > app.rc
     "${LLVM_RC:-llvm-rc}" /FO app.res app.rc
     "${LLVM_CVTRES:-llvm-cvtres}" /MACHINE:X64 /TIMESTAMP:0 /OUT:app_windows_amd64.syso app.res
     "${LLVM_CVTRES:-llvm-cvtres}" /MACHINE:ARM64 /TIMESTAMP:0 /OUT:app_windows_arm64.syso app.res

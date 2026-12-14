@@ -13,7 +13,6 @@ import (
 	"strings"
 	"testing"
 
-	"fyne.io/fyne/v2/test"
 	"github.com/Unique-Lab/hust-connect/internal/controller"
 	"github.com/Unique-Lab/hust-connect/internal/state"
 	"github.com/Unique-Lab/hust-connect/internal/systemproxy"
@@ -37,7 +36,7 @@ func TestWindowRechecksRecoveryOnButtonAndTray(t *testing.T) {
 		t.Fatal(err)
 	}
 	journal := filepath.Join(config, "hust-connect", "system-proxy.json")
-	for _, start := range []func(){func() { test.Tap(ui.power) }, ui.trayItem.Action} {
+	for _, start := range []func(){ui.power, ui.trayToggle} {
 		if err := state.Save(journal, []byte("bad journal")); err != nil {
 			t.Fatal(err)
 		}

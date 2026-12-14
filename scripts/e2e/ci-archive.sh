@@ -24,7 +24,9 @@ if ! probe /usr/bin; then
     exit 1
   fi
   echo "AppArmor restricts user namespaces; probing dedicated namespace tools"
-  dir=$(sudo mktemp -d /run/hust-e2e.XXXXXXXX)
+  # Some runners deny execution under /run. Keep the tools in a root-owned
+  # directory outside the /usr tree mounted into the test sandbox.
+  dir=$(sudo mktemp -d /opt/hust-e2e.XXXXXXXX)
   export HUST_CONNECT_E2E_TOOLS=$dir
   profile() {
     printf 'abi <abi/4.0>,\n%s/{unshare,bwrap} flags=(unconfined) {\n  userns,\n}\n' "$dir"
@@ -39,6 +41,10 @@ if ! probe /usr/bin; then
   trap cleanup EXIT
   profile | sudo apparmor_parser -a
   sudo chmod 755 "$dir"
-  probe "$dir"
+  probe "$dir" || {
+    status=$?
+    findmnt -T "$dir" -no TARGET,VFS-OPTIONS >&2 || true
+    exit "$status"
+  }
 fi
 bash scripts/e2e/run-archive.sh "$@"

@@ -131,7 +131,7 @@ func launchGUI(t *testing.T, ctx context.Context, l *lab) *guiWindow {
 	if err != nil {
 		t.Fatal("Xvfb failed", err)
 	}
-	l.env = []string{"DISPLAY=:" + strings.TrimSpace(number), "HOME=" + l.dir, "XDG_STATE_HOME=" + l.dir, "XDG_RUNTIME_DIR=" + l.dir, "PATH=/usr/bin:/bin", "FYNE_PLATFORM=x11", "FYNE_SCALE=1", "LIBGL_ALWAYS_SOFTWARE=1", "SSL_CERT_FILE=" + l.ca}
+	l.env = []string{"DISPLAY=:" + strings.TrimSpace(number), "HOME=" + l.dir, "XDG_STATE_HOME=" + l.dir, "XDG_RUNTIME_DIR=" + l.dir, "PATH=/usr/bin:/bin", "GDK_BACKEND=x11", "GDK_SCALE=1", "LIBGL_ALWAYS_SOFTWARE=1", "SSL_CERT_FILE=" + l.ca}
 	gui := exec.CommandContext(ctx, "/gui", "--tunnel-server-name=127.0.0.1")
 	gui.Env = l.env
 	if err := gui.Start(); err != nil {
@@ -168,15 +168,15 @@ func (w *guiWindow) click() {
 	if width < 300 {
 		w.t.Fatal("unexpected window dimensions")
 	}
-	w.run("/tools/xdotool", "mousemove", "--window", w.id, strconv.Itoa(width/2), strconv.Itoa(width*164/352), "click", "1", "mousemove", "0", "0")
+	w.run("/tools/xdotool", "mousemove", "--window", w.id, strconv.Itoa(width/2), strconv.Itoa(width*(69+164)/352), "click", "1", "mousemove", "0", "0")
 }
 
 func (w *guiWindow) waitColor(active bool) {
 	// Inspect only this private display. The orange thumb is left when
 	// idle, centered during transitions and right when connected.
 	for {
-		pixels := []byte(w.run("/tools/import", "-window", w.id, "-resize", "352x375!", "-depth", "8", "rgb:-"))
-		if len(pixels) != 352*375*3 {
+		pixels := []byte(w.run("/tools/import", "-window", w.id, "-resize", "352x444!", "-depth", "8", "rgb:-"))
+		if len(pixels) != 352*444*3 {
 			w.t.Fatalf("unexpected RGB size %d", len(pixels))
 		}
 		left, right, green := 0, 0, 0
