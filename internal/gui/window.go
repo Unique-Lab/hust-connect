@@ -78,10 +78,7 @@ type sessionWindow struct {
 
 // Run owns the desktop session, including cleanup after an OS quit.
 func Run(session sessionController, tunnelServerName string) error {
-	prefs, imported, err := loadPreferences()
-	if err != nil {
-		return err
-	}
+	prefs, imported, prefsErr := loadPreferences()
 	if err := registerFonts(); err != nil {
 		return err
 	}
@@ -89,10 +86,15 @@ func Run(session sessionController, tunnelServerName string) error {
 	var recovered <-chan struct{}
 	mygo.App.SetName(appTitle)
 	mygo.App.WhenReady(func() {
-		w := newSessionWindow(ctx, session, mygo.RunOnMain)
+		// QR dismissal can run during Stop. Post it without waiting on the
+		// UI thread, which may itself be waiting for session cleanup.
+		var win *mygo.Window
+		w := newSessionWindow(ctx, session, func(fn func()) { win.Update(fn) })
 		w.prefs = prefs
 		w.tunnelServerName = tunnelServerName
-		if imported {
+		if prefsErr != nil {
+			w.showIssue("Desktop settings could not be loaded. Using defaults. Check your network mode and login settings.")
+		} else if imported {
 			w.showIssue("Imported desktop settings. Check the network mode and browser in Settings before connecting.")
 		}
 		if tunnelServerName == "" {
@@ -100,11 +102,11 @@ func Run(session sessionController, tunnelServerName string) error {
 		} else {
 			w.log("Tunnel TLS verification required")
 		}
-		w.open()
+		win = w.open()
 		recovered = w.recoverSystemProxy(systemproxy.RecoverOnStartup)
 		go w.watch()
 	})
-	err = mygo.App.Run()
+	err := mygo.App.Run()
 	cancel()
 	cleanup := stopOnExit(session)
 	if recovered != nil {
@@ -151,7 +153,7 @@ func newSessionWindow(ctx context.Context, session sessionController, dispatch f
 	return w
 }
 
-func (w *sessionWindow) open() {
+func (w *sessionWindow) open() *mygo.Window {
 	w.applyTheme = func() {
 		mygo.Theme.SetSource(mygo.ThemeSource(w.prefs.Appearance))
 		w.dark.Set(mygo.Theme.IsDark())
@@ -173,22 +175,35 @@ func (w *sessionWindow) open() {
 			w.closeWindow()
 		}
 	})
-	mygo.App.OnBeforeQuit(func(e *mygo.QuitEvent) {
-		if !w.quitting || w.stopping {
-			e.PreventDefault()
-			w.quit()
-		}
-	})
+	mygo.App.OnBeforeQuit(w.beforeQuit)
 	icon := resource("icons/app.png")
 	_ = win.SetIcon(icon)
 	tray, err := mygo.NewTray(mygo.TrayOptions{Icon: icon, ToolTip: appTitle})
 	if err != nil {
 		w.logAt(log.Warn, "System tray unavailable")
-		return
+		return win
 	}
 	tray.SetMenu(w.trayMenu())
 	tray.OnClick(win.Show)
 	mygo.App.OnWillQuit(func(*mygo.QuitEvent) { tray.Destroy() })
+	return win
+}
+
+func (w *sessionWindow) beforeQuit(e *mygo.QuitEvent) {
+	if e.SessionEnding {
+		// Logout cannot be vetoed. Stop also waits for an in-flight disconnect.
+		w.quitting = true
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := w.controller.Stop(ctx); err != nil {
+			w.logAt(log.Warn, "Session cleanup did not complete successfully")
+		}
+		return
+	}
+	if !w.quitting || w.stopping {
+		e.PreventDefault()
+		w.quit()
+	}
 }
 
 func (w *sessionWindow) trayMenu() *mygo.Menu {

@@ -454,6 +454,36 @@ type exitSession struct {
 func (s *exitSession) State() controller.Snapshot { return s.state }
 func (s *exitSession) Stop(context.Context) error { return s.stopErr }
 
+func TestSessionEndingWaitsForCleanup(t *testing.T) {
+	for _, stopping := range []bool{false, true} {
+		d, session, _ := fakeWindow(t)
+		session.publish(controller.Snapshot{Status: controller.Connected, Mode: controller.ModeSystemProxy})
+		d.stopping = stopping
+		done := make(chan struct{})
+		go func() {
+			d.beforeQuit(&mygo.QuitEvent{SessionEnding: true})
+			close(done)
+		}()
+		select {
+		case <-session.stopStarted:
+		case <-done:
+			t.Fatal("session end returned before stopping the controller")
+		case <-time.After(3 * time.Second):
+			t.Fatal("cleanup did not start")
+		}
+		select {
+		case <-done:
+			t.Fatal("session end returned during cleanup")
+		case session.stopRelease <- struct{}{}:
+		}
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			t.Fatal("session end waited for the UI loop")
+		}
+	}
+}
+
 func TestExitCleanup(t *testing.T) {
 	private := errors.New("private details")
 	for _, tc := range []struct {
@@ -480,6 +510,59 @@ func TestHelperErrorNeverReachesSharedLogs(t *testing.T) {
 	waitFor(t, events, func() bool { return ui.issue != "" })
 	if strings.Contains(ui.issue+strings.Join(ui.logs, " "), "192.0.2.") {
 		t.Fatal("helper output reached shareable log")
+	}
+}
+
+func TestBrokenDesktopSettings(t *testing.T) {
+	for _, tc := range []struct {
+		legacy bool
+		data   string
+	}{
+		{false, ""},
+		{false, `{"login-mode":"qr","appearance":42}`},
+		{true, `{"login-mode":"qr","appearance":42}`},
+	} {
+		dir := t.TempDir()
+		current := filepath.Join(dir, "desktop.json")
+		path := current
+		if tc.legacy {
+			path = filepath.Join(dir, "io.github.uniquelab.hust-connect", "preferences.json")
+			if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		broken := tc.data
+		if err := os.WriteFile(path, []byte(broken), 0600); err != nil {
+			t.Fatal(err)
+		}
+		p, imported, warning := readPreferences(current, dir)
+		if warning == nil || imported || p.Login != "browser" || p.Mode != controller.ModeManual || p.Appearance != "system" {
+			t.Fatalf("expected defaults and a warning, got %+v, %v, %v", p, imported, warning)
+		}
+		if data, err := os.ReadFile(path); err != nil || string(data) != broken {
+			t.Fatal("startup changed the invalid settings")
+		}
+		p.Appearance = "light"
+		if err := p.save(); err != nil {
+			t.Fatal(err)
+		}
+		p.Appearance = "dark"
+		if err := p.save(); err != nil {
+			t.Fatal(err)
+		}
+		if !tc.legacy {
+			backups, _ := filepath.Glob(current + ".broken-*")
+			if len(backups) != 1 {
+				t.Fatal("missing backup", backups)
+			}
+			path = backups[0]
+		}
+		if data, err := os.ReadFile(path); err != nil || string(data) != broken {
+			t.Fatal("saving lost the original settings")
+		}
+		if saved, _, err := readPreferences(current, dir); err != nil || saved.Appearance != "dark" {
+			t.Fatal("could not reload repaired settings", err)
+		}
 	}
 }
 

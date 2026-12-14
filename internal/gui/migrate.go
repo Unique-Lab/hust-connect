@@ -23,12 +23,17 @@ type preferences struct {
 	Mode       controller.Mode `json:"network-mode"`
 	Appearance string          `json:"appearance"`
 	path       string
+	broken     []byte
+}
+
+func defaultPreferences(path string) preferences {
+	return preferences{path: path, Login: "browser", Mode: controller.ModeManual, Appearance: "system"}
 }
 
 func loadPreferences() (preferences, bool, error) {
 	root, err := os.UserConfigDir()
 	if err != nil {
-		return preferences{}, false, err
+		return defaultPreferences(""), false, err
 	}
 	legacy := root
 	if runtime.GOOS == "darwin" {
@@ -38,14 +43,17 @@ func loadPreferences() (preferences, bool, error) {
 }
 
 func readPreferences(path, legacy string) (preferences, bool, error) {
-	p := preferences{path: path, Login: "browser", Mode: controller.ModeManual, Appearance: "system"}
+	p := defaultPreferences(path)
 	data, err := os.ReadFile(path)
 	if err == nil {
 		if json.Unmarshal(data, &p) != nil {
-			return preferences{}, false, errors.New("Cannot read desktop settings. Check desktop.json.")
+			// Unmarshal may already have applied some fields before failing.
+			p = defaultPreferences(path)
+			p.broken = data
+			return p, false, errors.New("Cannot read desktop settings. Check desktop.json.")
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
-		return p, false, err
+		return defaultPreferences(""), false, err
 	}
 	imported := false
 	if err != nil {
@@ -58,7 +66,7 @@ func readPreferences(path, legacy string) (preferences, bool, error) {
 				return p, false, e
 			}
 			if json.Unmarshal(old, &p) != nil {
-				return preferences{}, false, errors.New("Cannot import desktop preferences. Check preferences.json.")
+				return defaultPreferences(path), false, errors.New("Cannot import desktop preferences. Check preferences.json.")
 			}
 			imported = true
 			break
@@ -77,14 +85,30 @@ func readPreferences(path, legacy string) (preferences, bool, error) {
 		p.Appearance = "system"
 	}
 	if imported {
-		err = p.save()
-	} else {
-		err = nil
+		if err := p.save(); err != nil {
+			return defaultPreferences(path), false, err
+		}
 	}
-	return p, imported, err
+	return p, imported, nil
 }
 
-func (p preferences) save() error {
+func (p *preferences) save() error {
+	if p.path == "" {
+		return errors.New("desktop settings unavailable")
+	}
+	// Leave the original untouched until the user explicitly saves settings.
+	if p.broken != nil {
+		f, err := os.CreateTemp(filepath.Dir(p.path), filepath.Base(p.path)+".broken-*")
+		if err != nil {
+			return err
+		}
+		_, err = f.Write(p.broken)
+		if err := errors.Join(err, f.Sync(), f.Close()); err != nil {
+			_ = os.Remove(f.Name())
+			return err
+		}
+		p.broken = nil
+	}
 	data, err := json.Marshal(p)
 	if err != nil {
 		return err
