@@ -15,13 +15,15 @@
 
 ## 桌面使用
 
-GUI 点击 **Connect**。CLI 运行 `hust-connect`（Windows 使用 `hust-connect.exe`），用 `--help` 查看参数。默认网关为 `vpn1.hust.edu.cn:443`。浏览器登录使用 Chrome 或 Chromium。Linux GUI 优先使用 Wayland，可用 `FYNE_PLATFORM=x11 ./hust-connect-gui` 指定 X11。
+GUI 点击橙色开关连接，再次点击可取消或断开。左下角查看日志，右下角设置登录方式和外观。点击状态下方的提示可查看错误详情或复制手动代理地址。
+
+CLI 运行 `hust-connect`（Windows 使用 `hust-connect.exe`），用 `--help` 查看参数。默认网关为 `vpn1.hust.edu.cn:443`。浏览器登录使用 Chrome 或 Chromium。Linux GUI 优先使用 Wayland，可用 `FYNE_PLATFORM=x11 ./hust-connect-gui` 指定 X11。桌面版统一使用系统边框和标题栏。
 
 使用 `--login=qr` 时，用企业微信扫描终端中的二维码。窗口过小、无法获取尺寸或标准错误被重定向时，CLI 会给出临时 PNG 路径，并在扫码等待结束后删除文件。如果方块字符显示异常或扫码困难，可设置 `TERM=dumb` 强制使用 PNG。
 
-- **Manual proxy**（默认）使用 HTTP `127.0.0.1:1081` 或 SOCKS5 `127.0.0.1:1080`。CLI 监听非回环地址需加 `--allow-lan`。两种代理均无身份验证，请只向可信设备开放。
-- **System proxy** 在 Settings 中切换，CLI 使用 `--mode system-proxy`。断开时恢复原设置，异常退出后可运行 `hust-connect --recover-system-proxy`。Linux 支持 KDE Plasma 6 和 GNOME，macOS 修改设置时需要系统授权。
-- **TUN** 目前仅支持 Linux IPv4。需要 `/dev/net/tun`、iproute2、polkit（含桌面授权代理）和已启用 `127.0.0.53` stub 的 systemd-resolved。安装发布包中的 helper 后，在 Settings 选择 **TUN**，或运行 `hust-connect --mode tun`。
+- **手动代理**（默认）使用 HTTP `127.0.0.1:1081` 或 SOCKS5 `127.0.0.1:1080`。CLI 监听非回环地址需加 `--allow-lan`。两种代理均无身份验证，请只向可信设备开放。
+- **系统代理** 在断开后点击「网络模式」切换，CLI 使用 `--mode system-proxy`。断开时恢复原设置，异常退出后可运行 `hust-connect --recover-system-proxy`。Linux 支持 KDE Plasma 6 和 GNOME，macOS 修改设置时需要系统授权。
+- **TUN** 目前仅支持 Linux IPv4。需要 `/dev/net/tun`、iproute2、polkit（含桌面授权代理）和已启用 `127.0.0.53` stub 的 systemd-resolved。安装发布包中的 helper 后，在「网络模式」选择 **TUN**，或运行 `hust-connect --mode tun`。
 
 ```sh
 sudo install -D -o root -g root -m 0755 hust-connect-tun /usr/libexec/hust-connect-tun
@@ -65,7 +67,7 @@ adb -d install -r android/app/build/outputs/apk/debug/app-debug.apk
 
 ## 离线端到端测试
 
-Linux amd64 可用 `./scripts/test-e2e.sh /absolute/path/to/hust-connect` 验证已解包的 CLI。运行依赖、断网隔离、系统代理及 QEMU TUN 测试见 [E2E 说明](e2e.md)。
+Linux amd64 可用 `./scripts/test-e2e.sh /absolute/path/to/hust-connect` 验证已解包的 CLI。
 
 ## 来源与许可
 

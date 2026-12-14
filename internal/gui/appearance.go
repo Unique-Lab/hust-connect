@@ -5,7 +5,7 @@
 package gui
 
 import (
-	_ "embed"
+	"embed"
 	"fmt"
 	"image/color"
 	"strings"
@@ -18,236 +18,265 @@ import (
 )
 
 const (
-	desktopStatusSize fyne.ThemeSizeName  = "hustStatus"
-	desktopDetailSize fyne.ThemeSizeName  = "hustDetail"
-	desktopLogSize    fyne.ThemeSizeName  = "hustLog"
-	desktopIdle       fyne.ThemeColorName = "hustIdle"
-	desktopStage      fyne.ThemeColorName = "hustStage"
-	desktopBorder     fyne.ThemeColorName = "hustBorder"
+	appearanceKey                             = "appearance"
+	homeWidth, homeHeight                     = 352, 375
+	desktopStatusSize     fyne.ThemeSizeName  = "hustStatus"
+	desktopTitleSize      fyne.ThemeSizeName  = "hustTitle"
+	desktopLogSize        fyne.ThemeSizeName  = "hustLog"
+	desktopStage          fyne.ThemeColorName = "hustStage"
+	shellTop              fyne.ThemeColorName = "hustTop"
+)
+
+//go:embed fonts/*.ttf icons/*.svg icons/app.png skin/*.png skin/*.svg
+var assets embed.FS
+
+func resource(path string) fyne.Resource {
+	data, err := assets.ReadFile(path)
+	if err != nil {
+		panic(err)
+	}
+	return fyne.NewStaticResource(path, data)
+}
+
+var (
+	appIcon = resource("icons/app.png")
+	regular = resource("fonts/Connect-Regular.ttf")
+	bold    = resource("fonts/Connect-Semibold.ttf")
 )
 
 type desktopTheme struct {
 	fyne.Theme
+	appearance string
+}
+
+func (t desktopTheme) Font(style fyne.TextStyle) fyne.Resource {
+	if style.Monospace || style.Italic {
+		return t.Theme.Font(style)
+	}
+	if style.Bold {
+		return bold
+	}
+	return regular
+}
+
+func (t desktopTheme) variant(v fyne.ThemeVariant) fyne.ThemeVariant {
+	switch t.appearance {
+	case "dark":
+		return theme.VariantDark
+	case "light":
+		return theme.VariantLight
+	}
+	return v
+}
+
+func rgb(n uint32) color.NRGBA {
+	return color.NRGBA{R: uint8(n >> 16), G: uint8(n >> 8), B: uint8(n), A: 255}
 }
 
 func (t desktopTheme) Color(name fyne.ThemeColorName, v fyne.ThemeVariant) color.Color {
-	var dark, light uint32
+	v = t.variant(v)
+	var light, dark uint32
 	switch name {
-	case theme.ColorNameBackground, theme.ColorNameOverlayBackground:
-		dark, light = 0x191b20, 0xfafafb
-	case theme.ColorNameForeground:
-		dark, light = 0xe6e8ec, 0x24272c
-	case theme.ColorNameDisabled, theme.ColorNamePlaceHolder:
-		dark, light = 0x8c929e, 0x737985
-	case theme.ColorNameSeparator, theme.ColorNameInputBorder:
-		dark, light = 0x30333a, 0xdfe2e7
-	case theme.ColorNamePrimary:
-		dark, light = 0x347ce1, 0x347ce1
+	case shellTop:
+		light, dark = 0xfaf8f0, 0x3e4144
+	case theme.ColorNameBackground:
+		light, dark = 0xe6e3d9, 0x2c2f32
+	case theme.ColorNameOverlayBackground:
+		light, dark = 0xf5f4ed, 0x363839
+	case theme.ColorNameForeground, theme.ColorNamePrimary:
+		light, dark = 0x252624, 0xf2f1e9
 	case theme.ColorNameForegroundOnPrimary:
-		dark, light = 0xffffff, 0xffffff
-	case theme.ColorNameSuccess:
-		dark, light = 0x48b69b, 0x23836b
+		light, dark = 0xf5f4ed, 0x292b2d
+	case theme.ColorNameDisabled, theme.ColorNamePlaceHolder:
+		light, dark = 0x63625b, 0xb0b1af
+	case theme.ColorNameSeparator, theme.ColorNameInputBorder:
+		light, dark = 0xceccc2, 0x1b1c1c
 	case theme.ColorNameButton, theme.ColorNameDisabledButton:
-		dark, light = 0x30343a, 0xe6e8eb
-	case theme.ColorNameInputBackground:
-		dark, light = 0x24262c, 0xebedf0
-	case desktopIdle:
-		dark, light = 0xa3aab8, 0x697586
-	case desktopStage:
-		dark, light = 0x101216, 0xe9ebef
-	case desktopBorder:
-		dark, light = 0x363940, 0xd6d9df
-	case theme.ColorNameHover:
-		if v == theme.VariantLight {
-			return color.NRGBA{A: 14}
-		}
-		return color.NRGBA{R: 255, G: 255, B: 255, A: 16}
+		light, dark = 0xe7e4db, 0x2b2d30
+	case theme.ColorNameInputBackground, desktopStage:
+		light, dark = 0xebe9df, 0x222425
+	case theme.ColorNameError:
+		light, dark = 0xa43818, 0xff9977
 	default:
 		return t.Theme.Color(name, v)
 	}
 	if v == theme.VariantLight {
-		dark = light
+		return rgb(light)
 	}
-	return color.NRGBA{R: uint8(dark >> 16), G: uint8(dark >> 8), B: uint8(dark), A: 255}
+	return rgb(dark)
 }
 
 func (t desktopTheme) Size(name fyne.ThemeSizeName) float32 {
 	switch name {
 	case desktopStatusSize:
-		return 23
-	case desktopDetailSize:
-		return 12
+		return 24
+	case desktopTitleSize:
+		return 16
 	case desktopLogSize:
 		return 11
 	case theme.SizeNameText:
 		return 13
+	case theme.SizeNameInlineIcon:
+		return 18
 	case theme.SizeNameButtonRadius:
-		return 9
-	case theme.SizeNameInputRadius:
-		return 6
-	default:
-		return t.Theme.Size(name)
-	}
-}
-
-type powerTheme struct{ fyne.Theme }
-
-func (t powerTheme) Size(name fyne.ThemeSizeName) float32 {
-	switch name {
-	case theme.SizeNameButtonRadius:
-		return 58
-	case theme.SizeNameInnerPadding:
+		return 10
+	case theme.SizeNamePopupRadius:
+		return 18
+	case theme.SizeNameModalBlurRadius:
 		return 0
-	default:
-		return t.Theme.Size(name)
 	}
+	return t.Theme.Size(name)
 }
 
-type powerButton struct {
+type glyph string
+
+func (g glyph) Name() string { return fmt.Sprintf("%s-%x.svg", string(g), theme.ForegroundColor()) }
+func (g glyph) Content() []byte {
+	r, green, b, _ := theme.ForegroundColor().RGBA()
+	return []byte(strings.ReplaceAll(string(resource("icons/"+string(g)+".svg").Content()), "#000000", fmt.Sprintf("#%02x%02x%02x", r>>8, green>>8, b>>8)))
+}
+
+// Fyne normally paints opaque backgrounds even on low-importance buttons
+// when hovered. These hit targets sit over the switch and mode artwork.
+type overlayTheme struct {
+	fyne.Theme
+	radius float32
+}
+
+func (t overlayTheme) Size(n fyne.ThemeSizeName) float32 {
+	if n == theme.SizeNameButtonRadius {
+		return t.radius
+	}
+	return t.Theme.Size(n)
+}
+
+func (t overlayTheme) Color(n fyne.ThemeColorName, v fyne.ThemeVariant) color.Color {
+	switch n {
+	case theme.ColorNameButton, theme.ColorNameDisabledButton:
+		return color.Transparent
+	case theme.ColorNameHover:
+		return color.NRGBA{R: 255, G: 255, B: 255, A: 8}
+	case theme.ColorNameFocus:
+		return color.NRGBA{R: 255, G: 135, B: 64, A: 60}
+	}
+	return t.Theme.Color(n, v)
+}
+
+type iconButton struct {
 	widget.Button
 	label string
 }
 
-func (b *powerButton) AccessibilityLabel() string { return b.label }
+func (b *iconButton) AccessibilityLabel() string { return b.label }
 
-//go:embed fonts/campus-caption.otf
-var campusCaption []byte
-
-var subtitleFont = fyne.NewStaticResource("campus-caption.otf", campusCaption)
-
-type footerTheme struct{ fyne.Theme }
-
-func (t footerTheme) Size(name fyne.ThemeSizeName) float32 {
-	switch name {
-	case theme.SizeNameText:
-		return 12
-	case theme.SizeNameInlineIcon:
-		return 15
-	case theme.SizeNameButtonRadius:
-		return 5
-	case theme.SizeNameInnerPadding:
-		return 2
-	default:
-		return t.Theme.Size(name)
+func control(name, label string, tap func()) *iconButton {
+	b := &iconButton{Button: widget.Button{OnTapped: tap, Importance: widget.LowImportance}, label: label}
+	if name != "" {
+		b.Icon = glyph(name)
 	}
+	b.ExtendBaseWidget(b)
+	return b
 }
 
-func (t footerTheme) Color(name fyne.ThemeColorName, variant fyne.ThemeVariant) color.Color {
-	if name == theme.ColorNameForeground {
-		name = theme.ColorNamePlaceHolder
+// All positions are logical pixels. Fyne scales the artwork and renders live
+// text and controls independently of the decorative layers.
+func place(c *fyne.Container, o fyne.CanvasObject, x, y, w, h float32) {
+	o.Move(fyne.NewPos(x, y))
+	o.Resize(fyne.NewSize(w, h))
+	c.Add(o)
+}
+
+func (ui *sessionWindow) applyAppearance() {
+	s := ui.app.Settings()
+	t := desktopTheme{Theme: theme.DefaultTheme(), appearance: ui.app.Preferences().String(appearanceKey)}
+	s.SetTheme(t)
+	ui.refreshAppearance(s)
+}
+
+func (ui *sessionWindow) refreshAppearance(s fyne.Settings) {
+	t, ok := s.Theme().(desktopTheme)
+	if !ok {
+		return
 	}
-	return t.Theme.Color(name, variant)
-}
-
-// Reuse the vector outlines and power rings from the supplied reference.
-var (
-	powerArtwork = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 140 140"><g stroke="#000000" fill="#000000"><circle cx="70" cy="70" r="66" fill-opacity=".035" stroke-opacity=".1"/><circle cx="70" cy="70" r="55" fill-opacity=".055" stroke-opacity=".25"/><circle cx="70" cy="70" r="44" fill-opacity=".07" stroke-width="1.4"/><path d="M70 44V68M52 53A25 25 0 1 0 88 53" fill="none" stroke-width="3.5" stroke-linecap="round"/></g></svg>`
-	powerIdle    = tintedSVG{"power", powerArtwork, desktopIdle}
-	powerActive  = tintedSVG{"power", powerArtwork, theme.ColorNameSuccess}
-)
-
-//go:embed icons/app.png
-var appArtwork []byte
-
-//go:embed icons/gateway.svg
-var gatewayArtwork string
-
-//go:embed icons/routing.svg
-var routingArtwork string
-
-//go:embed icons/network.svg
-var networkArtwork string
-
-//go:embed icons/session.svg
-var sessionArtwork string
-
-//go:embed icons/logs.svg
-var logsArtwork string
-
-//go:embed icons/settings.svg
-var settingsArtwork string
-
-var (
-	appIcon      = fyne.NewStaticResource("app.png", appArtwork)
-	gatewayIcon  = tintedSVG{"gateway", gatewayArtwork, theme.ColorNamePlaceHolder}
-	routingIcon  = tintedSVG{"routing", routingArtwork, theme.ColorNamePlaceHolder}
-	networkIcon  = tintedSVG{"network", networkArtwork, theme.ColorNamePlaceHolder}
-	sessionIcon  = tintedSVG{"session", sessionArtwork, theme.ColorNamePlaceHolder}
-	logsIcon     = tintedSVG{"logs", logsArtwork, theme.ColorNamePlaceHolder}
-	settingsIcon = tintedSVG{"settings", settingsArtwork, theme.ColorNamePlaceHolder}
-)
-
-// Retint only the reference's color token so the vector strokes and opacity stay intact.
-type tintedSVG struct {
-	name, source string
-	tint         fyne.ThemeColorName
-}
-
-func (r tintedSVG) ThemeColorName() fyne.ThemeColorName { return r.tint }
-func (r tintedSVG) Name() string                        { return r.name + "-" + r.hexColor() + ".svg" }
-func (r tintedSVG) Content() []byte {
-	return []byte(strings.ReplaceAll(r.source, "#000000", "#"+r.hexColor()))
-}
-
-func (r tintedSVG) hexColor() string {
-	red, green, blue, _ := theme.Color(r.tint).RGBA()
-	return fmt.Sprintf("%02x%02x%02x", red>>8, green>>8, blue>>8)
-}
-
-func mutedLabel(text string) *widget.Label {
-	label := widget.NewLabel(text)
-	label.Importance = widget.LowImportance
-	label.SizeName = desktopDetailSize
-	return label
-}
-
-func detailRow(icon fyne.Resource, name string, value *widget.Label) fyne.CanvasObject {
-	image := canvas.NewImageFromResource(icon)
-	image.FillMode = canvas.ImageFillContain
-	image.SetMinSize(fyne.NewSquareSize(16))
-	value.SizeName = desktopDetailSize
-	value.Alignment = fyne.TextAlignTrailing
-	left := container.NewHBox(container.NewCenter(image), container.NewCenter(mutedLabel(name)))
-	return container.NewBorder(nil, nil, left, container.NewCenter(value))
-}
-
-const homeWidth, homeHeight = 340, 474 // The content dimensions below the title bar.
-
-type homeLayout struct{}
-
-func (homeLayout) MinSize(objects []fyne.CanvasObject) fyne.Size {
-	return fyne.NewSize(homeWidth, homeHeight+issueHeight(objects[4]))
-}
-
-func (homeLayout) Layout(objects []fyne.CanvasObject, size fyne.Size) {
-	const inset = 20
-	issue := issueHeight(objects[4])
-	extra := fyne.Max(0, size.Height-homeHeight-issue)
-	width := fyne.Max(0, size.Width-2*inset)
-	place := func(index int, x, y, w, h float32) {
-		objects[index].Move(fyne.NewPos(x, y))
-		objects[index].Resize(fyne.NewSize(w, h))
+	v := t.variant(s.ThemeVariant())
+	skin := "ivory"
+	if v == theme.VariantDark {
+		skin = "graphite"
 	}
-	place(0, (size.Width-116)/2, 24+extra/2, 116, 116)
-	place(1, inset, 148+extra/2, width, 29)
-	place(2, inset, 179+extra/2, width, 18)
-	place(3, (size.Width-184)/2, 218+extra/2, 184, 36)
-	place(4, inset, 258+extra/2, width, issue)
-	top := 277 + extra + issue
-	place(5, inset, top, width, 1)
-	for row := range 4 {
-		place(6+row, inset, top+4+36*float32(row), width, 36)
+	if ui.skin == skin {
+		return
 	}
-	place(10, inset, top+152, width, 1)
-	logsWidth := objects[11].MinSize().Width
-	settingsWidth := objects[12].MinSize().Width
-	place(11, inset, top+158, logsWidth, 33)
-	place(12, size.Width-inset-settingsWidth, top+158, settingsWidth, 33)
+	ui.skin = skin
+	ui.shell.StartColor = t.Color(shellTop, v)
+	ui.shell.EndColor = t.Color(theme.ColorNameBackground, v)
+	ui.shell.Refresh()
+	for img, part := range ui.art {
+		img.Resource = resource("skin/" + skin + "-" + part)
+		img.Refresh()
+	}
+	if ui.logBackdrop != nil {
+		ui.logBackdrop.FillColor = t.Color(desktopStage, v)
+		ui.logBackdrop.Refresh()
+	}
+	ui.home.Refresh()
 }
 
-func issueHeight(issue fyne.CanvasObject) float32 {
-	if issue.Visible() {
-		return 82
+func (ui *sessionWindow) buildHome() {
+	size := fyne.NewSize(homeWidth, homeHeight)
+	ui.home = container.NewWithoutLayout()
+	ui.art = make(map[*canvas.Image]string)
+	part := func(name string, x, y, w, h float32) *canvas.Image {
+		img := canvas.NewImageFromResource(nil)
+		ui.art[img] = name
+		place(ui.home, img, x, y, w, h)
+		return img
 	}
-	return 0
+
+	part("screw.png", 26, 44, 17, 17)
+	part("screw.png", 309, 44, 17, 17)
+	ui.lamp = canvas.NewCircle(rgb(0x999990))
+	ui.lamp.StrokeWidth = 1
+	ui.lamp.StrokeColor = color.NRGBA{A: 100}
+	ui.status = widget.NewLabelWithStyle("", fyne.TextAlignCenter, fyne.TextStyle{Bold: true})
+	ui.status.SizeName = desktopStatusSize
+	light := container.NewGridWrap(fyne.NewSquareSize(12), ui.lamp)
+	row := container.NewHBox(container.NewCenter(light), ui.status)
+	place(ui.home, container.NewCenter(row), 48, 30, 256, 44)
+	ui.detail = widget.NewButton("", ui.showDetails)
+	ui.detail.Importance = widget.LowImportance
+	ui.session = widget.NewLabelWithStyle("", fyne.TextAlignCenter, fyne.TextStyle{})
+	ui.session.Importance = widget.LowImportance
+	place(ui.home, container.NewStack(ui.session, ui.detail), 32, 72, 288, 30)
+
+	part("track.png", 23, 118, 306, 92)
+	ui.thumb = part("thumb.png", 93, 123, 82, 80)
+	ui.power = control("", "Connect", ui.toggle)
+	place(ui.home, container.NewThemeOverride(ui.power, overlayTheme{theme.DefaultTheme(), 43}), 90, 121, 172, 86)
+
+	part("mode.png", 22, 250, 308, 58)
+	ui.mode = widget.NewLabel("")
+	network := widget.NewLabel("网络模式")
+	network.Importance = widget.LowImportance
+	left := container.NewHBox(container.NewCenter(widget.NewIcon(glyph("network"))), container.NewCenter(network))
+	right := container.NewHBox(container.NewCenter(ui.mode), container.NewCenter(widget.NewIcon(glyph("next"))))
+	ui.modeButton = control("", "网络模式", ui.showModes)
+	place(ui.home, container.NewBorder(nil, nil, left, right), 40, 252, 272, 54)
+	place(ui.home, container.NewThemeOverride(ui.modeButton, overlayTheme{theme.DefaultTheme(), 12}), 24, 252, 304, 54)
+
+	part("vents.svg", 117, 328, 118, 24)
+	part("key.png", 21, 318, 44, 44)
+	part("key.png", 287, 318, 44, 44)
+	ui.settings = control("settings", "设置", ui.showSettings)
+	place(ui.home, control("logs", "连接记录", ui.showLogs), 25, 322, 36, 36)
+	place(ui.home, ui.settings, 291, 322, 36, 36)
+
+	ui.shell = canvas.NewVerticalGradient(color.White, color.Black)
+	ui.home.Resize(size)
+	ui.window.SetPadded(false)
+	ui.window.SetContent(container.NewStack(ui.shell, container.NewCenter(container.NewGridWrap(size, ui.home))))
+	ui.window.Resize(size)
+	ui.window.SetFixedSize(true)
+	ui.window.CenterOnScreen()
+	ui.applyAppearance()
+	ui.app.Settings().AddListener(func(s fyne.Settings) { ui.dispatch(func() { ui.refreshAppearance(s) }) })
 }

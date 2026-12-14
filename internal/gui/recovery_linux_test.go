@@ -37,13 +37,13 @@ func TestWindowRechecksRecoveryOnButtonAndTray(t *testing.T) {
 		t.Fatal(err)
 	}
 	journal := filepath.Join(config, "hust-connect", "system-proxy.json")
-	for _, start := range []func(){func() { test.Tap(ui.action) }, ui.trayItem.Action} {
+	for _, start := range []func(){func() { test.Tap(ui.power) }, ui.trayItem.Action} {
 		if err := state.Save(journal, []byte("bad journal")); err != nil {
 			t.Fatal(err)
 		}
 		start()
 		waitFor(t, events, func() bool {
-			return session.State().Status == controller.Disconnected && strings.Contains(ui.issue.Text, "recover the previous")
+			return session.State().Status == controller.Disconnected && strings.Contains(ui.issue, "recover the previous")
 		})
 		if !errors.Is(session.State().Err, systemproxy.ErrRecoveryBlocked) {
 			t.Fatal(session.State().Err)
@@ -53,7 +53,7 @@ func TestWindowRechecksRecoveryOnButtonAndTray(t *testing.T) {
 		}
 		start()
 		waitFor(t, events, func() bool {
-			return session.State().Status == controller.Disconnected && strings.Contains(ui.issue.Text, "local file")
+			return session.State().Status == controller.Disconnected && strings.Contains(ui.issue, "local file")
 		})
 	}
 }

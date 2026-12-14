@@ -40,9 +40,9 @@ func TestUnresponsiveWaylandFallsBack(t *testing.T) {
 		received <- n
 	}()
 	start := time.Now()
-	frame, err := PrepareClientFrame(false)
+	err = PrepareDisplay()
 	listener.Close()
-	if <-received == 0 || err != nil || frame || os.Getenv("FYNE_PLATFORM") != "x11" || time.Since(start) >= 2500*time.Millisecond {
+	if <-received == 0 || err != nil || os.Getenv("FYNE_PLATFORM") != "x11" || time.Since(start) >= 2500*time.Millisecond {
 		t.Errorf("probe did not fall back in time: %v", err)
 	}
 }

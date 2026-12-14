@@ -168,32 +168,40 @@ func (w *guiWindow) click() {
 	if width < 300 {
 		w.t.Fatal("unexpected window dimensions")
 	}
-	w.run("/tools/xdotool", "mousemove", "--window", w.id, strconv.Itoa(width/2), strconv.Itoa(width*82/340), "click", "1", "mousemove", "0", "0")
+	w.run("/tools/xdotool", "mousemove", "--window", w.id, strconv.Itoa(width/2), strconv.Itoa(width*164/352), "click", "1", "mousemove", "0", "0")
 }
 
 func (w *guiWindow) waitColor(active bool) {
-	// In the stock themes the connected power icon is green and the
-	// disconnected action button is blue. Inspect only this private display.
+	// Inspect only this private display. The orange thumb is left when
+	// idle, centered during transitions and right when connected.
 	for {
-		pixels := []byte(w.run("/tools/import", "-window", w.id, "-depth", "8", "rgb:-"))
-		green, blue := 0, 0
+		pixels := []byte(w.run("/tools/import", "-window", w.id, "-resize", "352x375!", "-depth", "8", "rgb:-"))
+		if len(pixels) != 352*375*3 {
+			w.t.Fatalf("unexpected RGB size %d", len(pixels))
+		}
+		left, right, green := 0, 0, 0
 		for i := 0; i+2 < len(pixels); i += 3 {
 			r, g, b := int(pixels[i]), int(pixels[i+1]), int(pixels[i+2])
-			if g > r+50 && g > b+12 {
+			if g > r+50 && g > b+50 {
 				green++
 			}
-			if b > g+50 && g > r+35 {
-				blue++
+			if r > 210 && g < 165 && b < 100 {
+				x := i / 3 % 352
+				if x < 140 {
+					left++
+				}
+				if x > 212 {
+					right++
+				}
 			}
 		}
-
-		if active && green > 20 || !active && blue > 1000 && green < 20 {
+		if active && green > 20 && right > 1000 && left < 50 || !active && green < 20 && left > 1000 && right < 50 {
 			w.events.add("gui", "active", "", strconv.FormatBool(active))
 			return
 		}
 		select {
 		case <-w.ctx.Done():
-			w.t.Fatalf("unexpected GUI state: green %d blue %d", green, blue)
+			w.t.Fatalf("unexpected GUI state: left %d right %d green %d", left, right, green)
 		case <-time.After(100 * time.Millisecond):
 		}
 	}

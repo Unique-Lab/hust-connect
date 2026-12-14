@@ -8,6 +8,7 @@ import (
 	"context"
 	"crypto/x509"
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
@@ -18,9 +19,7 @@ import (
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/canvas"
-	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/driver/desktop"
-	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
 
 	"github.com/Unique-Lab/hust-connect/internal/controller"
@@ -36,8 +35,8 @@ import (
 
 const (
 	appTitle        = "HUST Connect"
-	manualMode      = "Manual proxy"
-	systemProxyMode = "System proxy"
+	manualMode      = "手动代理"
+	systemProxyMode = "系统代理"
 	tunMode         = "TUN"
 	networkModeKey  = "network-mode"
 	loginKey        = "login-mode"
@@ -53,9 +52,9 @@ type sessionController interface {
 }
 
 type sessionWindow struct {
-	app              fyne.App
-	window           fyne.Window
-	frame            *clientFrame
+	app    fyne.App
+	window fyne.Window
+
 	controller       sessionController
 	ctx              context.Context
 	dispatch         func(func())
@@ -66,26 +65,31 @@ type sessionWindow struct {
 	closeSettings    func()
 	tunnelServerName string
 
-	status      *widget.Label
-	mode        *widget.Label
-	session     *widget.Label
-	issue       *widget.Label
-	power       *powerButton
-	powerArt    *canvas.Image
-	action      *widget.Button
-	settings    *widget.Button
-	tray        *fyne.Menu
-	home        *fyne.Container
-	trayItem    *fyne.MenuItem
-	logView     *widget.Label
-	logBackdrop *canvas.Rectangle
-	logs        []string
-	last        controller.Status
-	lastHealth  controller.Health
+	status                      *widget.Label
+	mode                        *widget.Label
+	session                     *widget.Label
+	issue                       string
+	detail                      *widget.Button
+	power, settings, modeButton *iconButton
+	thumb                       *canvas.Image
+	slideAnim                   *fyne.Animation
+	target                      float32
+	lamp                        *canvas.Circle
+	shell                       *canvas.LinearGradient
+	art                         map[*canvas.Image]string
+	skin                        string
+	tray                        *fyne.Menu
+	home                        *fyne.Container
+	trayItem                    *fyne.MenuItem
+	logView                     *widget.Label
+	logBackdrop                 *canvas.Rectangle
+	logs                        []string
+	last                        controller.Status
+	lastHealth                  controller.Health
 }
 
 // Run displays the window and owns the session until the desktop app exits.
-func Run(app fyne.App, session sessionController, tunnelServerName string, selfDrawn bool) error {
+func Run(app fyne.App, session sessionController, tunnelServerName string) error {
 	ctx, cancel := context.WithCancel(context.Background())
 	root := filepath.FromSlash(app.Storage().RootURI().Path())
 	if len(root) > 1 && root[0] == filepath.Separator && filepath.VolumeName(root[1:]) != "" {
@@ -93,7 +97,7 @@ func Run(app fyne.App, session sessionController, tunnelServerName string, selfD
 	}
 	old := filepath.Join(filepath.Dir(root), "io.github.hikaede.hust-connect", "preferences.json")
 	migrated := importPreferences(app.Preferences(), old)
-	ui := newSessionWindow(ctx, app, session, fyne.Do, selfDrawn)
+	ui := newSessionWindow(ctx, app, session, fyne.Do)
 	if migrated {
 		ui.showIssue("Imported desktop settings. Check the network mode and browser in Settings before connecting.")
 	}
@@ -130,9 +134,8 @@ func stopOnExit(session sessionController) error {
 	return errors.New("System proxy cleanup failed. Check desktop proxy settings or run hust-connect --recover-system-proxy.")
 }
 
-func newSessionWindow(ctx context.Context, app fyne.App, session sessionController, dispatch func(func()), selfDrawn bool) *sessionWindow {
-	look := desktopTheme{Theme: theme.DefaultTheme()}
-	app.Settings().SetTheme(look)
+func newSessionWindow(ctx context.Context, app fyne.App, session sessionController, dispatch func(func())) *sessionWindow {
+
 	app.SetIcon(appIcon)
 	ui := &sessionWindow{app: app, controller: session, ctx: ctx}
 	ui.dispatch = func(update func()) {
@@ -142,72 +145,14 @@ func newSessionWindow(ctx context.Context, app fyne.App, session sessionControll
 			}
 		})
 	}
-	if driver, ok := app.Driver().(desktop.Driver); selfDrawn && ok {
-		ui.window = driver.CreateSplashWindow()
-		ui.window.SetTitle(appTitle)
-	} else {
-		ui.window = app.NewWindow(appTitle)
-		selfDrawn = false
-	}
-	ui.status = widget.NewLabelWithStyle("", fyne.TextAlignCenter, fyne.TextStyle{Bold: true})
-	ui.status.SizeName = desktopStatusSize
-	ui.mode = widget.NewLabel("")
-	ui.session = widget.NewLabel("")
-	ui.issue = widget.NewLabel("")
-	ui.issue.SizeName = desktopDetailSize
-	ui.issue.Importance = widget.DangerImportance
-	ui.issue.Wrapping = fyne.TextWrapWord
-	ui.issue.Alignment = fyne.TextAlignCenter
-	ui.issue.Hide()
-	ui.power = &powerButton{Button: widget.Button{OnTapped: ui.toggle, Importance: widget.LowImportance}}
-	ui.power.ExtendBaseWidget(ui.power)
-	ui.powerArt = canvas.NewImageFromResource(powerIdle)
-	ui.powerArt.FillMode = canvas.ImageFillContain
-	ui.action = widget.NewButton("Connect", ui.toggle)
-	ui.action.Importance = widget.HighImportance
-	ui.settings = widget.NewButtonWithIcon("Settings", settingsIcon, ui.showSettings)
-	logs := widget.NewButtonWithIcon("Logs", logsIcon, ui.showLogs)
-	ui.settings.Importance, logs.Importance = widget.LowImportance, widget.LowImportance
-	subtitle := canvas.NewText("华中科技大学 · Campus VPN", look.Color(theme.ColorNamePlaceHolder, app.Settings().ThemeVariant()))
-	subtitle.Alignment = fyne.TextAlignCenter
-	subtitle.TextSize = look.Size(desktopDetailSize)
-	subtitle.FontSource = subtitleFont
-	app.Settings().AddListener(func(settings fyne.Settings) {
-		ui.dispatch(func() {
-			variant := settings.ThemeVariant()
-			subtitle.Color = look.Color(theme.ColorNamePlaceHolder, variant)
-			subtitle.Refresh()
-			if ui.logBackdrop != nil {
-				ui.logBackdrop.FillColor = look.Color(desktopStage, variant)
-				ui.logBackdrop.Refresh()
-			}
-			if ui.frame != nil {
-				ui.frame.updateTheme(settings)
-			}
-		})
-	})
-	gateway, _, _ := strings.Cut(controller.DefaultGateway, ":")
-	ui.home = container.New(homeLayout{},
-		container.NewStack(container.NewThemeOverride(ui.power, powerTheme{look}), ui.powerArt),
-		container.NewCenter(ui.status), container.NewCenter(subtitle), ui.action, ui.issue,
-		widget.NewSeparator(),
-		detailRow(gatewayIcon, "Gateway", widget.NewLabel(gateway)),
-		detailRow(routingIcon, "Routing", widget.NewLabel("Campus resources")),
-		detailRow(networkIcon, "Network mode", ui.mode),
-		detailRow(sessionIcon, "Session", ui.session),
-		widget.NewSeparator(),
-		container.NewThemeOverride(logs, footerTheme{look}), container.NewThemeOverride(ui.settings, footerTheme{look}),
-	)
-	ui.window.SetPadded(false)
-	if selfDrawn {
-		ui.frame = newClientFrame(ui.home, ui.closeWindow, frameMinimizer(ui.window), app.Settings())
-		ui.window.SetContent(ui.frame.Container)
-	} else {
-		ui.window.SetContent(ui.home)
-	}
-	ui.window.Resize(ui.window.Content().MinSize())
-	ui.window.CenterOnScreen()
+	ui.window = app.NewWindow(appTitle)
+	ui.buildHome()
 	ui.window.SetCloseIntercept(ui.closeWindow)
+	ui.window.Canvas().SetOnTypedKey(func(k *fyne.KeyEvent) {
+		if k.Name == fyne.KeyEscape && ui.closeSettings != nil {
+			ui.closeSettings()
+		}
+	})
 	ui.window.Canvas().AddShortcut(&desktop.CustomShortcut{KeyName: fyne.KeyQ, Modifier: fyne.KeyModifierControl}, func(fyne.Shortcut) { ui.quit() })
 	if tray, ok := app.(desktop.App); ok {
 		ui.trayItem = fyne.NewMenuItem("Connect", ui.toggle)
@@ -248,7 +193,12 @@ func (ui *sessionWindow) watch() {
 	for {
 		changed := ui.controller.Changed()
 		ui.dispatch(ui.render)
+		var tick <-chan time.Time
+		if state := ui.controller.State(); state.Status == controller.Connected && state.EffectiveMode != controller.ModeManual && state.Mode != controller.ModeManual {
+			tick = time.After(time.Second)
+		}
 		select {
+		case <-tick:
 		case <-ui.ctx.Done():
 			return
 		case <-changed:
@@ -385,64 +335,27 @@ func (ui *sessionWindow) render() {
 	if ui.stopping {
 		state.Status = controller.Disconnecting
 	}
-	status, action, detail := "Disconnected", "Connect", "Not connected"
-	icon, emphasis := powerIdle, widget.MediumImportance
-	buttonStyle := widget.HighImportance
+	action, logStatus := "Connect", "Disconnected"
 	switch state.Status {
 	case controller.Connecting:
-		status, action, detail = "Connecting", "Cancel", "Restoring or signing in"
-		if mode == controller.ModeTUN {
-			detail = "Preparing TUN"
-		}
-		switch state.Diagnostics.Stage {
-		case "gateway":
-			detail = "Contacting gateway"
-		case "sign-in":
-			detail = "Signing in"
-		case "resources":
-			detail = "Loading resources"
-		case "probe":
-			detail = "Selecting VPN nodes"
-		case "tunnel":
-			detail = "Opening tunnel"
-		case "system-proxy":
-			detail = "Applying system proxy"
-		}
+		action, logStatus = "Cancel", "Connecting"
 	case controller.Connected:
-		status, action, detail = "Connected", "Disconnect", "Authenticated"
-		if mode == controller.ModeTUN {
-			detail = "TUN active"
-		} else if state.Mode == controller.ModeSystemProxy && mode == controller.ModeManual {
-			detail = "Manual fallback"
-		}
-		icon, emphasis, buttonStyle = powerActive, widget.SuccessImportance, widget.MediumImportance
+		action, logStatus = "Disconnect", "Connected"
 	case controller.Disconnecting:
-		status, action, detail = "Disconnecting", "Disconnecting…", "Stopping session"
-		buttonStyle = widget.MediumImportance
+		action, logStatus = "Disconnecting…", "Disconnecting"
 	}
-	if ui.recovering {
-		status = "Checking system proxy"
+	if next := networkModeLabel(mode); next != ui.mode.Text {
+		ui.mode.SetText(next)
 	}
-	ui.status.Importance = emphasis
-	ui.status.SetText(status)
-	ui.mode.SetText(networkModeLabel(mode))
-	ui.session.Importance = emphasis
-	ui.session.SetText(detail)
-	ui.powerArt.Resource = icon
-	ui.powerArt.Refresh()
 	ui.power.label = action
-	ui.action.Importance = buttonStyle
-	ui.action.SetText(action)
 	if ui.recovering || state.Status == controller.Disconnecting {
-		ui.action.Disable()
 		ui.power.Disable()
 	} else {
-		ui.action.Enable()
 		ui.power.Enable()
 	}
-	if ui.tray != nil && (ui.trayItem.Label != action || ui.trayItem.Disabled != ui.action.Disabled()) {
+	if ui.tray != nil && (ui.trayItem.Label != action || ui.trayItem.Disabled != ui.power.Disabled()) {
 		ui.trayItem.Label = action
-		ui.trayItem.Disabled = ui.action.Disabled()
+		ui.trayItem.Disabled = ui.power.Disabled()
 		ui.tray.Refresh()
 	}
 	if ui.last != state.Status {
@@ -451,7 +364,7 @@ func (ui *sessionWindow) render() {
 		if ui.closeSettings != nil {
 			ui.closeSettings()
 		}
-		ui.log(status + " (" + networkModeLabel(mode) + ")")
+		ui.log(logStatus + " (" + string(mode) + ")")
 	}
 	switch {
 	case state.Status == controller.Connected:
@@ -462,12 +375,13 @@ func (ui *sessionWindow) render() {
 		if warning == "" && ui.lastHealth.Warning() != "" {
 			ui.log("Network checks recovered")
 		}
-		ui.showIssue(strings.TrimSpace(controller.ProxyWarning(state.ProxyIssue) + " " + warning))
+		ui.setIssue(strings.TrimSpace(controller.ProxyWarning(state.ProxyIssue) + " " + warning))
 	case state.Status == controller.Disconnected && state.Err != nil:
-		ui.showIssue(connectionIssue(state.Err))
+		ui.setIssue(connectionIssue(state.Err))
 	case ui.last == controller.Connected:
-		ui.showIssue("")
+		ui.setIssue("")
 	}
+	ui.updateFace(state)
 	ui.last = state.Status
 	ui.lastHealth = state.Health
 }
@@ -570,21 +484,115 @@ func systemProxyIssue(err error) string {
 }
 
 func (ui *sessionWindow) showIssue(message string) {
-	if ui.issue.Text == message {
+	ui.setIssue(message)
+	ui.updateFace(ui.controller.State())
+}
+
+func (ui *sessionWindow) setIssue(message string) {
+	if ui.issue == message {
 		return
 	}
-	ui.issue.SetText(message)
-	if message == "" {
-		ui.issue.Hide()
-		ui.home.Refresh()
+	ui.issue = message
+	if message != "" {
+		ui.logAt(log.Warn, message)
+	}
+}
+
+func (ui *sessionWindow) slide(travel float32) {
+	if ui.target == travel {
 		return
 	}
-	ui.issue.Show()
-	ui.home.Refresh()
-	if size, min := ui.window.Canvas().Size(), ui.window.Content().MinSize(); size.Height < min.Height {
-		ui.window.Resize(fyne.NewSize(size.Width, min.Height))
+	ui.target = travel
+	if ui.slideAnim != nil {
+		ui.slideAnim.Stop()
 	}
-	ui.logAt(log.Warn, message)
+	dest := fyne.NewPos(93+travel, ui.thumb.Position().Y)
+	if !ui.app.Settings().ShowAnimations() {
+		ui.thumb.Move(dest)
+		return
+	}
+	ui.slideAnim = canvas.NewPositionAnimation(ui.thumb.Position(), dest, 180*time.Millisecond, ui.thumb.Move)
+	ui.slideAnim.Start()
+}
+
+func (ui *sessionWindow) updateFace(state controller.Snapshot) {
+	status, detail := "未连接", ""
+	lamp := uint32(0xaaa99e)
+	travel := float32(0)
+	interactive := false
+	if ui.stopping {
+		state.Status = controller.Disconnecting
+	}
+	switch state.Status {
+	case controller.Connecting:
+		status = "连接中"
+		detail = map[string]string{"gateway": "正在联系网关", "sign-in": "正在登录", "resources": "正在加载资源", "probe": "正在选择节点", "tunnel": "正在建立隧道", "system-proxy": "正在设置系统代理"}[state.Diagnostics.Stage]
+		if detail == "" {
+			detail = "正在准备连接"
+		}
+		travel, lamp = 42, 0xffb83a
+	case controller.Disconnecting:
+		status, travel, lamp = "断开中", 42, 0xffb83a
+	case controller.Connected:
+		status, travel, lamp = "已连接", 84, 0x95e161
+		elapsed := int(state.Diagnostics.Online().Seconds())
+		detail = fmt.Sprintf("%02d:%02d:%02d", elapsed/3600, elapsed/60%60, elapsed%60)
+		if ui.networkMode(state) == controller.ModeManual {
+			detail, interactive = "查看代理端口", true
+		}
+		if ui.issue != "" {
+			lamp = 0xffb83a
+			detail, interactive = "查看连接警告", true
+			if state.ProxyIssue != nil {
+				detail = "系统代理设置失败"
+			}
+		}
+	default:
+		if ui.recovering {
+			status = "检查代理中"
+		} else if ui.issue != "" {
+			status, detail, interactive, lamp = "连接失败", "查看错误详情", true, 0xff5429
+			if state.Err == nil {
+				status = "未连接"
+			}
+			switch state.Diagnostics.FailedAt {
+			case "gateway":
+				detail = "无法连接网关"
+			case "sign-in":
+				detail = "登录失败"
+			case "resources":
+				detail = "加载资源失败"
+			case "probe", "tunnel":
+				detail = "建立隧道失败"
+			case "cleanup":
+				detail = "清理未完成"
+			}
+			if errors.Is(state.Err, context.DeadlineExceeded) {
+				detail = "连接超时"
+			}
+		}
+	}
+	if ui.status.Text != status {
+		ui.status.SetText(status)
+	}
+	if ui.lamp.FillColor != rgb(lamp) {
+		ui.lamp.FillColor = rgb(lamp)
+		ui.lamp.Refresh()
+	}
+	ui.slide(travel)
+	if interactive {
+		ui.session.Hide()
+		if text := detail + "  ›"; ui.detail.Text != text {
+			ui.detail.SetText(text)
+		}
+		ui.detail.Show()
+	} else {
+		ui.detail.Hide()
+		if ui.session.Text != detail {
+			ui.session.SetText(detail)
+		}
+		ui.session.Show()
+	}
 }
 
 func (ui *sessionWindow) log(event string) { ui.logAt(log.Info, event) }
