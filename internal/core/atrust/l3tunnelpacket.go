@@ -10,12 +10,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
 	"net"
 	"strings"
 	"sync/atomic"
 	"time"
 
+	"github.com/Unique-Lab/hust-connect/internal/core/log"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
 )
 
@@ -138,7 +138,7 @@ func (d *l3PacketDropCounters) record(reason l3PacketDropReason) {
 	if now.UnixNano() < next || !d.nextLogUnix.CompareAndSwap(next, now.Add(30*time.Second).UnixNano()) {
 		return
 	}
-	log.Printf("L3 packet drops (session totals): connect_wait=%d closed=%d auth_timeout=%d auth_queue_full=%d auth_expired=%d",
+	log.Warnf("tunnel", "L3 packet drops (session totals): connect_wait=%d closed=%d auth_timeout=%d auth_queue_full=%d auth_expired=%d",
 		d.totals[l3DropConnectWait].Load(), d.totals[l3DropClosed].Load(),
 		d.totals[l3DropAuthTimeout].Load(), d.totals[l3DropAuthQueueFull].Load(), d.totals[l3DropAuthExpired].Load())
 }

@@ -31,11 +31,12 @@ type Router struct {
 	system    *net.Resolver
 	dnsFailed atomic.Bool
 
-	resolutionMu     sync.Mutex
-	resolutionTasks  sync.WaitGroup
-	resolutions      map[string]*sharedResolution
-	resolutionClosed bool
-	resolutionSweep  time.Time
+	resolutionMu           sync.Mutex
+	cacheHits, cacheMisses uint64
+	resolutionTasks        sync.WaitGroup
+	resolutions            map[string]*sharedResolution
+	resolutionClosed       bool
+	resolutionSweep        time.Time
 }
 
 type sharedResolution struct {
@@ -160,12 +161,14 @@ func (r *Router) resolveCoordinated(ctx context.Context, host string, lookup fun
 	call := r.resolutions[host]
 	if call != nil && !call.expiresAt.IsZero() {
 		if time.Now().Before(call.expiresAt) {
+			r.cacheHits++
 			r.resolutionMu.Unlock()
 			return call.ips, ctx.Err()
 		}
 		call = nil
 	}
 	if call == nil {
+		r.cacheMisses++
 		// The caller's trace survives while any waiter remains.
 		lookupCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 		call = &sharedResolution{cancel: cancel, done: make(chan struct{})}
@@ -244,4 +247,11 @@ func (r *Router) Close() {
 	clear(r.resolutions)
 	r.resolutionMu.Unlock()
 	r.resolutionTasks.Wait()
+}
+
+// Coalesced waiters do not create another lookup or consume a cached answer.
+func (r *Router) dnsStats() (hits, misses uint64) {
+	r.resolutionMu.Lock()
+	defer r.resolutionMu.Unlock()
+	return r.cacheHits, r.cacheMisses
 }

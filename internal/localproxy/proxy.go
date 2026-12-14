@@ -9,13 +9,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
 	"net"
 	"net/http"
 	"net/http/httputil"
 	"sync"
 	"time"
 
+	"github.com/Unique-Lab/hust-connect/internal/core/log"
 	socks5 "github.com/things-go/go-socks5"
 )
 
@@ -56,7 +56,9 @@ func (l *Listeners) Serve(ctx context.Context, dial DialContext) error {
 	transport.ResponseHeaderTimeout = 30 * time.Second
 	defer transport.CloseIdleConnections()
 
+	errorLog := log.New(nil, log.Warn, "proxy")
 	forward := &httputil.ReverseProxy{
+		ErrorLog:  errorLog,
 		Transport: transport,
 		Rewrite: func(req *httputil.ProxyRequest) {
 			req.Out.Host = req.Out.URL.Host
@@ -71,6 +73,7 @@ func (l *Listeners) Serve(ctx context.Context, dial DialContext) error {
 	type clientConnKey struct{}
 	var handlers sync.RWMutex
 	web := &http.Server{
+		ErrorLog: errorLog,
 		ConnContext: func(ctx context.Context, conn net.Conn) context.Context {
 			return context.WithValue(ctx, clientConnKey{}, conn)
 		},
@@ -117,8 +120,8 @@ func (l *Listeners) Serve(ctx context.Context, dial DialContext) error {
 		_ = web.Close()
 		close(closed)
 	})
-	log.Printf("SOCKS5 proxy listening on %s", l.socks.Addr())
-	log.Printf("HTTP proxy listening on %s", l.http.Addr())
+	log.Infof("proxy", "SOCKS5 proxy listening on %s", l.socks.Addr())
+	log.Infof("proxy", "HTTP proxy listening on %s", l.http.Addr())
 	results := make(chan error, 2)
 	go func() { results <- serveSOCKS(ctx, l.socks, dial) }()
 	go func() { results <- web.Serve(l.http) }()

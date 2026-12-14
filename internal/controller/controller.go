@@ -22,6 +22,7 @@ const (
 )
 
 type Snapshot struct {
+	Diagnostics   Diagnostics
 	Health        Health
 	Status        Status
 	Mode          Mode  // requested mode
@@ -40,6 +41,7 @@ type Controller struct {
 }
 
 type attempt struct {
+	terminal   Diagnostics
 	cancel     context.CancelFunc
 	done       chan struct{}
 	cleanupErr error
@@ -79,6 +81,23 @@ func (c *Controller) Start(ctx context.Context, opts Options) error {
 		opts.TUN = &config
 	}
 	return c.startMode(ctx, opts.Mode, func(ctx context.Context, publish func(Snapshot)) error {
+		notify := opts.OnDiagnostics
+		opts.OnDiagnostics = func(d Diagnostics) {
+			c.mu.Lock()
+			// Publish terminal metrics atomically with Disconnected. Running
+			// travels with the ready snapshot, never with Connecting.
+			if d.Stage == "stopped" {
+				c.active.terminal = d
+			} else if d.Stage != "running" && c.state.Status == Connecting {
+				state := c.state
+				state.Diagnostics = d
+				c.setStateLocked(state)
+			}
+			c.mu.Unlock()
+			if notify != nil {
+				notify(d)
+			}
+		}
 		return Run(ctx, opts, publish)
 	})
 }
@@ -110,17 +129,24 @@ func (c *Controller) startMode(ctx context.Context, mode Mode, run func(context.
 		defer c.mu.Unlock()
 		var proxyCleanup *proxyRestoreError
 		var tunCleanup *core.TUNCloseError
-		switch {
-		case errors.As(err, &proxyCleanup):
+		var connCleanup *ConnectionCloseError
+		// Keep all cleanup failures for Stop, without returning the original
+		// connection failure to a caller that only waited for teardown.
+		if errors.As(err, &proxyCleanup) {
 			active.cleanupErr = proxyCleanup
-		case errors.As(err, &tunCleanup):
-			active.cleanupErr = tunCleanup
-		case (ctx.Err() != nil || mode == ModeTUN) && IsOnlyCanceled(err):
+		}
+		if errors.As(err, &tunCleanup) {
+			active.cleanupErr = errors.Join(active.cleanupErr, tunCleanup)
+		}
+		if errors.As(err, &connCleanup) {
+			active.cleanupErr = errors.Join(active.cleanupErr, connCleanup)
+		}
+		if active.cleanupErr == nil && (ctx.Err() != nil || mode == ModeTUN) && IsOnlyCanceled(err) {
 			err = nil
 		}
 		cancel()
 		c.active = nil
-		c.setStateLocked(Snapshot{Status: Disconnected, Mode: mode, Err: err, CleanupErr: active.cleanupErr})
+		c.setStateLocked(Snapshot{Diagnostics: active.terminal, Status: Disconnected, Mode: mode, Err: err, CleanupErr: active.cleanupErr})
 		close(active.done)
 	}()
 	return nil
@@ -153,7 +179,8 @@ func (c *Controller) Stop(ctx context.Context) error {
 
 // IsOnlyCanceled preserves cleanup errors joined with a normal interrupt.
 func IsOnlyCanceled(err error) bool {
-	if _, cleanup := err.(*core.TUNCloseError); cleanup {
+	switch err.(type) {
+	case *core.TUNCloseError, *ConnectionCloseError, *proxyRestoreError:
 		return false
 	}
 	if err == context.Canceled {

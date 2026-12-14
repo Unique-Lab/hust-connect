@@ -10,13 +10,13 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
-	"log"
 	"net"
 	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/Unique-Lab/hust-connect/internal/core/log"
 	"gvisor.dev/gvisor/pkg/buffer"
 )
 
@@ -52,6 +52,7 @@ type DataPlane struct {
 	groups            map[string]*l3Group
 	connsMu           sync.Mutex
 	pendingBytes      atomic.Int64
+	reconnectAttempts atomic.Uint64
 	packetDrops       l3PacketDropCounters
 	connect           func(context.Context, string, *conntrackMgr) (*l3TunnelConn, error)
 	reconnectInterval time.Duration
@@ -71,16 +72,30 @@ type DataPlane struct {
 // UnavailableGroups reports L3 groups in use that have lost service.
 // A first dial is pending until it fails. A live incumbent continues to
 // serve during a node switch even when the replacement fails.
-func (t *DataPlane) UnavailableGroups() int {
+func (t *DataPlane) UnavailableGroups() int { return t.Stats().UnavailableGroups }
+
+type TransportStats struct {
+	UnavailableGroups int
+	TrackedFlows      int // L3 conntrack entries, including idle flows until expiry.
+	ReconnectAttempts uint64
+}
+
+// Stats follows publication lock order and never visits individual packets.
+func (t *DataPlane) Stats() TransportStats {
 	t.connsMu.Lock()
 	defer t.connsMu.Unlock()
-	count := 0
+	stats := TransportStats{ReconnectAttempts: t.reconnectAttempts.Load()}
 	for _, g := range t.groups {
+		if m := g.manager; m != nil {
+			m.mu.Lock()
+			stats.TrackedFlows += len(m.byKey)
+			m.mu.Unlock()
+		}
 		if g.conn != nil && !isOpenL3Conn(g.conn) || g.conn == nil && g.unavailable {
-			count++
+			stats.UnavailableGroups++
 		}
 	}
-	return count
+	return stats
 }
 
 type l3Group struct {
@@ -145,7 +160,7 @@ func (t *DataPlane) updateVIPLocked(ips []net.IP) error {
 			return fmt.Errorf("apply updated L3 virtual IP: %w", err)
 		}
 		t.vip = slices.Clone(ipv4)
-		log.Printf("Updated l3-tunnel virtual IP: %s", ipv4)
+		log.Infof("tunnel", "Updated l3-tunnel virtual IP: %s", ipv4)
 		return nil
 	}
 	// An IPv6-only notification leaves the running IPv4 address unchanged.
@@ -376,6 +391,9 @@ func (t *DataPlane) connectWithRetry(nodeGroupID string, call *l3TunnelConnectCa
 			continue
 		}
 		ctx, cancel := context.WithTimeout(t.setup.ctx, 10*time.Second)
+		if wait {
+			t.reconnectAttempts.Add(1)
+		}
 		conn, err := t.connect(ctx, addr, manager)
 		cancel()
 		if err != nil {
@@ -441,7 +459,7 @@ func (t *DataPlane) publishConn(nodeGroupID string, call *l3TunnelConnectCall, c
 		// A connection remains unpublished until the stack accepted its
 		// handshake VIP. The callback must not run under connsMu.
 		if err := t.updateVIPLocked(conn.initialVIP); err != nil {
-			log.Printf("L3 tunnel not activated: %v", err)
+			log.Warnf("tunnel", "L3 tunnel not activated: %v", err)
 			return false
 		}
 		if t.setup.ctx.Err() != nil {
@@ -477,7 +495,7 @@ func (t *DataPlane) updateConnVIP(nodeGroupID string, conn *l3TunnelConn, ips []
 	defer t.vipMu.Unlock()
 	if t.activeConn(nodeGroupID, conn) {
 		if err := t.updateVIPLocked(ips); err != nil {
-			log.Printf("L3 tunnel virtual IP update rejected: %v", err)
+			log.Warnf("tunnel", "L3 tunnel virtual IP update rejected: %v", err)
 		}
 	}
 }

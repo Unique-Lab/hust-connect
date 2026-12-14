@@ -6,11 +6,11 @@ package main
 
 import (
 	"flag"
-	"log"
 
 	"fyne.io/fyne/v2/app"
 
 	"github.com/Unique-Lab/hust-connect/internal/controller"
+	"github.com/Unique-Lab/hust-connect/internal/core/log"
 	"github.com/Unique-Lab/hust-connect/internal/gui"
 )
 
@@ -20,9 +20,9 @@ func main() {
 	flag.Parse()
 	selfDrawn, err := gui.PrepareClientFrame(*nativeFrame)
 	if err != nil {
-		log.Fatal(err)
+		log.Fatal("gui", err)
 	}
 	if err := gui.Run(app.NewWithID("io.github.uniquelab.hust-connect"), &controller.Controller{}, *tunnelServerName, selfDrawn); err != nil {
-		log.Fatal(err)
+		log.Fatal("gui", err)
 	}
 }

@@ -93,7 +93,7 @@ func TestRunTUNPacketFlows(t *testing.T) {
 	defer router.Close()
 	session, disconnect := context.WithCancelCause(ctx)
 	defer disconnect(nil)
-	connection := &Connection{lifecycle: session, router: router, tunReady: true}
+	connection := &Connection{lifecycle: session, data: dataSession{router: router, tunReady: true}}
 
 	device, os := net.Pipe()
 	defer os.Close()
@@ -294,7 +294,7 @@ func TestRunTUNPreservesDeviceErrors(t *testing.T) {
 	closeErr := errors.New("device close failed")
 	router := newRouter(nil, nil, nil, nil)
 	defer router.Close()
-	connection := &Connection{lifecycle: t.Context(), router: router, tunReady: true}
+	connection := &Connection{lifecycle: t.Context(), data: dataSession{router: router, tunReady: true}}
 	device := &failedTUNDevice{readErr: readErr, closeErr: closeErr}
 	err := connection.RunTUN(t.Context(), device, TUNOptions{
 		DNS:          netip.MustParseAddr("192.0.2.53"),
@@ -321,7 +321,7 @@ func testCampusFailure(t *testing.T, server netip.Addr) {
 	defer router.Close()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	connection := &Connection{lifecycle: ctx, router: router, tunReady: true}
+	connection := &Connection{lifecycle: ctx, data: dataSession{router: router, tunReady: true}}
 	device, appLink := net.Pipe()
 	defer appLink.Close()
 	dnsIP := netip.MustParseAddr("192.0.2.53")
@@ -583,7 +583,7 @@ func TestTUNDNSQueries(t *testing.T) {
 	}
 	first, second := server(false), server(true)
 	router.campusDNS = []gatewayDNS{{server: "first", udp: first}, {server: "second", tcp: second}}
-	connection := &Connection{lifecycle: ctx, router: router, tunReady: true}
+	connection := &Connection{lifecycle: ctx, data: dataSession{router: router, tunReady: true}}
 	device, link := net.Pipe()
 	defer link.Close()
 	dnsIP := netip.MustParseAddr("192.0.2.53")

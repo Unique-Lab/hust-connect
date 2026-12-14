@@ -61,7 +61,7 @@ func TestPolicySummaryWithoutRouteDebug(t *testing.T) {
 	stack := &capturingStack{}
 	router := newSessionRouter(stack, snapshot, nil, nil)
 	defer router.Close()
-	c := &Connection{router: router, lifecycle: t.Context()}
+	c := &Connection{data: dataSession{router: router}, lifecycle: t.Context()}
 	if _, err := c.DialContext(t.Context(), "tcp", "a.example:443"); err != nil || len(stack.routes) != 1 || stack.routes[0].AppID != "ok" {
 		t.Fatalf("valid route lost: %v %v", stack.routes, err)
 	}
@@ -79,7 +79,7 @@ func TestSharedIPUsesHostnameWhenAvailable(t *testing.T) {
 	stack := &capturingStack{}
 	router := newSessionRouter(stack, mustCompilePolicy(t, r), nil, nil)
 	defer router.Close()
-	c := &Connection{router: router, lifecycle: t.Context()}
+	c := &Connection{data: dataSession{router: router}, lifecycle: t.Context()}
 	for host, want := range map[string]string{"b.example": "b", "192.0.2.8": "a"} {
 		if _, err := c.DialContext(t.Context(), "tcp", host+":443"); err != nil || stack.routes[len(stack.routes)-1].AppID != want {
 			t.Fatalf("%s: %v %v", host, stack.routes, err)
@@ -95,7 +95,7 @@ func TestReconnectReplacesPolicyAndCapture(t *testing.T) {
 		stack := &capturingStack{}
 		router := newSessionRouter(stack, mustCompilePolicy(t, r), nil, nil)
 		defer router.Close()
-		c := &Connection{router: router, lifecycle: t.Context()}
+		c := &Connection{data: dataSession{router: router}, lifecycle: t.Context()}
 		prefixes, domains := c.TUNCapture()
 		if router.policy.generation <= previous || !slices.Equal(domains, []string{"hust.edu.cn", host, "tjmu.edu.cn"}) || !slices.Equal(prefixes, []netip.Prefix{netip.MustParsePrefix(ip + "/32")}) {
 			t.Fatalf("capture %v %v", prefixes, domains)
@@ -115,7 +115,7 @@ func TestProxyNeverRetriesDeniedPublicTCPDirect(t *testing.T) {
 	r := policyResponse(t, `{"accessModel":"L3VPN","id":"denied-tcp","addressList":[{"host":"210.42.108.232","protocol":"tcp","port":"443"}]}`)
 	router := newSessionRouter(tunTestVPN{t: t}, mustCompilePolicy(t, r), nil, nil)
 	defer router.Close()
-	c := &Connection{router: router, lifecycle: t.Context()}
+	c := &Connection{data: dataSession{router: router}, lifecycle: t.Context()}
 	if _, err := c.DialContext(t.Context(), "tcp", "210.42.108.232:443"); !errors.Is(err, atrust.ErrTCPTunnelConnectionNotAllowed) {
 		t.Fatalf("denied: %v", err)
 	}
@@ -136,7 +136,7 @@ func TestEmptyAndInvalidPolicies(t *testing.T) {
 		direct := errors.New("direct")
 		router := newSessionRouter(nil, snapshot, func(context.Context, string, string) (net.Conn, error) { return nil, direct }, nil)
 		defer router.Close()
-		c := &Connection{router: router, lifecycle: t.Context()}
+		c := &Connection{data: dataSession{router: router}, lifecycle: t.Context()}
 		if _, err := c.DialContext(t.Context(), "tcp", "192.0.2.1:443"); !errors.Is(err, direct) {
 			t.Fatalf("empty policy: %v", err)
 		}

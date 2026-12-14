@@ -8,7 +8,6 @@ package core
 import (
 	"encoding/binary"
 	"fmt"
-	stdlog "log"
 	"net/netip"
 	"slices"
 	"strconv"
@@ -109,11 +108,11 @@ func compileSessionPolicy(clientResource *atrust.ClientResource) (policySnapshot
 	case accepted == 0 && failed > 0:
 		return policySnapshot{}, &atrust.SetupError{Stage: atrust.SetupResources, Err: fmt.Errorf("no usable VPN routes after policy parse failure (%s)", counts)}
 	case failed > 0:
-		stdlog.Printf("Partial VPN policy (%s). Unmatched traffic may connect directly.", counts)
+		log.Warnf("policy", "Partial VPN policy (%s). Unmatched traffic may connect directly.", counts)
 	case accepted == 0:
-		stdlog.Printf("No VPN routes (%s). Unmatched traffic may connect directly.", counts)
+		log.Warnf("policy", "No VPN routes (%s). Unmatched traffic may connect directly.", counts)
 	default:
-		stdlog.Printf("VPN policy (%s)", counts)
+		log.Infof("policy", "VPN policy (%s)", counts)
 	}
 	return policySnapshot{
 		generation: clientResource.Generation,

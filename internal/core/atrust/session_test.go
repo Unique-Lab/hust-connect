@@ -14,6 +14,7 @@ import (
 	"net"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Unique-Lab/hust-connect/internal/core/atrust/auth"
@@ -51,6 +52,9 @@ func TestSessionRefreshPublishesAndPersists(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("next refresh did not start")
+	}
+	if c.SessionRefresh().LastSuccess.IsZero() {
+		t.Fatal("successful refresh missing timestamp")
 	}
 	if calls != 2 {
 		t.Fatalf("refresh calls = %d", calls)
@@ -431,4 +435,53 @@ func (c *Control) setSessionSID(sid string, err error) {
 	next.ticket = sessionTicket{sid, next.ticket.generation + 1}
 	next.sessionErr = err
 	c.current.Store(&next)
+}
+
+// Exercise overlapping timers without shortening production intervals.
+func TestMaintenanceAcrossRefreshCycles(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := NewControl(ControlOptions{})
+		defer c.Close()
+		c.setSessionSID("initial", nil)
+		start := time.Now()
+		c.startNodeRefresh(nodeCatalog{}, nil, 5*time.Minute)
+		attempts := 0
+		c.startSessionRefresh(func(context.Context) (auth.LoginResult, error) {
+			attempts++
+			switch attempts {
+			case 1:
+				return auth.LoginResult{}, errors.New("temporary failure")
+			case 2:
+				return auth.LoginResult{SID: "renewed"}, nil
+			default:
+				return auth.LoginResult{SID: "latest"}, nil
+			}
+		}, auth.ClientAuthData{}, nil, 30*time.Minute)
+		synctest.Wait()
+		time.Sleep(30 * time.Minute)
+		synctest.Wait()
+		if n, failed := c.RefreshStatus(); n != 0 || !failed || c.Context().Err() != nil || !c.SessionRefresh().LastSuccess.IsZero() || c.snapshot().ticket.sid != "initial" {
+			t.Fatal("transient error changed active ticket or availability")
+		}
+		time.Sleep(35 * time.Minute)
+		synctest.Wait()
+		if n, failed := c.RefreshStatus(); n != 2 || failed || c.snapshot().ticket.sid != "latest" || c.Context().Err() != nil {
+			t.Fatal("refresh did not recover")
+		}
+		if c.SessionRefresh().LastSuccess.Sub(start) != 61*time.Minute || c.LastNodeRefresh().Sub(start) != 65*time.Minute {
+			t.Fatal("incorrect refresh timestamps")
+		}
+	})
+}
+
+func TestRefreshSnapshotAfterFailure(t *testing.T) {
+	c := NewControl(ControlOptions{})
+	defer c.Close()
+	c.recordRefresh(true)
+	first := c.SessionRefresh()
+	c.recordRefresh(false)
+	next := c.SessionRefresh()
+	if !next.Failed || first.Failed || next.Count != 1 || first.LastSuccess.IsZero() || next.LastSuccess != first.LastSuccess {
+		t.Fatalf("first=%+v next=%+v", first, next)
+	}
 }

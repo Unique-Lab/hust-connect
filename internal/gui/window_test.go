@@ -72,6 +72,8 @@ func TestSessionWindow(t *testing.T) {
 	waitForAction("Connect")
 	test.Tap(ui.action)
 	waitForAction("Cancel")
+	session.publish(controller.Snapshot{Status: controller.Connecting, Diagnostics: controller.Diagnostics{Stage: "probe"}})
+	waitFor(t, events, func() bool { return ui.session.Text == "Selecting VPN nodes" })
 	test.Tap(ui.power)
 	stop()
 	waitForAction("Connect")
@@ -505,6 +507,7 @@ func TestExitCleanup(t *testing.T) {
 		{controller.ModeSystemProxy, private, "system-proxy"},
 		{controller.ModeTUN, errors.Join(context.Canceled, private), "TUN"},
 		{controller.ModeManual, nil, ""},
+		{controller.ModeManual, &controller.ConnectionCloseError{Err: private}, "Local connection"},
 		{controller.ModeTUN, context.Canceled, ""},
 	} {
 		err := stopOnExit(&exitSession{state: controller.Snapshot{Mode: tc.mode}, stopErr: tc.stop})

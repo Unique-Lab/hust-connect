@@ -20,7 +20,7 @@ import (
 	"sync"
 	"time"
 
-	"log"
+	"github.com/Unique-Lab/hust-connect/internal/core/log"
 )
 
 const (
@@ -121,7 +121,7 @@ func selectBestNodes(ctx context.Context, groups map[string]NodeGroup, incumbent
 					}
 					mu.Unlock()
 					if node != "" {
-						log.Printf("Best node in group %s: %s with quality score %d ms", id, node, score.Milliseconds())
+						log.Infof("node", "Best node in group %s: %s with quality score %d ms", id, node, score.Milliseconds())
 						break
 					}
 				}
@@ -226,6 +226,8 @@ func (c *Control) startNodeRefresh(catalog nodeCatalog, config *tls.Config, inte
 			if c.Context().Err() != nil {
 				return
 			}
+			now := time.Now()
+			c.lastNodeRefresh.Store(&now)
 			next := retainNodeSelections(catalog, previous, nodes)
 			if next.major != previous.major || !maps.Equal(next.addresses, previous.addresses) {
 				c.publishNodes(next)
@@ -246,4 +248,12 @@ func retainNodeSelections(catalog nodeCatalog, previous nodeSnapshot, probed map
 		}
 	}
 	return nodeSnapshot{major: catalog.major, addresses: next}
+}
+
+// LastNodeRefresh records a completed periodic probe, including unchanged selections.
+func (c *Control) LastNodeRefresh() time.Time {
+	if t := c.lastNodeRefresh.Load(); t != nil {
+		return *t
+	}
+	return time.Time{}
 }

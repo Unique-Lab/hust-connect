@@ -194,6 +194,7 @@ func TestCLINodeFailover(t *testing.T) {
 			} else {
 				p := l.start(t, g.addr)
 				p.failed(t)
+				p.checkStop(t, "nodes-unavailable", "probe")
 				if p.failureClass != "all-down" || l.events.count("backup", "refused") == 0 {
 					t.Fatal("expected both node probes to fail")
 				}

@@ -26,6 +26,7 @@ import (
 	"github.com/Unique-Lab/hust-connect/internal/controller"
 	"github.com/Unique-Lab/hust-connect/internal/core"
 	"github.com/Unique-Lab/hust-connect/internal/core/atrust"
+	"github.com/Unique-Lab/hust-connect/internal/core/log"
 	"github.com/Unique-Lab/hust-connect/internal/hustauth"
 	"github.com/Unique-Lab/hust-connect/internal/hustauth/caslogin"
 	"github.com/Unique-Lab/hust-connect/internal/platform"
@@ -98,7 +99,7 @@ func Run(app fyne.App, session sessionController, tunnelServerName string, selfD
 	}
 	ui.tunnelServerName = tunnelServerName
 	if tunnelServerName == "" {
-		ui.log("Tunnel TLS verification disabled")
+		ui.logAt(log.Warn, "Tunnel TLS verification disabled")
 	} else {
 		ui.log("Tunnel TLS verification required")
 	}
@@ -115,8 +116,13 @@ func Run(app fyne.App, session sessionController, tunnelServerName string, selfD
 
 // Stop retains cleanup errors after the session ends. Keep platform details private.
 func stopOnExit(session sessionController) error {
-	if err := session.Stop(context.Background()); err == nil || controller.IsOnlyCanceled(err) {
+	err := session.Stop(context.Background())
+	if err == nil || controller.IsOnlyCanceled(err) {
 		return nil
+	}
+	var closed *controller.ConnectionCloseError
+	if errors.As(err, &closed) && !errors.Is(err, controller.ErrSystemProxyRestore) {
+		return errors.New("Local connection cleanup failed.")
 	}
 	if session.State().Mode == controller.ModeTUN {
 		return errors.New("TUN cleanup failed. Check network routes and DNS settings.")
@@ -388,6 +394,20 @@ func (ui *sessionWindow) render() {
 		if mode == controller.ModeTUN {
 			detail = "Preparing TUN"
 		}
+		switch state.Diagnostics.Stage {
+		case "gateway":
+			detail = "Contacting gateway"
+		case "sign-in":
+			detail = "Signing in"
+		case "resources":
+			detail = "Loading resources"
+		case "probe":
+			detail = "Selecting VPN nodes"
+		case "tunnel":
+			detail = "Opening tunnel"
+		case "system-proxy":
+			detail = "Applying system proxy"
+		}
 	case controller.Connected:
 		status, action, detail = "Connected", "Disconnect", "Authenticated"
 		if mode == controller.ModeTUN {
@@ -455,6 +475,10 @@ func (ui *sessionWindow) render() {
 func connectionIssue(err error) string {
 	if message := systemProxyIssue(err); message != "" {
 		return message
+	}
+	var closed *controller.ConnectionCloseError
+	if errors.As(err, &closed) {
+		return "Local connection cleanup failed."
 	}
 	var closeErr *core.TUNCloseError
 	if errors.As(err, &closeErr) {
@@ -560,15 +584,17 @@ func (ui *sessionWindow) showIssue(message string) {
 	if size, min := ui.window.Canvas().Size(), ui.window.Content().MinSize(); size.Height < min.Height {
 		ui.window.Resize(fyne.NewSize(size.Width, min.Height))
 	}
-	ui.log(message)
+	ui.logAt(log.Warn, message)
 }
 
-func (ui *sessionWindow) log(event string) {
+func (ui *sessionWindow) log(event string) { ui.logAt(log.Info, event) }
+
+func (ui *sessionWindow) logAt(level log.Level, event string) {
 	if len(ui.logs) == maxLogLines {
 		copy(ui.logs, ui.logs[1:])
 		ui.logs = ui.logs[:maxLogLines-1]
 	}
-	ui.logs = append(ui.logs, time.Now().Format("15:04:05 ")+event)
+	ui.logs = append(ui.logs, log.Line(level, "gui", event))
 	if ui.logView != nil {
 		ui.logView.SetText(strings.Join(ui.logs, "\n"))
 	}

@@ -30,11 +30,8 @@ import java.io.File;
 import java.io.IOException;
 import java.net.Inet4Address;
 import java.net.InetAddress;
-import java.time.LocalTime;
-import java.time.format.DateTimeFormatter;
 import java.util.ArrayDeque;
 import java.util.LinkedHashSet;
-import java.util.Locale;
 import java.util.Objects;
 import java.util.TreeSet;
 import java.util.concurrent.ExecutorService;
@@ -52,7 +49,6 @@ public final class ConnectionService extends VpnService {
     private static final String CHANNEL = "connection";
     private static final int NOTIFICATION_ID = 1;
     private static final int LOG_LIMIT = 80;
-    private static final DateTimeFormatter LOG_TIME = DateTimeFormatter.ofPattern("HH:mm:ss", Locale.ROOT);
     private static final long[] RETRY_DELAYS_MS = {1000, 2000, 5000};
 
     private final Handler main = new Handler(Looper.getMainLooper());
@@ -234,7 +230,7 @@ public final class ConnectionService extends VpnService {
             if (prepare(this) != null) {
                 disconnect();
                 message = "VPN permission is required.";
-                logEvent(message);
+                logEvent(message, true);
                 if (!foreground) {
                     stopSelf(startId);
                 }
@@ -249,7 +245,7 @@ public final class ConnectionService extends VpnService {
                     logEvent(notificationStatus);
                 } catch (RuntimeException failure) {
                     message = "Could not start the VPN service.";
-                    logEvent(message);
+                    logEvent(message, true);
                     foreground = false;
                     stopForeground(STOP_FOREGROUND_REMOVE);
                     stopSelf(startId);
@@ -284,13 +280,17 @@ public final class ConnectionService extends VpnService {
     String connectionLog() { return String.join("\n", events); }
 
     private void logEvent(String event) {
+        logEvent(event, false);
+    }
+
+    private void logEvent(String event, boolean warning) {
         if (event.isEmpty()) {
             return;
         }
         if (events.size() == LOG_LIMIT) {
             events.removeFirst();
         }
-        events.addLast(LocalTime.now().format(LOG_TIME) + "  " + event);
+        events.addLast(Mobile.formatLog(event, warning));
     }
 
     private static String connectionError(String errorCode) {
@@ -354,7 +354,7 @@ public final class ConnectionService extends VpnService {
         message = "";
         worker.execute(() -> {
             if (!client.clearSession()) {
-                finishAction("Could not clear the saved session.");
+                finishAction("Could not clear the saved session.", true);
                 return;
             }
             main.post(() -> {
@@ -367,7 +367,7 @@ public final class ConnectionService extends VpnService {
                     if (!destroyed) {
                         worker.execute(() -> {
                             cookies.flush();
-                            finishAction("Saved session cleared.");
+                            finishAction("Saved session cleared.", false);
                         });
                     }
                 });
@@ -398,12 +398,12 @@ public final class ConnectionService extends VpnService {
         }
     }
 
-    private void finishAction(String result) {
+    private void finishAction(String result, boolean warning) {
         main.post(() -> {
             if (!destroyed) {
                 if (result != null) {
                     message = result;
-                    logEvent(result);
+                    logEvent(result, warning);
                 }
                 busy = false;
                 wake();
@@ -421,7 +421,7 @@ public final class ConnectionService extends VpnService {
                 if (attemptID == 0) {
                     wanted = false;
                     message = "Could not start the VPN.";
-                    logEvent(message);
+                    logEvent(message, true);
                 } else {
                     startedAttemptID = attemptID;
                     message = "";
@@ -445,7 +445,7 @@ public final class ConnectionService extends VpnService {
                             if (!destroyed) {
                                 if (!stopped && owner == generation) {
                                     message = "Connection cleanup did not finish cleanly.";
-                                    logEvent(message);
+                                    logEvent(message, true);
                                 }
                                 busy = false;
                                 wake();
@@ -506,7 +506,7 @@ public final class ConnectionService extends VpnService {
             String state = view.status();
             if (state.equals("disconnected") && !busy) {
                 logEvent("Disconnected");
-                logEvent(view.error());
+                logEvent(view.error(), true);
                 foreground = false;
                 unwatchNetwork();
                 stopForeground(STOP_FOREGROUND_REMOVE);
@@ -552,7 +552,7 @@ public final class ConnectionService extends VpnService {
             if (!destroyed) {
                 disconnect();
                 message = "VPN permission was revoked.";
-                logEvent(message);
+                logEvent(message, true);
             }
         });
     }

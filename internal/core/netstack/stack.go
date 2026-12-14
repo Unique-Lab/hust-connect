@@ -8,10 +8,10 @@ package netstack
 import (
 	"errors"
 	"io"
-	"log"
 	"net"
 	"sync"
 
+	"github.com/Unique-Lab/hust-connect/internal/core/log"
 	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
@@ -56,7 +56,7 @@ func (ep *Endpoint) MTU() uint32 {
 }
 
 func (ep *Endpoint) SetMTU(mtu uint32) {
-	log.Printf("don't support change MTU from %d to %d", MTU, mtu)
+	log.Warnf("netstack", "don't support change MTU from %d to %d", MTU, mtu)
 }
 
 func (ep *Endpoint) MaxHeaderLength() uint16 {
@@ -98,13 +98,13 @@ func (ep *Endpoint) WritePackets(list stack.PacketBufferList) (int, tcpip.Error)
 	for i, packetBuffer := range list.AsSlice() {
 		if err := writePacket(packetBuffer, ep.l3Conn.Write); err != nil {
 			if ep.ignoreWriteError != nil && ep.ignoreWriteError(err) {
-				log.Printf("%v", err)
+				log.Warnf("netstack", "%v", err)
 				continue
 			}
 			if errors.Is(err, net.ErrClosed) {
 				return i, &tcpip.ErrClosedForSend{}
 			}
-			log.Printf("L3 link write failed: %v", err)
+			log.Errorf("netstack", "L3 link write failed: %v", err)
 			return i, &tcpip.ErrAborted{}
 		}
 	}

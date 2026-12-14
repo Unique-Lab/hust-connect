@@ -13,6 +13,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -29,6 +30,7 @@ func TestCLIPortConflict(t *testing.T) {
 	defer held.Close()
 	p := l.start(t, gateway.Addr().String())
 	p.failed(t)
+	p.checkStop(t, "listen-failed", "listen")
 	if !p.conflict {
 		t.Fatal("missing port conflict")
 	}
@@ -73,6 +75,12 @@ func TestCLIProxyCampus(t *testing.T) {
 	p := s.connect(t)
 	s.fetch(t, "/e01", 200)
 	s.stop(t, p)
+	p.checkStop(t, "stopped", "none")
+	for _, private := range []string{l.sid, l.state, s.g.addr, s.n.Addr, "portal.campus.test"} {
+		if strings.Contains(string(p.diag), private) {
+			t.Fatal("private data in diagnostics")
+		}
+	}
 	if l.events.count("node", "tcp") != 1 || l.events.count("service", "hit") != 1 || l.dns.count("portal.campus.test") != 0 {
 		t.Fatal("expected one static campus tunnel without DNS")
 	}
@@ -170,5 +178,14 @@ func (s *scenario) stop(t *testing.T, p *process) {
 	}
 	if s.events.count("node", "node_error") != 0 {
 		t.Fatal("unexpected node protocol error")
+	}
+}
+
+// Inspect only after await so stdout is complete.
+func (p *process) checkStop(t *testing.T, reason, stage string) {
+	t.Helper()
+	report := string(p.diag)
+	if strings.Count(report, "stage=stopped ") != 1 || !strings.Contains(report, "stage=stopped reason="+reason+" online_ms=") || !strings.Contains(report, " failed_at="+stage+"\n") {
+		t.Fatalf("expected terminal diagnostic reason=%s failed_at=%s", reason, stage)
 	}
 }

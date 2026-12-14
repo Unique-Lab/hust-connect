@@ -36,6 +36,10 @@ const (
 )
 
 type Options struct {
+	// OnDiagnostics receives synchronous stage changes. Return promptly and
+	// do not wait for Stop here. Only publish signals readiness.
+	OnDiagnostics    func(Diagnostics)
+	progress         *progress
 	Mode             Mode
 	Gateway          string
 	TunnelServerName string
@@ -70,6 +74,13 @@ var (
 	ErrSystemProxyRestore = errors.New("could not restore the system proxy")
 )
 
+// ConnectionCloseError distinguishes a failed shutdown from the error that
+// caused the session to stop, even when both wrap context.Canceled.
+type ConnectionCloseError struct{ Err error }
+
+func (e *ConnectionCloseError) Error() string { return "close connection: " + e.Err.Error() }
+func (e *ConnectionCloseError) Unwrap() error { return e.Err }
+
 type proxyRestoreError struct{ err error }
 
 func (e *proxyRestoreError) Error() string   { return "restore system proxy: " + e.err.Error() }
@@ -97,7 +108,22 @@ func checkDesktopProxy(ctx context.Context, opts Options, recoverProxy func(cont
 
 // Run publishes the connected snapshot once on readiness, then whenever
 // health changes. Calls to publish are serialized and finish before Run returns.
-func Run(ctx context.Context, opts Options, publish func(Snapshot)) error {
+func Run(ctx context.Context, opts Options, publish func(Snapshot)) (result error) {
+	p := &progress{notify: opts.OnDiagnostics}
+	opts.progress = p
+	defer func() { p.finish(result) }()
+	if err := p.advance(ctx, "prepare"); err != nil {
+		return err
+	}
+	ready := publish
+	publish = func(s Snapshot) {
+		p.view.Metrics = s.Health.HealthSnapshot
+		if p.advance(ctx, "running") != nil {
+			return
+		}
+		s.Diagnostics = p.view
+		ready(s)
+	}
 	warning, err := checkDesktopProxy(ctx, opts, systemproxy.RecoverOnStartup)
 	if err != nil {
 		return err
@@ -131,64 +157,25 @@ func runProxySession(ctx context.Context, opts Options, warning error, publish f
 	prepare func(context.Context) (proxyTransaction, error),
 	connect func(context.Context, core.Options) (proxyConnection, error),
 ) (runErr error) {
-	status := Snapshot{Status: Connected, Mode: opts.Mode, EffectiveMode: ModeManual, ProxyIssue: warning}
-	var proxy proxyTransaction
-	var endpoint netip.AddrPort
-	if opts.Mode == ModeSystemProxy {
-		if _, err := systemproxy.ValidateEndpoint(opts.SOCKSAddr); err != nil {
-			return err
-		}
-		var err error
-		endpoint, err = systemproxy.ValidateEndpoint(opts.HTTPAddr)
-		if err != nil {
-			return err
-		}
-		proxy, err = prepare(ctx)
-		if err != nil {
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			status.ProxyIssue = fmt.Errorf("%w: %w", ErrSystemProxyPrepare, err)
-			if errors.Is(err, systemproxy.ErrRecoveryBlocked) {
-				return status.ProxyIssue
-			}
-			proxy = nil
-		}
-	} else if opts.Mode != "" && opts.Mode != ModeManual {
-		return fmt.Errorf("unsupported connection mode: %q", opts.Mode)
+	s := proxySession{status: Snapshot{Status: Connected, Mode: opts.Mode, EffectiveMode: ModeManual, ProxyIssue: warning}}
+	if err := s.prepare(ctx, opts, prepare); err != nil {
+		return err
 	}
-	// Stop can cancel login. After login the endpoints must remain available
-	// until the system proxy is restored, including on partial setup failure.
+	// Stop can cancel login, but a live proxy must outlast system rollback.
 	lifetime, cancelLifetime := context.WithCancel(context.WithoutCancel(ctx))
-	var workers sync.WaitGroup
-	var serveErr error
-	var listeners *localproxy.Listeners
-	var conn proxyConnection
-	defer func() {
-		if proxy != nil {
-			if err := proxy.Close(); err != nil {
-				runErr = errors.Join(runErr, &proxyRestoreError{err})
-			}
-		}
-		cancelLifetime()
-		workers.Wait()
-		if serveErr != nil {
-			runErr = errors.Join(runErr, serveErr)
-		}
-		if conn != nil {
-			conn.Close()
-		}
-		if listeners != nil {
-			listeners.Close()
-		}
-	}()
-
+	defer func() { runErr = s.close(cancelLifetime, runErr) }()
 	connection, err := connectionOptions(ctx, opts)
 	if err != nil {
 		return err
 	}
-	listeners, err = localproxy.Listen(opts.SOCKSAddr, opts.HTTPAddr)
+	if err := opts.progress.advance(ctx, "listen"); err != nil {
+		return err
+	}
+	s.listeners, err = localproxy.Listen(opts.SOCKSAddr, opts.HTTPAddr)
 	if err != nil {
+		return err
+	}
+	if err := opts.progress.advance(ctx, "gateway"); err != nil {
 		return err
 	}
 	stopLogin := context.AfterFunc(ctx, cancelLifetime)
@@ -197,35 +184,107 @@ func runProxySession(ctx context.Context, opts Options, warning error, publish f
 	if err != nil {
 		return fmt.Errorf("connect to aTrust gateway: %w", err)
 	}
-	conn = connected
-	if err := conn.Err(); err != nil {
+	s.conn = connected
+	if err := s.conn.Err(); err != nil {
 		return err
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if opts.progress != nil {
+		defer func() { opts.progress.view.Metrics = s.conn.Health() }()
+	}
+	if s.proxy != nil {
+		if err := opts.progress.advance(ctx, "system-proxy"); err != nil {
+			return err
+		}
+	}
+	return s.serve(ctx, lifetime, publish)
+}
 
+// proxySession owns every successfully acquired resource until close.
+// Only the serving worker writes serveErr. Read it after workers.Wait.
+type proxySession struct {
+	status    Snapshot
+	proxy     proxyTransaction
+	endpoint  netip.AddrPort
+	listeners *localproxy.Listeners
+	conn      proxyConnection
+	workers   sync.WaitGroup
+	serveErr  error
+}
+
+func (s *proxySession) prepare(ctx context.Context, opts Options, prepare func(context.Context) (proxyTransaction, error)) error {
+	if opts.Mode == ModeSystemProxy {
+		if _, err := systemproxy.ValidateEndpoint(opts.SOCKSAddr); err != nil {
+			return err
+		}
+		var err error
+		s.endpoint, err = systemproxy.ValidateEndpoint(opts.HTTPAddr)
+		if err != nil {
+			return err
+		}
+		s.proxy, err = prepare(ctx)
+		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			s.status.ProxyIssue = fmt.Errorf("%w: %w", ErrSystemProxyPrepare, err)
+			if errors.Is(err, systemproxy.ErrRecoveryBlocked) {
+				return s.status.ProxyIssue
+			}
+			s.proxy = nil
+		}
+	} else if opts.Mode != "" && opts.Mode != ModeManual {
+		return fmt.Errorf("unsupported connection mode: %q", opts.Mode)
+	}
+	return nil
+}
+
+func (s *proxySession) serve(ctx, lifetime context.Context, publish func(Snapshot)) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	workers.Go(func() { serveErr = listeners.Serve(lifetime, conn.DialContext); cancel() })
-	workers.Go(func() {
+	s.workers.Go(func() { s.serveErr = s.listeners.Serve(lifetime, s.conn.DialContext); cancel() })
+	s.workers.Go(func() {
 		select {
-		case <-conn.Done():
+		case <-s.conn.Done():
 			cancel()
 		case <-ctx.Done():
 		}
 	})
-	if proxy != nil {
-		proxy = status.applyProxy(ctx, proxy, endpoint)
-		if err := conn.Err(); err != nil {
+	if s.proxy != nil {
+		s.proxy = s.status.applyProxy(ctx, s.proxy, s.endpoint)
+		if err := s.conn.Err(); err != nil {
 			return err
 		}
 	}
 	if ctx.Err() == nil {
-		publish(status)
-		status.observeProxy(ctx, conn, proxy, publish)
+		publish(s.status)
+		s.status.observeProxy(ctx, s.conn, s.proxy, publish)
 	}
-	return conn.Err()
+	return s.conn.Err()
+}
+
+func (s *proxySession) close(cancelLifetime context.CancelFunc, err error) error {
+	if s.proxy != nil {
+		if restore := s.proxy.Close(); restore != nil {
+			err = errors.Join(err, &proxyRestoreError{restore})
+		}
+	}
+	cancelLifetime()
+	s.workers.Wait()
+	if s.serveErr != nil {
+		err = errors.Join(err, s.serveErr)
+	}
+	if s.conn != nil {
+		if closeErr := s.conn.Close(); closeErr != nil {
+			err = errors.Join(err, &ConnectionCloseError{Err: closeErr})
+		}
+	}
+	if s.listeners != nil {
+		s.listeners.Close()
+	}
+	return err
 }
 
 // Keep ownership after a failed rollback so shutdown can retry while
@@ -254,6 +313,7 @@ func connectionOptions(ctx context.Context, opts Options) (core.Options, error) 
 		return core.Options{}, fmt.Errorf("load session state: %w", err)
 	}
 	return core.Options{
+		OnStage:          func(stage atrust.SetupStage) error { return opts.progress.advance(ctx, string(stage)) },
 		Gateway:          opts.Gateway,
 		RootCAs:          opts.RootCAs,
 		TunnelServerName: opts.TunnelServerName,
@@ -299,6 +359,9 @@ func runTUN(ctx context.Context, opts Options, warning error, publish func(Snaps
 	}
 	connection.UnderlayDialer = config.UnderlayDialer
 	connection.PublicDNS = config.PublicDNS
+	if err := opts.progress.advance(ctx, "gateway"); err != nil {
+		return err
+	}
 	conn, err := core.Connect(ctx, connection)
 	if err != nil {
 		if ctx.Err() != nil && IsOnlyCanceled(err) {
@@ -307,6 +370,12 @@ func runTUN(ctx context.Context, opts Options, warning error, publish func(Snaps
 		return fmt.Errorf("connect to aTrust gateway: %w", err)
 	}
 	defer conn.Close()
+	if opts.progress != nil {
+		defer func() { opts.progress.view.Metrics = conn.Health() }()
+	}
+	if err := opts.progress.advance(ctx, "tun"); err != nil {
+		return err
+	}
 	prefixes, domains := conn.TUNCapture()
 	if opts.TUN != nil {
 		device, network, err := config.Open(ctx, prefixes)

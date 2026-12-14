@@ -226,8 +226,25 @@ func TestRunWithSavedSession(t *testing.T) {
 		t.Fatal("CLI did not exit after SIGINT")
 	}
 	report := summary.String()
+	for _, line := range strings.Split(strings.TrimSpace(report), "\n") {
+		if line == "PASS" {
+			continue
+		}
+		stamp, _, ok := strings.Cut(strings.TrimPrefix(line, "INFO "), " [diagnostics] ")
+		if _, err := time.Parse("2006-01-02T15:04:05.000Z", stamp); err != nil || !ok || !strings.HasPrefix(line, "INFO ") {
+			t.Fatalf("inconsistent diagnostic format: %q", line)
+		}
+	}
 	if !strings.Contains(report, "verify_node=true") || strings.Count(report, "ready=manual proxy=ok") != 1 || !strings.Contains(report, "result=") {
 		t.Fatalf("missing diagnostics: %q", report)
+	}
+	remaining := report
+	for _, field := range []string{"stage=prepare", "stage=listen", "stage=gateway", "stage=sign-in", "stage=resources", "stage=probe", "stage=tunnel", "stage=running", "stage=stopped", "reason=stopped", "online_ms=", "tracked_flows=", "dns_cache_hits="} {
+		_, rest, ok := strings.Cut(remaining, field)
+		if !ok {
+			t.Fatalf("missing or unordered %s: %s", field, report)
+		}
+		remaining = rest
 	}
 	for _, private := range []string{savedSID, gatewayHost, "test-user", "campus.test", "192.0.2.10", dir, proxyAddr} {
 		if strings.Contains(report, private) {
