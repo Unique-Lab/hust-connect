@@ -126,7 +126,7 @@ func (w *sessionWindow) sheet(page string, dark bool) {
 	ui.Overlay(func() {
 		ui.Column().Modal().Style(
 			at(0, 0, homeWidth, windowHeight), s.Background(s.Hex("#0c0d1059")),
-			s.Font("Connect"), s.FontSize(14), s.TextColor(c.ink),
+			s.Font(bodyFamily), s.FontSize(14), s.TextColor(c.ink),
 		).Children(func() {
 			ui.Shortcut(0, ui.KeyEscape, w.closeSettings)
 			ui.Shortcut(ui.Cmd, ui.KeyQ, w.quit)
@@ -156,7 +156,7 @@ func (w *sessionWindow) sheet(page string, dark bool) {
 
 func (w *sessionWindow) sheetHeading(title string, c sheetColors) {
 	ui.Row().Style(s.Align(s.Center), s.Height(32)).Children(func() {
-		ui.Text(title).Style(s.FontSize(17), s.FontWeight(s.Semibold))
+		ui.Text(title).Style(s.FontSize(17), titleFont)
 		ui.Spacer()
 		if title == "连接记录" {
 			w.copyLogs(c)

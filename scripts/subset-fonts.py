@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """Refresh checked-in fonts with fontTools (and brotli for WOFF2).
 
-Run from the repository root. Android extends the desktop fonts.
+Run from the repository root. Both platforms ship the same two faces.
   python3 scripts/subset-fonts.py gui InterVariable.woff2 NotoSansSC_VF.ttf
   python3 scripts/subset-fonts.py android /usr/share/fonts/opentype/noto
 """
@@ -56,8 +56,25 @@ def load_subset(path, weight, codes):
     return font
 
 
+def save_face(font, name):
+    # The Latin subset's original coverage no longer describes the merged font.
+    os2 = font["OS/2"]
+    os2.recalcUnicodeRanges(font)
+    os2.ulCodePageRange1 |= 1 << 18  # Simplified Chinese
+    if name == "Semibold":
+        os2.fsSelection &= ~(1 << 6)  # REGULAR
+    path = FONTS / f"Connect-{name}.ttf"
+    font.save(path)
+    (ANDROID / f"res/font/connect_{name.lower()}.ttf").write_bytes(path.read_bytes())
+
+
+def android_chars():
+    return characters(p for p in ANDROID.rglob("*") if p.suffix in (".java", ".xml"))
+
+
 def desktop_fonts(inter, noto):
     chars = characters(p for p in GUI.glob("*.go") if not p.name.endswith("_test.go"))
+    chars.update(android_chars())
     latin = set(range(32, 256)) | {0x2026, 0x203A, 0x2014, 0x2013, 0x2018, 0x2019, 0x2022, 0xFFFD}
     for weight, name in [(400, "Regular"), (650, "Semibold")]:
         font = load_subset(inter, weight, latin)
@@ -69,18 +86,18 @@ def desktop_fonts(inter, noto):
         for record in font["name"].names:
             if record.nameID in names:
                 record.string = names[record.nameID].encode(record.getEncoding())
-        font.save(FONTS / f"Connect-{name}.ttf")
+        save_face(font, name)
 
 
 def android_fonts(directory):
-    chars = characters(p for p in ANDROID.rglob("*") if p.suffix in (".java", ".xml"))
+    chars = android_chars()
     (ANDROID / "assets/OFL.txt").write_bytes((FONTS / "OFL.txt").read_bytes())
     for name, weight in [("Regular", "Regular"), ("Semibold", "Bold")]:
         font = TTFont(FONTS / f"Connect-{name}.ttf", recalcTimestamp=False)
         source = TTFont(directory / f"NotoSansCJK-{weight}.ttc", fontNumber=2)
         assert source["name"].getDebugName(1) == "Noto Sans CJK SC"
         add_glyphs(font, source, chars - font.getBestCmap().keys())
-        font.save(ANDROID / f"res/font/connect_{name.lower()}.ttf")
+        save_face(font, name)
 
 
 if __name__ == "__main__":

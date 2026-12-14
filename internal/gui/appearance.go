@@ -28,13 +28,20 @@ func resource(path string) []byte {
 	return data
 }
 
+// Give each embedded face its own alias so titles select the actual 650
+// face without relying on the platform's nearest-weight match.
+const (
+	bodyFamily  = "HC Connect Text"
+	titleFamily = "HC Connect Title"
+)
+
+var titleFont = s.Font(titleFamily)
+
 func registerFonts() error {
-	for _, weight := range []string{"Regular", "Semibold"} {
-		if err := ui.RegisterFont(resource("fonts/Connect-"+weight+".ttf"), "Connect"); err != nil {
-			return err
-		}
+	if err := ui.RegisterFont(resource("fonts/Connect-Regular.ttf"), bodyFamily); err != nil {
+		return err
 	}
-	return nil
+	return ui.RegisterFont(resource("fonts/Connect-Semibold.ttf"), titleFamily)
 }
 
 func glyph(name string) *ui.SVG {
@@ -63,7 +70,7 @@ func (w *sessionWindow) view() {
 		if dark {
 			skin, top, bottom, ink = "graphite", "#3e4144", "#2c2f32", "#f2f1e9"
 		}
-		ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), centered, s.Font("Connect"), s.FontSize(14), s.TextColor(s.Hex(ink)), ui.GradientFill(ui.LinearGradient{From: s.Hex(top), To: s.Hex(bottom), Angle: 180})).Children(func() {
+		ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), centered, s.Font(bodyFamily), s.FontSize(14), s.TextColor(s.Hex(ink)), ui.GradientFill(ui.LinearGradient{From: s.Hex(top), To: s.Hex(bottom), Angle: 180})).Children(func() {
 			w.titleBar(dark)
 			ui.Box().Style(s.Width(homeWidth), s.Height(homeHeight)).Children(func() {
 				ui.Show(func() bool { return w.qr.Get() != nil }, w.qrView, func() {
@@ -94,7 +101,7 @@ func (w *sessionWindow) home(skin string, c sheetColors) {
 			c := w.face.Get().lamp
 			return s.Background(s.RGB(uint8(c>>16), uint8(c>>8), uint8(c)))
 		}))
-		ui.Text(func() string { return w.face.Get().status }).Style(s.FontSize(24), s.FontWeight(s.Semibold))
+		ui.Text(func() string { return w.face.Get().status }).Style(s.FontSize(24), titleFont)
 	})
 	ui.ButtonBase().Group().Style(at(32, 72, 288, 30), centered).Disabled(func() bool { return !w.face.Get().interactive }).OnClick(func() { w.page.Set("连接详情") }).Children(func() {
 		ui.Text(func() string {

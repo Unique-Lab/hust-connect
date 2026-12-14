@@ -23,7 +23,7 @@ func (w *sessionWindow) titleBar(dark bool) {
 	ui.Row().Style(s.Width(s.Fill), s.Height(titleHeight), s.Align(s.Center), s.Padding(0, 17, 0, 0)).Children(func() {
 		ui.Row().DragWindow().Style(s.Grow(1), s.Height(s.Fill), s.Align(s.Center), s.Gap(8), s.Padding(0, 0, 0, 22)).Children(func() {
 			ui.Icon(glyph("mark")).Style(s.Width(24), s.Height(24))
-			ui.Text(appTitle).Style(s.FontSize(16), s.FontWeight(s.Semibold), s.LetterSpacing(-.5))
+			ui.Text(appTitle).Style(s.FontSize(16), titleFont, s.LetterSpacing(-.5))
 		})
 		control := func(label, icon string, hover s.Attr, tap func()) {
 			ui.ButtonBase().Label(label).Style(s.Width(34), s.Height(34), centered, s.Radius(9), hover).OnClick(tap).Children(func() {
