@@ -1,12 +1,5 @@
-<?xml version="1.0" encoding="utf-8"?>
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
-    android:width="24dp" android:height="24dp" android:viewportWidth="24" android:viewportHeight="24">
-    <path android:pathData="M10,2 h4 q1,0 1,1 v4 q0,1 -1,1 h-4 q-1,0 -1,-1 v-4 q0,-1 1,-1 Z" android:strokeColor="#FFFFFF" android:strokeWidth="1.65"
-        android:strokeLineCap="round" android:strokeLineJoin="round" />
-    <path android:pathData="M3,16 h4 q1,0 1,1 v4 q0,1 -1,1 h-4 q-1,0 -1,-1 v-4 q0,-1 1,-1 Z" android:strokeColor="#FFFFFF" android:strokeWidth="1.65"
-        android:strokeLineCap="round" android:strokeLineJoin="round" />
-    <path android:pathData="M17,16 h4 q1,0 1,1 v4 q0,1 -1,1 h-4 q-1,0 -1,-1 v-4 q0,-1 1,-1 Z" android:strokeColor="#FFFFFF" android:strokeWidth="1.65"
-        android:strokeLineCap="round" android:strokeLineJoin="round" />
-    <path android:pathData="M12 8v4M5 16v-4h14v4" android:strokeColor="#FFFFFF" android:strokeWidth="1.65"
-        android:strokeLineCap="round" android:strokeLineJoin="round" />
+    android:width="24dp" android:height="24dp"
+    android:viewportWidth="24" android:viewportHeight="24">
+    <path android:fillColor="#000000" android:pathData="M21 17.5H6.41L8.71 19.79Q9.41 20.5 8.71 21.21Q8.35 21.56 8 21.56Q7.65 21.56 7.29 21.21L3.29 17.21Q3 16.91 3 16.5Q3 15.5 4 15.5H21Q22 15.5 22 16.5Q22 17.5 21 17.5ZM3 6.5H17.59L15.29 4.21Q14.59 3.5 15.29 2.79Q16 2.09 16.71 2.79L20.71 6.79Q21 7.09 21 7.5Q21 8.5 20 8.5H3Q2 8.5 2 7.5Q2 6.5 3 6.5Z" />
 </vector>

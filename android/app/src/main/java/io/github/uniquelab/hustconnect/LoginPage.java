@@ -16,7 +16,8 @@ import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
-import android.widget.Button;
+import android.view.View;
+import android.view.ViewGroup;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
@@ -31,8 +32,10 @@ final class LoginPage extends LinearLayout {
     private final Client client;
     private final LoginRequest request;
     private final Runnable update;
+    private final ViewGroup frame;
     private final WebView browser;
-    private final TextView heading;
+    private final TextView errorMessage;
+    private final View progress;
     private boolean browserClosed;
 
     LoginPage(Context context, Client client, LoginRequest request, Runnable update) {
@@ -42,21 +45,14 @@ final class LoginPage extends LinearLayout {
         this.update = update;
         setOrientation(VERTICAL);
 
-        heading = new TextView(context);
-        heading.setText(R.string.sign_in_heading);
-        heading.setTextSize(16);
-        heading.setTextColor(context.getColor(R.color.vpn_text));
-        heading.setBackgroundColor(context.getColor(R.color.vpn_surface));
-        int padding = Math.round(12 * getResources().getDisplayMetrics().density);
-        heading.setPadding(padding, padding, padding, padding);
-        addView(heading);
-        Button cancel = new Button(context, null, 0, R.style.VPNTextButton);
-        cancel.setText(R.string.sign_in_cancel);
-        cancel.setOnClickListener(view -> cancel());
-        addView(cancel);
-
         WebView.setWebContentsDebuggingEnabled(false);
-        browser = new WebView(context);
+        inflate(context, R.layout.login_page, this);
+        findViewById(R.id.login_close).setOnClickListener(view -> cancel());
+        errorMessage = findViewById(R.id.login_error);
+        progress = findViewById(R.id.login_progress);
+        frame = findViewById(R.id.login_frame);
+        frame.setClipToOutline(true);
+        browser = findViewById(R.id.login_browser);
         browser.setImportantForAutofill(IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS);
         CookieManager.getInstance().setAcceptThirdPartyCookies(browser, false);
         WebSettings settings = browser.getSettings();
@@ -66,7 +62,6 @@ final class LoginPage extends LinearLayout {
         settings.setAllowContentAccess(false);
         settings.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
         browser.setWebViewClient(new LoginWebViewClient());
-        addView(browser, new LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f));
         browser.loadUrl(request.loginURL());
     }
 
@@ -77,11 +72,17 @@ final class LoginPage extends LinearLayout {
         update.run();
     }
 
+    private void showError(int message) {
+        progress.setVisibility(GONE);
+        errorMessage.setText(message);
+        errorMessage.setVisibility(VISIBLE);
+    }
+
     void close() {
         if (!browserClosed) {
             browserClosed = true;
             browser.stopLoading();
-            removeView(browser);
+            frame.removeView(browser);
             browser.destroy();
         }
     }
@@ -98,7 +99,7 @@ final class LoginPage extends LinearLayout {
                 return true;
             }
             if (navigation.isForMainFrame() && !Mobile.allowLoginNavigation(url)) {
-                heading.setText(R.string.sign_in_unsupported_address);
+                showError(R.string.sign_in_unsupported_address);
                 return true;
             }
             return !"https".equals(navigation.getUrl().getScheme());
@@ -119,29 +120,39 @@ final class LoginPage extends LinearLayout {
         public void onPageStarted(WebView view, String url, Bitmap favicon) {
             if (!Mobile.allowLoginNavigation(url)) {
                 view.stopLoading();
-                heading.setText(R.string.sign_in_unsupported_address);
+                showError(R.string.sign_in_unsupported_address);
+                return;
             }
+            errorMessage.setVisibility(GONE);
+            progress.setVisibility(VISIBLE);
+        }
+
+        @Override
+        public void onPageFinished(WebView view, String url) {
+            progress.setVisibility(GONE);
         }
 
         @Override
         public void onReceivedSslError(WebView view, SslErrorHandler handler, SslError error) {
             handler.cancel();
-            heading.setText(R.string.sign_in_invalid_certificate);
+            showError(R.string.sign_in_invalid_certificate);
         }
 
         @Override
         public void onReceivedError(WebView view, WebResourceRequest resource, WebResourceError error) {
-            if (resource.isForMainFrame()) {
-                heading.setText(R.string.sign_in_load_failed);
+            if (resource.isForMainFrame() && errorMessage.getVisibility() != VISIBLE) {
+                showError(R.string.sign_in_load_failed);
             }
         }
 
         @Override
         public boolean onRenderProcessGone(WebView view, RenderProcessGoneDetail detail) {
-            browserClosed = true;
-            removeView(browser);
-            browser.destroy();
-            cancel();
+            if (!browserClosed) {
+                browserClosed = true;
+                frame.removeView(browser);
+                browser.destroy();
+                cancel();
+            }
             return true;
         }
     }

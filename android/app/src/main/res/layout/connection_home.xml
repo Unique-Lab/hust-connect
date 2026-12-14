@@ -1,125 +1,91 @@
-<?xml version="1.0" encoding="utf-8"?>
 <ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
-    android:layout_width="match_parent"
-    android:layout_height="match_parent"
+    android:layout_width="match_parent" android:layout_height="match_parent"
     android:fillViewport="true">
     <LinearLayout
         android:id="@+id/home_content"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:layout_gravity="center_horizontal"
-        android:orientation="vertical"
-        android:paddingStart="24dp"
-        android:paddingEnd="24dp"
-        android:paddingTop="18dp"
-        android:paddingBottom="20dp">
+        android:layout_width="match_parent" android:layout_height="wrap_content"
+        android:layout_gravity="center_horizontal" android:gravity="center_horizontal"
+        android:orientation="vertical" android:paddingHorizontal="24dp"
+        android:paddingTop="32dp" android:paddingBottom="28dp">
 
-        <LinearLayout
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:gravity="center_vertical"
-            android:orientation="horizontal">
-            <ImageView
-                android:layout_width="34dp"
-                android:layout_height="34dp"
-                android:src="@drawable/ic_brand"
-                android:tint="@color/vpn_text"
+        <TextView
+            android:layout_width="wrap_content" android:layout_height="wrap_content"
+            android:drawableStart="@drawable/ic_brand" android:drawablePadding="10dp"
+            android:drawableTint="@color/vpn_text" android:gravity="center_vertical"
+            android:text="@string/brand" android:textSize="21sp" android:fontFamily="@font/connect_semibold"
+            android:textColor="@color/vpn_text" />
+
+        <Space android:layout_width="1dp" android:layout_height="40dp" android:layout_weight="1" />
+
+        <FrameLayout android:layout_width="match_parent" android:layout_height="wrap_content">
+            <ImageView android:layout_width="18dp" android:layout_height="18dp"
+                android:layout_gravity="start|center_vertical" android:src="@drawable/panel_screw"
                 android:importantForAccessibility="no" />
             <TextView
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:layout_marginStart="6dp"
-                android:text="@string/app_name"
-                android:textColor="@color/vpn_text"
-                android:textSize="17sp"
-                android:fontFamily="sans-serif-medium" />
-        </LinearLayout>
+                android:id="@+id/connection_status"
+                android:layout_width="wrap_content" android:layout_height="wrap_content"
+                android:layout_gravity="center" android:layout_marginHorizontal="22dp"
+                android:gravity="center" android:drawableStart="@drawable/lamp"
+                android:drawablePadding="10dp" android:textColor="@color/vpn_text"
+                android:fontFamily="@font/connect_semibold" android:textSize="29sp" android:text="@string/disconnected"
+                android:accessibilityLiveRegion="polite" />
+            <ImageView android:layout_width="18dp" android:layout_height="18dp"
+                android:layout_gravity="end|center_vertical" android:src="@drawable/panel_screw"
+                android:importantForAccessibility="no" />
+        </FrameLayout>
 
-        <ImageButton
-            android:id="@+id/power"
-            android:layout_width="140dp"
-            android:layout_height="140dp"
-            android:layout_gravity="center_horizontal"
-            android:layout_marginTop="20dp"
-            android:background="@drawable/power_ripple"
-            android:contentDescription="@string/connect"
-            android:padding="0dp"
-            android:src="@drawable/ic_power"
-            android:tint="@color/vpn_idle" />
-        <TextView
-            android:id="@+id/connection_status"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="7dp"
-            android:gravity="center"
-            android:accessibilityLiveRegion="polite"
-            android:textColor="@color/vpn_text"
-            android:textSize="25sp"
-            android:fontFamily="sans-serif-medium" />
-        <TextView
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="4dp"
-            android:gravity="center"
-            android:text="@string/campus_subtitle"
-            android:textColor="@color/vpn_muted"
-            android:textSize="13sp" />
-
-        <Button
-            android:id="@+id/connect"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="20dp"
-            android:minHeight="48dp"
-            android:padding="8dp"
-            android:background="@drawable/connection_button"
-            android:stateListAnimator="@null"
-            android:text="@string/connect"
-            android:textAllCaps="false"
-            android:textColor="@color/connection_button_text"
-            android:textSize="16sp"
-            android:fontFamily="sans-serif-medium" />
         <TextView
             android:id="@+id/connection_detail"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="10dp"
-            android:gravity="center"
-            android:accessibilityLiveRegion="polite"
-            android:textColor="@color/vpn_error"
-            android:textSize="14sp"
-            android:visibility="gone" />
+            android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:layout_marginTop="6dp" android:gravity="center_horizontal"
+            android:fontFeatureSettings="tnum" android:lines="2" android:ellipsize="end" android:textSize="15sp"
+            android:textColor="@color/vpn_muted" android:accessibilityLiveRegion="polite" />
+
+        <FrameLayout
+            android:id="@+id/power"
+            android:layout_width="match_parent" android:layout_height="100dp"
+            android:layout_marginTop="10dp" android:background="@drawable/panel_track"
+            android:focusable="true" android:contentDescription="@string/connect">
+            <ImageView
+                android:id="@+id/thumb"
+                android:layout_width="89dp" android:layout_height="87dp"
+                android:layout_gravity="center" android:src="@drawable/panel_thumb"
+                android:importantForAccessibility="no" />
+        </FrameLayout>
+
+        <Space android:layout_width="1dp" android:layout_height="42dp" android:layout_weight="1.35" />
 
         <LinearLayout
-            android:id="@+id/connection_summary"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="20dp"
-            android:orientation="vertical" />
-
-        <LinearLayout
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="9dp"
-            android:gravity="center"
-            android:orientation="horizontal">
-            <Button
-                android:id="@+id/logs"
-                style="@style/VPNFooterButton"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:drawablePadding="8dp"
-                android:drawableStart="@drawable/ic_logs"
-                android:text="@string/logs" />
-            <Button
-                android:id="@+id/settings"
-                android:layout_marginStart="12dp"
-                style="@style/VPNFooterButton"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:drawablePadding="8dp"
-                android:drawableStart="@drawable/ic_settings"
-                android:text="@string/settings" />
+            android:id="@+id/network_mode"
+            android:layout_width="match_parent" android:layout_height="62dp"
+            android:paddingHorizontal="18dp" android:orientation="horizontal"
+            android:background="@drawable/panel_mode" android:gravity="center_vertical"
+            android:foreground="?android:attr/selectableItemBackground" android:focusable="true">
+            <TextView android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1"
+                android:drawableStart="@drawable/ic_network" android:drawablePadding="10dp"
+                android:drawableTint="@color/vpn_text" android:gravity="center_vertical"
+                android:text="@string/mode" android:textColor="@color/vpn_muted" android:textSize="16sp" />
+            <TextView android:layout_width="wrap_content" android:layout_height="wrap_content"
+                android:drawableEnd="@drawable/ic_next" android:drawablePadding="4dp"
+                android:drawableTint="@color/vpn_text" android:gravity="center_vertical"
+                android:text="@string/tun" android:textColor="@color/vpn_text" android:textSize="16sp" />
         </LinearLayout>
+
+        <FrameLayout android:layout_width="match_parent" android:layout_height="52dp"
+            android:layout_marginTop="18dp">
+            <ImageButton android:id="@+id/logs" android:layout_gravity="start"
+                android:layout_width="52dp" android:layout_height="52dp"
+                android:background="@drawable/panel_key" android:src="@drawable/ic_logs"
+                android:foreground="?android:attr/selectableItemBackgroundBorderless"
+                android:tint="@color/vpn_text" android:contentDescription="@string/logs" />
+            <ImageView android:layout_width="118dp" android:layout_height="24dp"
+                android:layout_gravity="center" android:src="@drawable/panel_vents"
+                android:importantForAccessibility="no" />
+            <ImageButton android:id="@+id/settings" android:layout_gravity="end"
+                android:layout_width="52dp" android:layout_height="52dp"
+                android:background="@drawable/panel_key" android:src="@drawable/ic_settings"
+                android:foreground="?android:attr/selectableItemBackgroundBorderless"
+                android:tint="@color/vpn_text" android:contentDescription="@string/settings" />
+        </FrameLayout>
     </LinearLayout>
 </ScrollView>
