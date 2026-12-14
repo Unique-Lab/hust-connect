@@ -30,6 +30,7 @@ import java.io.File;
 import java.io.IOException;
 import java.net.Inet4Address;
 import java.net.InetAddress;
+import java.time.LocalTime;
 import java.util.ArrayDeque;
 import java.util.LinkedHashSet;
 import java.util.Objects;
@@ -54,7 +55,7 @@ public final class ConnectionService extends VpnService {
     private final Handler main = new Handler(Looper.getMainLooper());
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private final LocalBinder binder = new LocalBinder();
-    private final ArrayDeque<String> events = new ArrayDeque<>();
+    private final ArrayDeque<LogEvent> events = new ArrayDeque<>();
     private Client client;
     private ConnectivityManager connectivity;
     private Network availableNetwork;
@@ -80,7 +81,8 @@ public final class ConnectionService extends VpnService {
     }
 
     private record Uplink(Network network, String dns, String localPrefixes) {}
-    record View(String status, String error, LoginRequest login) {}
+    private long connectedAt;
+    record View(String status, String error, LoginRequest login, long connectedAt) {}
 
     private final ConnectivityManager.NetworkCallback networks = new ConnectivityManager.NetworkCallback() {
         @Override
@@ -213,9 +215,9 @@ public final class ConnectionService extends VpnService {
                 : null);
         client = Mobile.newClient(new File(getNoBackupFilesDir(), "client-data.json").getPath());
         connectivity = getSystemService(ConnectivityManager.class);
-        logEvent("Ready");
+        logEvent("就绪");
         getSystemService(NotificationManager.class).createNotificationChannel(
-                new NotificationChannel(CHANNEL, "Campus connection", NotificationManager.IMPORTANCE_LOW));
+                new NotificationChannel(CHANNEL, "连接状态", NotificationManager.IMPORTANCE_LOW));
     }
 
     @Override
@@ -229,7 +231,7 @@ public final class ConnectionService extends VpnService {
         if (CONNECT.equals(action)) {
             if (prepare(this) != null) {
                 disconnect();
-                message = "VPN permission is required.";
+                message = "请先允许 VPN 权限。";
                 logEvent(message, true);
                 if (!foreground) {
                     stopSelf(startId);
@@ -237,14 +239,14 @@ public final class ConnectionService extends VpnService {
                 return START_NOT_STICKY;
             }
             if (!foreground) {
-                notificationStatus = "Connecting";
+                notificationStatus = "连接中";
                 try {
                     startForeground(NOTIFICATION_ID, notification(notificationStatus));
                     foreground = true;
                     watchNetwork();
                     logEvent(notificationStatus);
                 } catch (RuntimeException failure) {
-                    message = "Could not start the VPN service.";
+                    message = "无法启动 VPN 服务。";
                     logEvent(message, true);
                     foreground = false;
                     stopForeground(STOP_FOREGROUND_REMOVE);
@@ -277,7 +279,14 @@ public final class ConnectionService extends VpnService {
     boolean wantsConnection() { return wanted; }
     String message() { return message; }
 
-    String connectionLog() { return String.join("\n", events); }
+    record LogEvent(LocalTime time, String message, boolean warning, String raw) {}
+
+    Iterable<LogEvent> logEvents() { return events; }
+    LogEvent latestEvent() { return events.peekLast(); }
+
+    String connectionLog() {
+        return events.stream().map(LogEvent::raw).collect(java.util.stream.Collectors.joining("\n"));
+    }
 
     private void logEvent(String event) {
         logEvent(event, false);
@@ -290,25 +299,25 @@ public final class ConnectionService extends VpnService {
         if (events.size() == LOG_LIMIT) {
             events.removeFirst();
         }
-        events.addLast(Mobile.formatLog(event, warning));
+        events.addLast(new LogEvent(LocalTime.now(), event, warning, Mobile.formatLog(event, warning)));
     }
 
     private static String connectionError(String errorCode) {
         return switch (errorCode) {
             case "" -> "";
-            case "login-canceled" -> "Sign-in canceled.";
-            case "login-timeout" -> "Sign-in timed out. Connect to try again.";
-            case "login-origin" -> "The gateway returned an unsupported sign-in address.";
-            case "login-response" -> "HUST did not return a valid authorization response.";
-            case "session-expired" -> "The HUST session expired. Connect to sign in again.";
-            case "vpn-interface" -> "Could not establish the Android VPN interface.";
-            case "vpn-underlay" -> "Could not use the underlying network.";
-            case "gateway-certificate" -> "Could not verify the gateway certificate.";
-            case "gateway" -> "Could not contact the HUST gateway.";
-            case "sign-in" -> "The HUST gateway could not complete sign-in.";
-            case "resources" -> "The gateway could not load campus access rules.";
-            case "tunnel" -> "The gateway could not establish a campus connection.";
-            default -> "The connection ended with an error.";
+            case "login-canceled" -> "已取消登录。";
+            case "login-timeout" -> "登录超时，请重新连接。";
+            case "login-origin" -> "网关返回的登录地址不受支持。";
+            case "login-response" -> "未收到有效的登录授权。";
+            case "session-expired" -> "登录已过期，请重新连接。";
+            case "vpn-interface" -> "无法创建 VPN 接口。";
+            case "vpn-underlay" -> "当前网络不可用。";
+            case "gateway-certificate" -> "无法验证网关证书。";
+            case "gateway" -> "无法连接网关。";
+            case "sign-in" -> "网关登录失败。";
+            case "resources" -> "无法加载校园网访问规则。";
+            case "tunnel" -> "无法建立校园网连接。";
+            default -> "连接异常中断。";
         };
     }
 
@@ -318,8 +327,13 @@ public final class ConnectionService extends VpnService {
 
     private View view(ClientSnapshot snapshot) {
         String state = status(snapshot.status());
+        if (!state.equals("connected")) {
+            connectedAt = 0;
+        } else if (connectedAt == 0) {
+            connectedAt = SystemClock.elapsedRealtime();
+        }
         return new View(state, connectionError(snapshot.errorCode()),
-                state.equals("connecting") ? snapshot.pendingLogin() : null);
+                state.equals("connecting") ? snapshot.pendingLogin() : null, connectedAt);
     }
 
     private String status(String state) {
@@ -354,7 +368,7 @@ public final class ConnectionService extends VpnService {
         message = "";
         worker.execute(() -> {
             if (!client.clearSession()) {
-                finishAction("Could not clear the saved session.", true);
+                finishAction("无法清除登录信息。", true);
                 return;
             }
             main.post(() -> {
@@ -367,7 +381,7 @@ public final class ConnectionService extends VpnService {
                     if (!destroyed) {
                         worker.execute(() -> {
                             cookies.flush();
-                            finishAction("Saved session cleared.", false);
+                            finishAction("已清除登录信息。", false);
                         });
                     }
                 });
@@ -420,7 +434,7 @@ public final class ConnectionService extends VpnService {
             if (owner == generation) {
                 if (attemptID == 0) {
                     wanted = false;
-                    message = "Could not start the VPN.";
+                    message = "无法启动 VPN。";
                     logEvent(message, true);
                 } else {
                     startedAttemptID = attemptID;
@@ -444,7 +458,7 @@ public final class ConnectionService extends VpnService {
                         main.post(() -> {
                             if (!destroyed) {
                                 if (!stopped && owner == generation) {
-                                    message = "Connection cleanup did not finish cleanly.";
+                                    message = "连接未完全清理。";
                                     logEvent(message, true);
                                 }
                                 busy = false;
@@ -505,7 +519,7 @@ public final class ConnectionService extends VpnService {
             View view = view(snapshot);
             String state = view.status();
             if (state.equals("disconnected") && !busy) {
-                logEvent("Disconnected");
+                logEvent("未连接");
                 logEvent(view.error(), true);
                 foreground = false;
                 unwatchNetwork();
@@ -514,11 +528,11 @@ public final class ConnectionService extends VpnService {
                 return;
             }
             String text = switch (state) {
-                case "connected" -> "Connected";
-                case "disconnecting" -> "Disconnecting";
-                case "waiting-network" -> "Waiting for network";
-                case "reconnecting" -> "Reconnecting";
-                default -> view.login() == null ? "Connecting" : "HUST sign-in required";
+                case "connected" -> "已连接";
+                case "disconnecting" -> "断开中";
+                case "waiting-network" -> "等待网络";
+                case "reconnecting" -> "重连中";
+                default -> view.login() == null ? "连接中" : "请先登录";
             };
             if (!text.equals(notificationStatus)) {
                 notificationStatus = text;
@@ -542,7 +556,7 @@ public final class ConnectionService extends VpnService {
                 .setContentIntent(open)
                 .setOngoing(true)
                 .addAction(new Notification.Action.Builder(android.R.drawable.ic_menu_close_clear_cancel,
-                        "Disconnect", stop).build())
+                        "断开连接", stop).build())
                 .build();
     }
 
@@ -551,7 +565,7 @@ public final class ConnectionService extends VpnService {
         main.post(() -> {
             if (!destroyed) {
                 disconnect();
-                message = "VPN permission was revoked.";
+                message = "VPN 权限已撤销。";
                 logEvent(message, true);
             }
         });

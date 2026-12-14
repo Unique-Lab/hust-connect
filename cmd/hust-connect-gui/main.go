@@ -16,13 +16,11 @@ import (
 
 func main() {
 	tunnelServerName := flag.String("tunnel-server-name", "", "enable tunnel TLS verification against this certificate name")
-	nativeFrame := flag.Bool("native-frame", false, "use system window decorations on Linux Wayland")
 	flag.Parse()
-	selfDrawn, err := gui.PrepareClientFrame(*nativeFrame)
-	if err != nil {
+	if err := gui.PrepareDisplay(); err != nil {
 		log.Fatal("gui", err)
 	}
-	if err := gui.Run(app.NewWithID("io.github.uniquelab.hust-connect"), &controller.Controller{}, *tunnelServerName, selfDrawn); err != nil {
+	if err := gui.Run(app.NewWithID("io.github.uniquelab.hust-connect"), &controller.Controller{}, *tunnelServerName); err != nil {
 		log.Fatal("gui", err)
 	}
 }

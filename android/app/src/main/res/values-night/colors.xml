@@ -1,15 +1,12 @@
-<?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="vpn_background">#191B20</color>
-    <color name="vpn_text">#E6E8EC</color>
-    <color name="vpn_muted">#A3AAB8</color>
-    <color name="vpn_border">#30333A</color>
-    <color name="vpn_surface">#24262C</color>
-    <color name="vpn_primary">#276FD0</color>
-    <color name="vpn_success">#58C7AB</color>
-    <color name="vpn_idle">#A3AAB8</color>
-    <color name="vpn_error">#FFACA6</color>
-    <color name="vpn_ripple">#30FFFFFF</color>
-    <color name="vpn_button">#30343A</color>
-    <color name="vpn_accent">#91C8FF</color>
+    <color name="vpn_top">#3E4144</color>
+    <color name="vpn_background">#2C2F32</color>
+    <color name="vpn_text">#F2F1E9</color>
+    <color name="vpn_muted">#BDC0BC</color>
+    <color name="vpn_border">#555759</color>
+    <color name="vpn_surface">#222425</color>
+    <color name="vpn_success">#69D9B0</color>
+    <color name="vpn_idle">#999B9D</color>
+    <color name="vpn_error">#FF9977</color>
+    <color name="vpn_accent">#FFAB79</color>
 </resources>
