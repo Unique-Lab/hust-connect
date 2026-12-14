@@ -7,12 +7,27 @@ package hustauth
 import (
 	"context"
 	"errors"
+	"image"
 	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/Unique-Lab/hust-connect/internal/core/authchallenge"
 )
+
+func TestDesktopHandlerUsesSystemProxy(t *testing.T) {
+	presentQR := func(context.Context, image.Image) (func(), error) { return nil, nil }
+	for _, mode := range []string{"browser", "qr"} {
+		h, err := NewDesktopHandler(mode, 0, "", presentQR)
+		if err != nil {
+			t.Fatal(err)
+		}
+		login, ok := h.(interface{ UsesSystemProxy() bool })
+		if !ok || login.UsesSystemProxy() != (mode == "browser") {
+			t.Errorf("unexpected system proxy policy for %s login", mode)
+		}
+	}
+}
 
 func TestDesktopBrowserRejectsInvalidExecutable(t *testing.T) {
 	for _, path := range []string{"chrome", filepath.Join(t.TempDir(), "missing-chrome")} {

@@ -39,7 +39,7 @@ jobs:
         with:
           go-version-file: go.mod
       - name: Test WinINet policy, recovery and desktop lifecycle
-        run: go test -v -tags ci,no_emoji ./internal/systemproxy ./internal/state ./internal/controller ./internal/gui ./cmd/hust-connect
+        run: go test -v ./internal/systemproxy ./internal/state ./internal/controller ./internal/gui ./cmd/hust-connect
 
   desktop:
     name: Desktop / ${{ matrix.target }}-${{ matrix.arch }}
@@ -58,17 +58,14 @@ jobs:
           - target: windows
             arch: amd64
             runner: ubuntu-24.04
-            cc: x86_64-w64-mingw32-clang
           - target: windows
             arch: arm64
             runner: ubuntu-24.04
-            cc: aarch64-w64-mingw32-clang
           - target: darwin
             arch: arm64
             runner: macos-15
     env:
       GOFLAGS: -mod=readonly
-      LLVM_MINGW_VERSION: '20261202'
     steps:
       - uses: actions/checkout@v7
         with:
@@ -94,37 +91,17 @@ jobs:
         if: matrix.target == 'linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libgl1-mesa-dev libwayland-dev libxkbcommon-dev pkg-config xorg-dev gsettings-desktop-schemas gjs dbus-daemon
+          sudo apt-get install -y --no-install-recommends libgtk-4-1 gsettings-desktop-schemas gjs dbus-daemon
           if [[ "${{ matrix.arch }}" == amd64 ]]; then
             sudo apt-get install -y --no-install-recommends weston xvfb x11-utils libgl1-mesa-dri
           fi
-      - name: Cache LLVM-MinGW
-        if: matrix.target == 'windows'
-        id: llvm
-        uses: actions/cache@v5
-        with:
-          path: ${{ runner.temp }}/llvm-mingw
-          key: llvm-mingw-${{ matrix.runner }}-${{ env.LLVM_MINGW_VERSION }}-ucrt
-      - name: Install LLVM-MinGW
-        if: matrix.target == 'windows' && steps.llvm.outputs.cache-hit != 'true'
-        shell: bash
-        run: |
-          archive="$RUNNER_TEMP/llvm-mingw.tar.xz"
-          url="https://github.com/mstorsjo/llvm-mingw/releases/download/$LLVM_MINGW_VERSION"
-          curl --fail --silent --show-error --location --retry 3 --output "$archive" \
-            "$url/llvm-mingw-$LLVM_MINGW_VERSION-ucrt-ubuntu-22.04-x86_64.tar.xz"
-          printf '%s  %s\n' 'a6e2251b0e80035795726afe6b8f5be7c095826ff28434188ce18c4b82f0802b' "$archive" | sha256sum -c -
-          mkdir -p "$RUNNER_TEMP/llvm-mingw"
-          tar -xJf "$archive" --strip-components=1 -C "$RUNNER_TEMP/llvm-mingw"
-          rm "$archive"
       - name: Test desktop packages
         if: matrix.target != 'windows'
-        run: go test -race -tags ci,no_emoji ./...
-      - name: Exercise Linux GUI backend selection and report desktop integration coverage
+        run: go test -race ./...
+      - name: Report Linux desktop integration coverage
         if: matrix.target == 'linux' && matrix.arch == 'amd64'
         shell: bash
         run: |
-          go test -race -v -tags no_emoji ./internal/gui -run '^TestPreferWayland$'
           # D-Bus services can outlive the test process and keep a pipe open.
           log="$RUNNER_TEMP/desktop-tests"
           XDG_RUNTIME_DIR="$(mktemp -d)" HUST_CONNECT_TEST_SYSTEM_PROXY=1 dbus-run-session -- \
@@ -139,7 +116,7 @@ jobs:
         run: |
           go mod tidy -diff
           CGO_ENABLED=0 go list -deps -f '{{with .Module}}{{.Path}}{{end}}' ./cmd/hust-connect > "$RUNNER_TEMP/cli-deps"
-          if grep -Eix 'github.com/mythologyli/zju-connect|fyne.io/fyne/v2' "$RUNNER_TEMP/cli-deps"; then
+          if grep -Eix 'github.com/mythologyli/zju-connect|github.com/egoist/mygo' "$RUNNER_TEMP/cli-deps"; then
             exit 1
           fi
       - name: Check Chrome OAuth callback
@@ -153,11 +130,7 @@ jobs:
         env:
           TARGET_OS: ${{ matrix.target }}
           TARGET_ARCH: ${{ matrix.arch }}
-          WINDOWS_CC: ${{ matrix.cc }}
         run: |
-          if [[ $TARGET_OS == windows ]]; then
-            export CC="$RUNNER_TEMP/llvm-mingw/bin/$WINDOWS_CC"
-          fi
           archive=$(bash scripts/build-desktop.sh "$TARGET_OS" "$TARGET_ARCH" "$BUILD_ID")
           echo "archive=$archive" >> "$GITHUB_OUTPUT"
       - name: Check extracted GUI in isolated Wayland, dual and X11 sessions
@@ -320,7 +293,7 @@ jobs:
           HUST_CONNECT_E2E_GUI: '1'
           HUST_CONNECT_E2E_REPORT: dist/e2e-gui
         run: |
-          sudo apt-get install -y --no-install-recommends xvfb xdotool imagemagick libgl1-mesa-dri libgl1 libxcursor1 libxi6 libxinerama1 libxxf86vm1 libxrandr2 libwayland-cursor0 libwayland-egl1 libxkbcommon0
+          sudo apt-get install -y --no-install-recommends xvfb xdotool imagemagick libgtk-4-1 libgl1-mesa-dri
           bash scripts/e2e/ci-archive.sh
           jq -e '.status == "PASS" and .cases[0].id == "S03" and (.gui_sha256 | length == 64)' dist/e2e-gui/summary.json
       - uses: actions/upload-artifact@v7

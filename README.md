@@ -17,7 +17,7 @@
 
 GUI 点击橙色开关连接，再次点击可取消或断开。左下角查看日志，右下角设置登录方式和外观。点击状态下方的提示可查看错误详情或复制手动代理地址。
 
-CLI 运行 `hust-connect`（Windows 使用 `hust-connect.exe`），用 `--help` 查看参数。默认网关为 `vpn1.hust.edu.cn:443`。浏览器登录使用 Chrome 或 Chromium。Linux GUI 优先使用 Wayland，可用 `FYNE_PLATFORM=x11 ./hust-connect-gui` 指定 X11。桌面版统一使用系统边框和标题栏。
+CLI 运行 `hust-connect`（Windows 使用 `hust-connect.exe`），用 `--help` 查看参数。默认网关为 `vpn1.hust.edu.cn:443`。浏览器登录使用 Chrome 或 Chromium。桌面 GUI 使用 MyGo Native UI，采用自绘标题栏。Linux 需要 GTK 4.14 或更高版本（Debian / Ubuntu 的 `libgtk-4-1`），可用 `GDK_BACKEND=x11 ./hust-connect-gui` 指定 X11。
 
 使用 `--login=qr` 时，用企业微信扫描终端中的二维码。窗口过小、无法获取尺寸或标准错误被重定向时，CLI 会给出临时 PNG 路径，并在扫码等待结束后删除文件。如果方块字符显示异常或扫码困难，可设置 `TERM=dumb` 强制使用 PNG。
 
@@ -43,14 +43,14 @@ aTrust 数据隧道默认跳过节点证书校验。用 `--tunnel-server-name` �
 
 ## 从源码构建
 
-需要 Go 1.27.4 或更高版本。Linux GUI 需要 GCC、`pkg-config`、`libgl1-mesa-dev`、`libwayland-dev`、`libxkbcommon-dev` 和 `xorg-dev`。
+需要 Go 1.27.4 或更高版本。Linux 和 Windows 桌面版可禁用 cgo，macOS 系统代理需要启用 cgo。
 
 ```sh
 GOWORK=off go build ./cmd/hust-connect  # macOS 系统代理需要启用 cgo
 # 仅 Linux TUN 需要
 GOWORK=off CGO_ENABLED=0 go build ./cmd/hust-connect-tun
-GOWORK=off CGO_ENABLED=1 go build -tags no_emoji ./cmd/hust-connect-gui
-GOWORK=off go test -race -tags ci,no_emoji ./...
+GOWORK=off go build ./cmd/hust-connect-gui
+GOWORK=off go test -race ./...
 ```
 
 Android 需要 JDK 17、SDK Platform 36、Build Tools 36.0.0 和 NDK 28.2.13676358。设置 `JAVA_HOME`、`ANDROID_HOME` 和 `ANDROID_NDK_HOME`，将 Go 工具目录及 SDK 的 `platform-tools` 加入 `PATH`。

@@ -28,15 +28,6 @@ elif [[ ${GITHUB_REF_TYPE:-} == tag ]]; then
   exit 1
 fi
 
-gui_tags=no_emoji
-if [[ $GOOS == linux ]]; then
-  gui_tags=${HUST_CONNECT_LINUX_GUI_TAGS:-no_emoji}
-  if [[ $gui_tags != no_emoji && ( $gui_tags != wayland,no_emoji || ${GITHUB_REF_TYPE:-} == tag ) ]]; then
-    echo "Use no_emoji for releases or wayland,no_emoji for Wayland testing." >&2
-    exit 2
-  fi
-fi
-
 name="hust-connect-$build_id-$GOOS-$GOARCH"
 build_dir=$(mktemp -d)
 trap 'rm -rf -- "$build_dir"' EXIT
@@ -48,7 +39,7 @@ cp internal/gui/fonts/OFL.txt "$bundle/LICENSES/"
 
 cli="$bundle/hust-connect"
 gui="$bundle/hust-connect-gui"
-cli_cgo=0
+desktop_cgo=0
 gui_linker_flags="-s -w"
 case "$GOOS" in
   windows)
@@ -57,16 +48,16 @@ case "$GOOS" in
     gui_linker_flags+=" -H=windowsgui"
     ;;
   darwin)
-    cli_cgo=1
+    desktop_cgo=1
     app="$bundle/HUST Connect.app"
     gui="$app/Contents/MacOS/hust-connect-gui"
     mkdir -p "$(dirname "$gui")" "$app/Contents/Resources"
     ;;
 esac
 
-CGO_ENABLED="$cli_cgo" go build -mod=readonly -trimpath -buildvcs="$buildvcs" \
+CGO_ENABLED="$desktop_cgo" go build -mod=readonly -trimpath -buildvcs="$buildvcs" \
   -ldflags "-s -w -X main.version=$build_id" -o "$cli" ./cmd/hust-connect
-CGO_ENABLED=1 go build -mod=readonly -trimpath -buildvcs="$buildvcs" -tags "$gui_tags" \
+CGO_ENABLED="$desktop_cgo" go build -mod=readonly -trimpath -buildvcs="$buildvcs" \
   -ldflags "$gui_linker_flags" -o "$gui" ./cmd/hust-connect-gui
 binaries=("$cli" "$gui")
 
@@ -112,7 +103,7 @@ LC_ALL=C sort -u "$build_dir/modules" | xargs go list -mod=readonly -m \
     [[ -n $dir && -d $dir ]]
     printf '\n\n%s %s\n' "$module" "$version"
     found=false
-    for file in LICENSE LICENSE.txt LICENSE.md COPYING COPYING.txt NOTICE NOTICE.txt glfw/LICENSE.md; do
+    for file in LICENSE LICENSE.txt LICENSE.md COPYING COPYING.txt NOTICE NOTICE.txt; do
       if [[ -s "$dir/$file" ]]; then
         printf '\n%s\n' "$file"
         cat "$dir/$file"

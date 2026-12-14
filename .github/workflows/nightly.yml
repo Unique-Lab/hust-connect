@@ -30,7 +30,7 @@ jobs:
       - name: Build the desktop archive
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends bubblewrap iproute2 jq libgl1-mesa-dev libwayland-dev libxkbcommon-dev pkg-config xorg-dev
+          sudo apt-get install -y --no-install-recommends bubblewrap iproute2 jq
           archive=$(scripts/build-desktop.sh linux amd64 "$BUILD_ID")
           sha256sum "$archive" | cut -d' ' -f1 > dist/e2e.sha256
       - name: Run offline suite and stability workloads
