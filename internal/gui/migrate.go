@@ -9,7 +9,6 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strings"
 
@@ -30,47 +29,28 @@ func defaultPreferences(path string) preferences {
 	return preferences{path: path, Login: "browser", Mode: controller.ModeManual, Appearance: "system"}
 }
 
-func loadPreferences() (preferences, bool, error) {
+func loadPreferences() (preferences, error) {
 	root, err := os.UserConfigDir()
 	if err != nil {
-		return defaultPreferences(""), false, err
+		return defaultPreferences(""), err
 	}
-	legacy := root
-	if runtime.GOOS == "darwin" {
-		legacy = filepath.Join(filepath.Dir(root), "Preferences")
-	}
-	return readPreferences(filepath.Join(root, "hust-connect", "desktop.json"), filepath.Join(legacy, "fyne"))
+	return readPreferences(filepath.Join(root, "hust-connect", "desktop.json"))
 }
 
-func readPreferences(path, legacy string) (preferences, bool, error) {
+func readPreferences(path string) (preferences, error) {
 	p := defaultPreferences(path)
 	data, err := os.ReadFile(path)
-	if err == nil {
-		if json.Unmarshal(data, &p) != nil {
-			// Unmarshal may already have applied some fields before failing.
-			p = defaultPreferences(path)
-			p.broken = data
-			return p, false, errors.New("Cannot read desktop settings. Check desktop.json.")
-		}
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return defaultPreferences(""), false, err
+	if errors.Is(err, os.ErrNotExist) {
+		return p, nil
 	}
-	imported := false
 	if err != nil {
-		for _, id := range []string{"io.github.uniquelab.hust-connect", "io.github.hikaede.hust-connect"} {
-			old, e := os.ReadFile(filepath.Join(legacy, id, "preferences.json"))
-			if errors.Is(e, os.ErrNotExist) {
-				continue
-			}
-			if e != nil {
-				return p, false, e
-			}
-			if json.Unmarshal(old, &p) != nil {
-				return defaultPreferences(path), false, errors.New("Cannot import desktop preferences. Check preferences.json.")
-			}
-			imported = true
-			break
-		}
+		return defaultPreferences(""), err
+	}
+	if err := json.Unmarshal(data, &p); err != nil {
+		// Unmarshal may already have applied some fields before failing.
+		p = defaultPreferences(path)
+		p.broken = data
+		return p, err
 	}
 	if p.Login != "qr" {
 		p.Login = "browser"
@@ -84,12 +64,7 @@ func readPreferences(path, legacy string) (preferences, bool, error) {
 	if p.Appearance != "light" && p.Appearance != "dark" {
 		p.Appearance = "system"
 	}
-	if imported {
-		if err := p.save(); err != nil {
-			return defaultPreferences(path), false, err
-		}
-	}
-	return p, imported, nil
+	return p, nil
 }
 
 func (p *preferences) save() error {

@@ -267,6 +267,15 @@ func TestRunTUNPacketFlows(t *testing.T) {
 
 }
 
+func TestTUNFallbackTraceAcrossTimestamps(t *testing.T) {
+	events := make(chan string, 2)
+	events <- "DEBUG 2026-01-01T00:00:00.999Z [route] route flow=7 policy=1 source=tun stage=fallback initial=tcp-tunnel status=0x02 next=direct"
+	events <- "DEBUG 2026-01-01T00:00:01.000Z [route] route flow=7 policy=1 source=tun stage=final exit=direct fallback=true"
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	assertTUNFallbackTrace(t, ctx, events, "192.0.2.1")
+}
+
 func assertTUNFallbackTrace(t *testing.T, ctx context.Context, events <-chan string, rawTarget string) {
 	t.Helper()
 	var fallbackFlow string
@@ -276,7 +285,11 @@ func assertTUNFallbackTrace(t *testing.T, ctx context.Context, events <-chan str
 			if strings.Contains(line, rawTarget) || strings.Contains(line, "private.example") {
 				t.Fatalf("route trace leaked a raw target: %q", line)
 			}
-			flow, event, _ := strings.Cut(line, " stage=")
+			_, trace, ok := strings.Cut(line, " [route] route flow=")
+			if !ok {
+				continue
+			}
+			flow, event, _ := strings.Cut(trace, " stage=")
 			if strings.HasPrefix(event, "fallback initial=tcp-tunnel status=0x02") {
 				fallbackFlow = flow
 			}

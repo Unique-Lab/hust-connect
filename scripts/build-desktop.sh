@@ -58,7 +58,7 @@ esac
 CGO_ENABLED="$desktop_cgo" go build -mod=readonly -trimpath -buildvcs="$buildvcs" \
   -ldflags "-s -w -X main.version=$build_id" -o "$cli" ./cmd/hust-connect
 CGO_ENABLED="$desktop_cgo" go build -mod=readonly -trimpath -buildvcs="$buildvcs" \
-  -ldflags "$gui_linker_flags" -o "$gui" ./cmd/hust-connect-gui
+  -tags mygo_nowebview -ldflags "$gui_linker_flags" -o "$gui" ./cmd/hust-connect-gui
 binaries=("$cli" "$gui")
 
 if [[ $GOOS == linux ]]; then

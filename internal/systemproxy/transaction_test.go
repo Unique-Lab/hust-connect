@@ -73,6 +73,21 @@ func TestSystemProxyRecoversOriginalBackendAfterSwitch(t *testing.T) {
 	}
 }
 
+func TestBrokenProxyJournalIsPreserved(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "system-proxy.json")
+	if err := os.WriteFile(path, []byte("broken journal"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	b := &fakeBackend{}
+	txn := &Transaction{path: path, backend: b, unlock: func() {}}
+	if err := txn.Rollback(); !errors.Is(err, ErrConflict) {
+		t.Fatalf("unexpected recovery result: %v", err)
+	}
+	if data, err := os.ReadFile(path); err != nil || string(data) != "broken journal" || len(b.writes) != 0 {
+		t.Fatal("recovery changed a broken journal or proxy settings", err)
+	}
+}
+
 func TestInterruptedSystemProxyRecovery(t *testing.T) {
 	b := &fakeBackend{values: map[string]value{"mode": {true, "auto"}}}
 	path := filepath.Join(t.TempDir(), "proxy.json")

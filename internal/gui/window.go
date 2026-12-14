@@ -78,7 +78,7 @@ type sessionWindow struct {
 
 // Run owns the desktop session, including cleanup after an OS quit.
 func Run(session sessionController, tunnelServerName string) error {
-	prefs, imported, prefsErr := loadPreferences()
+	prefs, prefsErr := loadPreferences()
 	if err := registerFonts(); err != nil {
 		return err
 	}
@@ -94,8 +94,6 @@ func Run(session sessionController, tunnelServerName string) error {
 		w.tunnelServerName = tunnelServerName
 		if prefsErr != nil {
 			w.showIssue("Desktop settings could not be loaded. Using defaults. Check your network mode and login settings.")
-		} else if imported {
-			w.showIssue("Imported desktop settings. Check the network mode and browser in Settings before connecting.")
 		}
 		if tunnelServerName == "" {
 			w.logAt(log.Warn, "Tunnel TLS verification disabled")

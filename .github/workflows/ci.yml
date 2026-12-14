@@ -39,7 +39,7 @@ jobs:
         with:
           scope: windows-2025-tests
       - name: Test WinINet policy, recovery and desktop lifecycle
-        run: go test -count=1 -v ./internal/systemproxy ./internal/state ./internal/controller ./internal/gui ./cmd/hust-connect
+        run: go test -tags mygo_nowebview -count=1 -v ./internal/systemproxy ./internal/state ./internal/controller ./internal/gui ./cmd/hust-connect
 
   linux-package:
     name: Package / linux-amd64
@@ -87,7 +87,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends gsettings-desktop-schemas gjs dbus-daemon libgtk-4-1 weston xvfb x11-utils libgl1-mesa-dri
       - name: Test desktop packages
-        run: go test -count=1 -race -vet=all ./...
+        run: go test -tags mygo_nowebview -count=1 -race -vet=all ./...
       - name: Report Linux desktop integration coverage
         shell: bash
         run: |
@@ -171,7 +171,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends gsettings-desktop-schemas gjs dbus-daemon
       - name: Test desktop packages
         if: matrix.target != 'windows'
-        run: go test -count=1 -race -vet=all ./...
+        run: go test -tags mygo_nowebview -count=1 -race -vet=all ./...
       - name: Build and package CLI and GUI
         id: package
         shell: bash

@@ -42,7 +42,7 @@ macOS 版未经 Apple 公证。Linux 图形界面需要 GTK 4.14 或更高版本
 
 **登录或联网失败怎么办？**
 
-电脑上点击状态下方的「查看错误详情」。急需访问校内资源时，可先断开本客户端，按 [学校指引](https://ncc.hust.edu.cn/wlyjsfw/fwlb/xbVPN.htm) 使用官方 aTrust 客户端。
+电脑上点击状态下方的「查看错误详情」。急需访问校内资源时，可先断开本客户端，按 [学校指引](https://imo.hust.edu.cn/wlyjsfw/fwlb/xywVPN1.htm) 使用官方 aTrust 客户端。
 
 **如何反馈问题？**
 

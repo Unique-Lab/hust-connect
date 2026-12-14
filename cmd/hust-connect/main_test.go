@@ -51,18 +51,23 @@ func isolateProxyJournal(t *testing.T) string {
 	for _, name := range []string{"HOME", "LOCALAPPDATA", "XDG_STATE_HOME", "XDG_CONFIG_HOME"} {
 		t.Setenv(name, dir)
 	}
-	path, err := state.DefaultPath()
-	if err != nil {
-		t.Fatal(err)
-	}
-	return filepath.Join(filepath.Dir(path), "system-proxy.json")
+	return filepath.Join(dir, "hust-connect", "system-proxy.json")
 }
 
-func TestStartupStopsBeforeLoginWithUnrecoverableProxy(t *testing.T) {
+func brokenProxyJournal(t *testing.T) string {
+	t.Helper()
+	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
+		t.Skip("the system proxy journal uses the OS account directory, not the test environment")
+	}
 	path := isolateProxyJournal(t)
 	if err := state.Save(path, []byte("broken journal")); err != nil {
 		t.Fatal(err)
 	}
+	return path
+}
+
+func TestStartupStopsBeforeLoginWithUnrecoverableProxy(t *testing.T) {
+	path := brokenProxyJournal(t)
 	for _, mode := range []controller.Mode{controller.ModeManual, controller.ModeTUN} {
 		cfg := options{loginMode: "browser", Options: controller.Options{Mode: mode, StateFile: filepath.Join(t.TempDir(), "session.json")}}
 		err := run(t.Context(), cfg)
@@ -134,6 +139,7 @@ func TestRunWithSavedSession(t *testing.T) {
 	}
 	gatewayHost := gateway.Listener.Addr().String()
 	stateData, err := json.Marshal(auth.ClientAuthData{
+		Gateway:  gatewayHost,
 		DeviceID: "00112233445566778899aabbccddeeff",
 		Cookies:  []auth.Cookie{{Host: gatewayHost, Scheme: "https", Name: "sid", Value: savedSID}},
 	})
@@ -377,18 +383,15 @@ func TestMalformedSessionRecoveryHint(t *testing.T) {
 }
 
 func TestDirectQRContinuesPastPendingDesktopRecovery(t *testing.T) {
-	path := isolateProxyJournal(t)
+	path := brokenProxyJournal(t)
 	for _, key := range []string{"XDG_CURRENT_DESKTOP", "WAYLAND_DISPLAY", "DISPLAY"} {
 		t.Setenv(key, "")
-	}
-	if err := state.Save(path, []byte("invalid journal")); err != nil {
-		t.Fatal(err)
 	}
 	cfg := options{loginMode: "qr", Options: controller.Options{Mode: controller.ModeManual, StateFile: t.TempDir()}}
 	if err := run(t.Context(), cfg); err == nil || !strings.Contains(err.Error(), "load session state") {
 		t.Fatalf("direct QR did not reach session load: %v", err)
 	}
-	if got, err := state.Load(path); err != nil || string(got) != "invalid journal" {
+	if got, err := state.Load(path); err != nil || string(got) != "broken journal" {
 		t.Fatalf("journal changed: %s, %v", got, err)
 	}
 }

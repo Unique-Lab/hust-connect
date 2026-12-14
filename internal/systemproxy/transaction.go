@@ -84,11 +84,11 @@ func ValidateEndpoint(addr string) (netip.AddrPort, error) {
 // Prepare claims the per-user proxy and restores an interrupted transaction
 // before a browser can start authentication through stale settings.
 func Prepare(ctx context.Context) (*Transaction, error) {
-	paths, err := proxyPaths()
+	path, err := proxyPath()
 	if err != nil {
 		return nil, err
 	}
-	t, err := paths.prepare(ctx, false)
+	t, err := prepare(ctx, path, false)
 	if err != nil {
 		return nil, err
 	}
@@ -102,26 +102,13 @@ func Prepare(ctx context.Context) (*Transaction, error) {
 	return t, nil
 }
 
-// Keep the lock in the proxy configuration scope, independent of the
-// session directory. A legacy journal is only replayed under both locks.
-type journalPaths struct {
-	current, legacy string
-}
-
-func proxyPaths() (journalPaths, error) {
+// Keep the lock in the proxy configuration scope, independent of the session directory.
+func proxyPath() (string, error) {
 	dir, err := proxyConfigDir()
 	if err != nil {
-		return journalPaths{}, fmt.Errorf("%w: %w", ErrRecoveryBlocked, err)
+		return "", fmt.Errorf("%w: %w", ErrRecoveryBlocked, err)
 	}
-	session, err := state.DefaultPath()
-	if err != nil {
-		return journalPaths{}, fmt.Errorf("%w: %w", ErrRecoveryBlocked, err)
-	}
-	const name = "system-proxy.json"
-	return journalPaths{
-		current: filepath.Join(dir, "hust-connect", name),
-		legacy:  filepath.Join(filepath.Dir(session), name),
-	}, nil
+	return filepath.Join(dir, "hust-connect", "system-proxy.json"), nil
 }
 
 func journalPossible(path string) bool {
@@ -129,17 +116,17 @@ func journalPossible(path string) bool {
 	return !errors.Is(err, os.ErrNotExist)
 }
 
-func (p journalPaths) possible() bool {
-	return journalPossible(p.current) || journalPossible(p.legacy) || machineClaimPending()
+func recoveryPending(path string) bool {
+	return journalPossible(path) || machineClaimPending()
 }
 
-func (paths journalPaths) prepare(ctx context.Context, keepSupersededJournal bool) (*Transaction, error) {
+func prepare(ctx context.Context, path string, keepSupersededJournal bool) (*Transaction, error) {
 	var t *Transaction
 	b, err := platformBackend()
 	if err == nil {
-		t, err = paths.claim(ctx, b, keepSupersededJournal)
+		t, err = claim(ctx, path, b, keepSupersededJournal)
 	}
-	if err != nil && paths.possible() {
+	if err != nil && recoveryPending(path) {
 		err = fmt.Errorf("%w: %w", ErrRecoveryBlocked, err)
 	}
 	return t, err
@@ -160,60 +147,23 @@ func lock(path string) (func(), error) {
 	return func() { _ = f.Close() }, nil
 }
 
-func (p journalPaths) claim(ctx context.Context, b backend, keep bool) (*Transaction, error) {
-	if err := os.MkdirAll(filepath.Dir(p.current), 0700); err != nil {
+func claim(ctx context.Context, path string, b backend, keep bool) (*Transaction, error) {
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		return nil, err
 	}
-	unlock, err := lock(p.current + ".lock")
+	unlock, err := lock(path + ".lock")
 	if err != nil {
 		return nil, err
 	}
-	t := &Transaction{backend: b, path: p.current, unlock: unlock}
+	t := &Transaction{backend: b, path: path, unlock: unlock}
 	if err = claimMachine(t); err == nil {
-		err = p.checkLegacy(t)
-	}
-	if err == nil {
 		err = t.restoreJournal(ctx, keep)
 	}
 	if err != nil {
 		t.unlock()
 		return nil, err
 	}
-	t.path = p.current
 	return t, nil
-}
-
-func (p journalPaths) checkLegacy(t *Transaction) error {
-	if p.legacy == p.current {
-		return nil
-	}
-	// Older clients lock only the legacy path, even on first use.
-	if err := os.MkdirAll(filepath.Dir(p.legacy), 0700); err != nil {
-		return err
-	}
-	// The two directories can be aliases (including case on Windows).
-	current, err := os.Stat(filepath.Dir(p.current))
-	if err != nil {
-		return err
-	}
-	legacy, err := os.Stat(filepath.Dir(p.legacy))
-	if err != nil || os.SameFile(current, legacy) {
-		return err
-	}
-	release, err := lock(p.legacy + ".lock")
-	if err != nil {
-		return err
-	}
-	previous := t.unlock
-	t.unlock = func() { release(); previous() }
-	if journalPossible(p.legacy) {
-		// There is no trustworthy ordering between independent records.
-		if journalPossible(p.current) {
-			return fmt.Errorf("%w: multiple system proxy recovery journals", ErrConflict)
-		}
-		t.path = p.legacy
-	}
-	return nil
 }
 
 func Recover(ctx context.Context) error {
@@ -227,14 +177,14 @@ func RecoverOnStartup(ctx context.Context) error {
 }
 
 func recoverProxy(ctx context.Context, keepSupersededJournal bool) error {
-	paths, err := proxyPaths()
+	path, err := proxyPath()
 	if err != nil {
 		return err
 	}
-	if !paths.possible() {
+	if !recoveryPending(path) {
 		return nil
 	}
-	t, err := paths.prepare(ctx, keepSupersededJournal)
+	t, err := prepare(ctx, path, keepSupersededJournal)
 	if err != nil {
 		return err
 	}
