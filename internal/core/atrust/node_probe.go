@@ -18,7 +18,7 @@ type nodeProbeResult struct {
 	LastError               error
 }
 
-func probeNode(ctx context.Context, address string, dial UnderlayDialer, config *tls.Config) (result nodeProbeResult) {
+func probeNode(ctx context.Context, address string, dial UnderlayDialer, config *tls.Config, firstSuccess bool) (result nodeProbeResult) {
 	ticker := time.NewTicker(500 * time.Millisecond)
 	defer ticker.Stop()
 	for range nodeProbeAttempts {
@@ -50,6 +50,9 @@ func probeNode(ctx context.Context, address string, dial UnderlayDialer, config 
 		}
 		result.SuccessCounter++
 		result.TotalDuration += elapsed
+		if firstSuccess {
+			break
+		}
 	}
 	return result
 }

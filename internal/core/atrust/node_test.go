@@ -99,7 +99,10 @@ func TestSelectBestNodes(t *testing.T) {
 	}
 	var mu sync.Mutex
 	probed := map[string]int{}
-	got, failures := selectBestNodes(t.Context(), groups, nil, func(addr string) nodeProbeResult {
+	got, failures := selectBestNodes(t.Context(), groups, nil, func(addr string, firstSuccess bool) nodeProbeResult {
+		if firstSuccess != (addr == "c:441" || addr == "f:441" || addr == "g:441") {
+			t.Errorf("unexpected probe policy for %s", addr)
+		}
 		mu.Lock()
 		defer mu.Unlock()
 		probed[addr]++
@@ -123,7 +126,7 @@ func TestCanceledNodeSelectionSkipsLAN(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	groups := map[string]NodeGroup{"group": {WAN: []string{"wan:441"}, LAN: []string{"lan:441"}}}
-	selectBestNodes(ctx, groups, nil, func(addr string) nodeProbeResult {
+	selectBestNodes(ctx, groups, nil, func(addr string, _ bool) nodeProbeResult {
 		if addr != "wan:441" {
 			t.Error("probed LAN after cancellation")
 		}

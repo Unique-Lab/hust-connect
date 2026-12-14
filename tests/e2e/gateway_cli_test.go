@@ -121,18 +121,26 @@ func TestCLIOAuthFailure(t *testing.T) {
 			l := browserLab(t)
 			n := gatewayNode(t, l)
 			g := newGateway(t, l.cert, n.Addr, l.sid, l.events)
-			mode, limit := scenario, "20s"
+			// Leave room for a slow Chrome launch before testing the OAuth outcome.
+			mode, limit := scenario, "40s"
+			launchWait := 30 * time.Second
 			if scenario == "cancel" || scenario == "timeout" {
 				mode = "hold"
 			}
 			if scenario == "timeout" {
 				limit = "5s"
+				launchWait = 10 * time.Second
 			}
 			g.enableOAuth(mode, "")
 			p := l.start(t, g.addr, "--login=browser", "--login-timeout="+limit)
-			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			ctx, cancel := context.WithTimeout(t.Context(), launchWait)
 			defer cancel()
 			if !l.events.wait(ctx, "gateway", "authorize") {
+				stage := "before-launch"
+				if _, err := os.Stat(filepath.Join(l.dir, "chrome.pid")); err == nil {
+					stage = "before-authorize"
+				}
+				l.events.add("browser", "startup-timeout", "", stage)
 				t.Fatal("Chrome did not open the authorization URL")
 			}
 			if scenario == "cancel" {

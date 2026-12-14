@@ -78,14 +78,14 @@ func (e *NodeProbeError) record(err error) {
 }
 
 func (c *Control) probeNodes(ctx context.Context, catalog nodeCatalog, config *tls.Config, incumbent map[string]string) (map[string]string, *NodeProbeError) {
-	return selectBestNodes(ctx, catalog.groups, incumbent, func(addr string) nodeProbeResult {
-		return probeNode(ctx, addr, c.underlayDialer, config)
+	return selectBestNodes(ctx, catalog.groups, incumbent, func(addr string, firstSuccess bool) nodeProbeResult {
+		return probeNode(ctx, addr, c.underlayDialer, config, firstSuccess)
 	})
 }
 
 // Limit concurrent groups while probing the addresses in each class together.
 // Each group can fall back to LAN as soon as its own WAN probes finish.
-func selectBestNodes(ctx context.Context, groups map[string]NodeGroup, incumbent map[string]string, probe func(string) nodeProbeResult) (map[string]string, *NodeProbeError) {
+func selectBestNodes(ctx context.Context, groups map[string]NodeGroup, incumbent map[string]string, probe func(string, bool) nodeProbeResult) (map[string]string, *NodeProbeError) {
 	queue := make(chan string, len(groups))
 	for id := range groups {
 		queue <- id
@@ -108,10 +108,12 @@ func selectBestNodes(ctx context.Context, groups map[string]NodeGroup, incumbent
 						continue
 					}
 					// The catalog contains only normalized host:port pairs.
+					// On startup a lone candidate needs no comparative score.
+					firstSuccess := incumbent == nil && len(addresses) == 1
 					results := make([]nodeProbeResult, len(addresses))
 					var probes sync.WaitGroup
 					for i, addr := range addresses {
-						probes.Go(func() { results[i] = probe(addr) })
+						probes.Go(func() { results[i] = probe(addr, firstSuccess) })
 					}
 					probes.Wait()
 					mu.Lock()

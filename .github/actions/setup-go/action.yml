@@ -1,0 +1,49 @@
+# SPDX-FileCopyrightText: 2026 hc authors
+# SPDX-License-Identifier: AGPL-3.0-only
+
+name: Set up Go and restore build inputs
+description: Cache modules and compiled packages by toolchain and workload.
+inputs:
+  scope:
+    description: Runner image and target or test suite
+    required: true
+  extra-hash:
+    description: Additional dependency hash for nested modules
+    default: ''
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-go@v7
+      id: go
+      with:
+        go-version-file: go.mod
+        cache: false
+    - name: Locate Go caches
+      id: paths
+      shell: bash
+      run: |
+        echo "modules=$(go env GOMODCACHE)" >> "$GITHUB_OUTPUT"
+        echo "build=$(go env GOCACHE)" >> "$GITHUB_OUTPUT"
+    # Store module downloads once. Go extracts them on demand, so archiving
+    # their expanded source trees too would duplicate the same dependencies.
+    - uses: actions/cache@v5
+      id: cache
+      with:
+        path: |
+          ${{ steps.paths.outputs.modules }}/cache/download
+          ${{ steps.paths.outputs.build }}
+        key: go-${{ runner.os }}-${{ runner.arch }}-${{ inputs.scope }}-${{ steps.go.outputs.go-version }}-${{ hashFiles('go.mod', 'go.sum') }}${{ inputs.extra-hash }}
+        restore-keys: |
+          go-${{ runner.os }}-${{ runner.arch }}-${{ inputs.scope }}-${{ steps.go.outputs.go-version }}-
+    - name: Report Go cache result
+      shell: bash
+      env:
+        HIT: ${{ steps.cache.outputs.cache-hit }}
+        SCOPE: ${{ inputs.scope }}
+      run: |
+        case "$HIT" in
+          true) result="exact hit" ;;
+          false) result="partial hit" ;;
+          *) result="miss" ;;
+        esac
+        echo "Go cache ($SCOPE) — $result" >> "$GITHUB_STEP_SUMMARY"
