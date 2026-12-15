@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"os/exec"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -20,11 +21,25 @@ import (
 	"github.com/Unique-Lab/hust-connect/internal/authchallenge"
 )
 
+func findTestChrome() string {
+	for _, browser := range browserCandidates() {
+		if browser.name != "Chrome" && browser.name != "Chromium" {
+			continue
+		}
+		for _, candidate := range browser.paths {
+			if path, err := exec.LookPath(candidate); err == nil {
+				return path
+			}
+		}
+	}
+	return ""
+}
+
 func TestBrowserOAuth2Handoff(t *testing.T) {
 	if os.Getenv("HUST_CONNECT_TEST_BROWSER") != "1" {
 		t.Skip("set HUST_CONNECT_TEST_BROWSER=1 to run Chrome integration")
 	}
-	browser := findOAuth2Browser()
+	browser := findTestChrome()
 	if browser == "" {
 		t.Fatal("Chrome or Chromium is required")
 	}

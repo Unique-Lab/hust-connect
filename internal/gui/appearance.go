@@ -31,6 +31,7 @@ func resource(path string) []byte {
 // Give each embedded face its own alias so titles select the actual 650
 // face without relying on the platform's nearest-weight match.
 const (
+	monoFamily  = "HC Connect Mono"
 	bodyFamily  = "HC Connect Text"
 	titleFamily = "HC Connect Title"
 )
@@ -41,7 +42,10 @@ func registerFonts() error {
 	if err := ui.RegisterFont(resource("fonts/Connect-Regular.ttf"), bodyFamily); err != nil {
 		return err
 	}
-	return ui.RegisterFont(resource("fonts/Connect-Semibold.ttf"), titleFamily)
+	if err := ui.RegisterFont(resource("fonts/Connect-Semibold.ttf"), titleFamily); err != nil {
+		return err
+	}
+	return ui.RegisterFont(resource("fonts/Connect-Mono.ttf"), monoFamily)
 }
 
 func glyph(name string) *ui.SVG {
@@ -68,7 +72,7 @@ func (w *sessionWindow) view() {
 		ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), centered, s.Font(bodyFamily), s.FontSize(14), s.TextColor(s.Hex(ink)), ui.GradientFill(ui.LinearGradient{From: s.Hex(top), To: s.Hex(bottom), Angle: 180})).Children(func() {
 			w.titleBar(dark)
 			ui.Box().Style(s.Width(homeWidth), s.Height(homeHeight)).Children(func() {
-				ui.Show(func() bool { return w.qr.Get() != nil || w.qrExpired.Get() }, w.qrView, func() {
+				ui.Show(func() bool { return w.qr.Get() != nil || w.qrExpired.Get() || w.qrPending.Get() != "" }, w.qrView, func() {
 					w.home(skin, panelColors(dark))
 					ui.DynamicOn(w.page.Get, func(page string) {
 						if page != "" {
@@ -106,27 +110,69 @@ func (w *sessionWindow) home(skin string, c sheetColors) {
 		})
 		ui.Text(func() string { return w.face.Get().status }).Style(s.FontSize(24), titleFont)
 	})
-	ui.ButtonBase().Group().Style(at(32, 72, 288, 30), centered).Disabled(func() bool { return !w.face.Get().interactive }).OnClick(func() { w.page.Set("连接详情") }).Children(func() {
+	ui.ButtonBase().Group().Style(at(32, 72, 288, 30), centered, s.Disabled(s.Opacity(1))).Disabled(func() bool { return !w.face.Get().interactive }).OnClick(func() { w.page.Set("连接详情") }).Children(func() {
 		ui.Text(func() string {
 			f := w.face.Get()
 			if f.interactive {
 				return f.detail + "  ›"
 			}
 			return f.detail
-		}).Style(s.FontSize(13), s.Dynamic(func() s.Attr {
-			if w.face.Get().interactive {
-				return s.Of(s.TextColor(c.alert), s.GroupHover(s.Underline(true)))
+		}).Style(s.FontSize(14), s.Dynamic(func() s.Attr {
+			f := w.face.Get()
+			if f.interactive {
+				color := c.ink
+				if f.issue != "" {
+					color = c.alert
+				}
+				return s.Of(s.TextColor(color), s.GroupHover(s.Underline(true)))
 			}
-			return s.TextColor(c.dim)
+			return s.Of(s.TextColor(c.dim), s.When(f.status == "已连接", s.Font(monoFamily)))
 		}))
 	})
 	// Track end centers are (116, 46) and (202, 46) in the 306×92 artwork.
 	part("track.png", at(23, 118, 306, 92))
-	travel := ui.AnimateTo(func() float32 { return w.face.Get().travel }, ui.Animation{Duration: 180 * time.Millisecond})
+	offset := ui.NewSignal(float32(0))
+	travel := ui.AnimateTo(func() float32 { return min(86, max(0, w.face.Get().travel+offset.Get())) }, ui.Animation{Duration: 140 * time.Millisecond})
+	var pressX, origin float32
+	var dragging bool
+	pointer := func(e ui.PointerEvent) {
+		if e.Button != 0 {
+			return
+		}
+		switch e.Kind {
+		case ui.PointerPress:
+			pressX, origin, dragging = e.X, w.face.Peek().travel, false
+		case ui.PointerMove:
+			dx := e.X - pressX
+			if dragging || dx > 5 || dx < -5 {
+				dragging = true
+				offset.Set(dx)
+			}
+		case ui.PointerCancel:
+			dragging = false
+			offset.Set(0)
+		case ui.PointerRelease:
+			offset.Set(0)
+			if dragging {
+				// PointerRelease precedes the button's click. Consume that click even
+				// when a short drag springs back to its starting position.
+				ui.Current().After(0, func() { dragging = false })
+				dx := e.X - pressX
+				if w.face.Peek().travel == origin && ((origin == 0 && dx >= 43) || (origin == 86 && dx <= -43)) {
+					w.toggle()
+				}
+			}
+		}
+	}
 	// The lower bevel puts the visible center 5 px below center in the 3x asset.
 	ui.ButtonBase().Group().Style(at(96, 121, 172, 86), s.Radius(43), s.Disabled(s.Opacity(.58))).
 		Label(func() string { return w.face.Get().action }).
-		Disabled(func() bool { return w.face.Get().disabled }).OnClick(w.toggle).Children(func() {
+		Tooltip(func() string { return w.face.Get().action }).OnPointer(pointer).
+		Disabled(func() bool { return w.face.Get().disabled }).OnClick(func() {
+		if !dragging {
+			w.toggle()
+		}
+	}).Children(func() {
 		part("thumb.png", s.Of(s.Dynamic(func() s.Attr { return at(2+travel.Get(), 3-5.0/3, 82, 80) }), s.GroupPressed(s.Y(2))))
 		ui.Box().Style(s.Dynamic(func() s.Attr { return at(8+travel.Get(), 8, 70, 70) }), s.Radius(35), s.GroupHover(s.Background(s.Hex("#ffcc8844")), s.Shadow(s.BoxShadow{Blur: 10, Color: s.Hex("#ff96385a")})), s.GroupPressed(s.Y(2), s.Background(s.Hex("#32180022"))))
 	})
@@ -144,7 +190,7 @@ func (w *sessionWindow) home(skin string, c sheetColors) {
 	part("vents.svg", at(117, 328, 118, 24))
 	key := func(x float32, name, label string, tap func()) {
 		part("key.png", at(x, 318, 44, 44))
-		ui.ButtonBase().Label(label).Style(
+		ui.ButtonBase().Label(label).Tooltip(label).Style(
 			at(x+4, 322, 36, 36), centered, s.Radius(12),
 			s.Hover(s.Background(c.keyHover)), s.Pressed(s.Y(1), s.Background(c.recess)),
 		).OnClick(tap).Children(func() {

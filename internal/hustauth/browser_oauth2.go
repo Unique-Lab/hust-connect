@@ -20,21 +20,12 @@ import (
 var ErrBrowserStart = errors.New("start authorization browser")
 
 func (h *handler) browserOAuth2(ctx context.Context, challenge authchallenge.ExternalLoginChallenge) (authchallenge.ExternalLoginResponse, error) {
-	path := h.browserExecutable
-	if path != "" {
-		var err error
-		path, err = resolveBrowserExecutable(path)
-		if err != nil {
-			return authchallenge.ExternalLoginResponse{}, err
-		}
-	} else {
-		path = findOAuth2Browser()
-	}
-	if path == "" {
+	path, err := ResolveBrowserExecutable(h.browserExecutable)
+	if err != nil {
 		if h.output != nil {
-			return authchallenge.ExternalLoginResponse{}, errors.New("Chrome or Chromium was not found; install one or use --login=qr")
+			return authchallenge.ExternalLoginResponse{}, fmt.Errorf("%w; use --login=qr", err)
 		}
-		return authchallenge.ExternalLoginResponse{}, fmt.Errorf("%w; set a browser path or choose QR login", ErrBrowserUnavailable)
+		return authchallenge.ExternalLoginResponse{}, err
 	}
 	if h.output != nil {
 		_, _ = fmt.Fprintln(h.output, "Complete school authorization in the temporary browser window. Close the window or press Ctrl+C to cancel.")

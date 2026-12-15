@@ -1,9 +1,10 @@
 # SPDX-FileCopyrightText: 2026 hc authors
 # SPDX-License-Identifier: AGPL-3.0-only
-"""Refresh checked-in fonts with fontTools (and brotli for WOFF2).
+"""Refresh checked-in fonts with fontTools, brotli and ttfautohint-py.
 
-Run from the repository root. Both platforms ship the same two faces.
+Run from the repository root. Both platforms share the body and title fonts. Mono is desktop only.
   python3 scripts/subset-fonts.py gui InterVariable.woff2 NotoSansSC_VF.ttf
+  python3 scripts/subset-fonts.py mono JetBrainsMonoNL-Regular.ttf
   python3 scripts/subset-fonts.py android /usr/share/fonts/opentype/noto
 """
 
@@ -72,6 +73,14 @@ def android_chars():
     return characters(p for p in ANDROID.rglob("*") if p.suffix in (".java", ".xml"))
 
 
+def hint_desktop_font(path):
+    from ttfautohint import ttfautohint
+
+    data = ttfautohint(in_buffer=path.read_bytes(), hinting_range_max=20,
+                       hinting_limit=20, epoch=0)
+    path.write_bytes(data)
+
+
 def desktop_fonts(inter, noto):
     chars = characters(p for p in GUI.glob("*.go") if not p.name.endswith("_test.go"))
     chars.update(android_chars())
@@ -87,6 +96,21 @@ def desktop_fonts(inter, noto):
             if record.nameID in names:
                 record.string = names[record.nameID].encode(record.getEncoding())
         save_face(font, name)
+        hint_desktop_font(FONTS / f"Connect-{name}.ttf")
+
+
+def clock_font(path):
+    font = TTFont(path, recalcTimestamp=False)
+    sub = subset.Subsetter()
+    sub.populate(text="0123456789: ")
+    sub.subset(font)
+    names = {1: "HC Connect Mono", 2: "Regular", 3: "HCConnectMono-Regular",
+             4: "HC Connect Mono Regular", 6: "HCConnectMono-Regular",
+             16: "HC Connect Mono", 17: "Regular"}
+    for record in font["name"].names:
+        if record.nameID in names:
+            record.string = names[record.nameID].encode(record.getEncoding())
+    font.save(FONTS / "Connect-Mono.ttf")
 
 
 def android_fonts(directory):
@@ -103,6 +127,8 @@ def android_fonts(directory):
 if __name__ == "__main__":
     if len(sys.argv) == 4 and sys.argv[1] == "gui":
         desktop_fonts(*sys.argv[2:])
+    elif len(sys.argv) == 3 and sys.argv[1] == "mono":
+        clock_font(sys.argv[2])
     elif len(sys.argv) == 3 and sys.argv[1] == "android":
         android_fonts(Path(sys.argv[2]))
     else:
