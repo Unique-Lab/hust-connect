@@ -81,7 +81,6 @@ type l3TunnelConn struct {
 	authWake          chan struct{}
 	writeFrameHook    func([]byte) error
 	dataStream        *buffer.View
-	limited           io.LimitedReader
 	header            [2]byte
 }
 
@@ -149,7 +148,7 @@ type trustEnv struct {
 type packetMeta struct {
 	srcIP, dstIP     [4]byte
 	srcPort, dstPort uint16
-	proto            int
+	proto            uint8
 }
 
 type frame struct {
@@ -224,13 +223,14 @@ func (c *l3TunnelConn) readLoop() {
 }
 
 func (c *l3TunnelConn) refreshIncomingConntrack(packet []byte) {
-	meta, err := buildPacketMeta(packet)
+	parsed, err := parsePacket(packet)
 	if err != nil {
 		return
 	}
+	meta := parsed.meta
 	meta.srcIP, meta.dstIP = meta.dstIP, meta.srcIP
 	meta.srcPort, meta.dstPort = meta.dstPort, meta.srcPort
-	c.conntrackMgr.trackPacket(c.epoch, meta, "", packet, true)
+	c.conntrackMgr.trackPacketObserved(c.epoch, meta, "", parsed.observation, true)
 }
 
 // A full data queue must not stall control frames on the same stream.
@@ -316,10 +316,12 @@ func (c *l3TunnelConn) readFrame() (frame, error) {
 	} else {
 		fr.payload = buffer.NewView(size)
 	}
-	c.limited = io.LimitedReader{R: c.reader, N: int64(size)}
-	if _, err := fr.payload.ReadFrom(&c.limited); err != nil || c.limited.N != 0 {
+	fr.payload.Grow(size)
+	data := fr.payload.AsSlice()
+	data = data[len(data)-size:]
+	if _, err := io.ReadFull(c.reader, data); err != nil {
 		fr.payload.Release()
-		if err == nil {
+		if err == io.EOF {
 			err = io.ErrUnexpectedEOF
 		}
 		return frame{}, err
@@ -328,23 +330,27 @@ func (c *l3TunnelConn) readFrame() (frame, error) {
 }
 
 func (c *l3TunnelConn) WritePacket(meta packetMeta, appID string, pkt header.IPv4) error {
-	ct := c.conntrackMgr.trackPacket(c.epoch, meta, appID, pkt, false)
+	var observation packetObservation
+	if len(pkt) != 0 && pkt.FragmentOffset() == 0 {
+		observation = observePacketHeader(pkt)
+	}
+	return c.writePacketObserved(meta, appID, pkt, observation)
+}
+
+func (c *l3TunnelConn) writePacketObserved(meta packetMeta, appID string, pkt header.IPv4, observation packetObservation) error {
+	ct := c.conntrackMgr.trackPacketObserved(c.epoch, meta, appID, observation, false)
 	if ct == nil {
 		return net.ErrClosed
 	}
 	ct.sendMu.Lock()
 	defer ct.sendMu.Unlock()
 
-	token, authErr, authenticated := c.conntrackMgr.authResult(c.epoch, ct)
-	if authenticated {
-		if authErr != nil {
-			return authErr
-		}
-		return c.writeAuthenticatedPacket(token, pkt)
+	token, authErr, authenticated := c.conntrackMgr.packetAuthResult(c.epoch, ct, pkt)
+	if authErr != nil {
+		return authErr
 	}
-
-	if err := c.conntrackMgr.cachePacket(c.epoch, ct, pkt); err != nil {
-		return err
+	if authenticated {
+		return c.writeAuthenticatedPacket(token, pkt)
 	}
 	c.notifyAuth()
 	return nil
@@ -514,26 +520,24 @@ func buildAuthRequest(info clientInfo, signKey []byte, ct *conntrack) ([]byte, e
 	meta := ct.key
 	src, dst := netip.AddrFrom4(meta.srcIP), netip.AddrFrom4(meta.dstIP)
 	url := fmt.Sprintf("%s:%s:%d", protoName(meta.proto), dst, meta.dstPort)
-	env := tunnelEnv("hust-connect", "/usr/bin/hust-connect")
-
 	req := authRequestIP{
 		Sid:           sid.sid,
 		AppID:         ct.appID,
 		URL:           url,
 		DeviceID:      info.deviceID,
 		ConnectionID:  info.connectionID,
-		Env:           &env,
+		Env:           &l3AuthEnv,
 		ConntrackHash: ct.authID,
 		Lang:          langFromEnv(),
 		IP: authIP{
 			Atype:    l3IPv4AddressType,
-			Protocol: meta.proto,
+			Protocol: int(meta.proto),
 			DestAddr: dst.String(),
 			DestPort: meta.dstPort,
 			SrcAddr:  src.String(),
 			SrcPort:  meta.srcPort,
 		},
-		ProcHash: env.Application.Runtime.Process.Fingerprint,
+		ProcHash: l3AuthEnv.Application.Runtime.Process.Fingerprint,
 	}
 
 	unsigned, err := json.Marshal(req)
@@ -541,8 +545,17 @@ func buildAuthRequest(info clientInfo, signKey []byte, ct *conntrack) ([]byte, e
 		return nil, err
 	}
 	req.XRequestSig = auth.Signature(signKey, unsigned)
+	if signed, ok := appendRequestSignature(unsigned, req.XRequestSig); ok {
+		return signed, nil
+	}
 	return json.Marshal(req)
 }
+
+var (
+	l3AuthEnv       = tunnelEnv("hust-connect", "/usr/bin/hust-connect")
+	chromeTunnelEnv = tunnelEnv("google-chrome-stable", "/usr/bin/google-chrome-stable")
+	sshTunnelEnv    = tunnelEnv("ssh", "/usr/bin/ssh")
+)
 
 func tunnelEnv(name, path string) trustEnv {
 	var env trustEnv
@@ -690,7 +703,7 @@ func extractVIP(payload []byte) net.IP {
 	return net.ParseIP(values.VIP).To4()
 }
 
-func protoName(proto int) string {
+func protoName(proto uint8) string {
 	switch proto {
 	case 6:
 		return "tcp"

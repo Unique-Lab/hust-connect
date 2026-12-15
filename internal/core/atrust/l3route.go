@@ -18,7 +18,7 @@ func (c *L3Conn) BindRoute(proto uint8, localPort uint16, dst netip.AddrPort, ro
 }
 
 func (c *L3Conn) selectL3Resource(meta packetMeta, protocol string, port int) (L3Route, bool) {
-	key := flowRouteKey{uint8(meta.proto), meta.srcPort, netip.AddrPortFrom(netip.AddrFrom4(meta.dstIP), meta.dstPort)}
+	key := flowRouteKey{meta.proto, meta.srcPort, netip.AddrPortFrom(netip.AddrFrom4(meta.dstIP), meta.dstPort)}
 	if rule, bound := c.flowRoutes.Load(key); bound {
 		return *rule.(*L3Route), true
 	}

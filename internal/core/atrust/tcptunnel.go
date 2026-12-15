@@ -74,6 +74,9 @@ func marshalTCPTunnelAuthRequest(request tcpTunnelAuthRequest, signKey []byte) (
 		return nil, fmt.Errorf("failed to marshal tcp tunnel auth request: %w", err)
 	}
 	request.XRequestSig = auth.Signature(signKey, unsigned)
+	if signed, ok := appendRequestSignature(unsigned, request.XRequestSig); ok {
+		return signed, nil
+	}
 	signed, err := json.Marshal(request)
 	if err != nil {
 		return nil, fmt.Errorf("failed to marshal signed tcp tunnel auth request: %w", err)
@@ -242,6 +245,101 @@ func (c *tcpTunnelConn) Write(b []byte) (int, error) {
 	return written, nil
 }
 
+func (c *tcpTunnelConn) WriteTo(w io.Writer) (int64, error) {
+	c.readMu.Lock()
+	defer c.readMu.Unlock()
+	if c.raw {
+		return io.Copy(w, c.reader)
+	}
+	buf := getFrame(32 << 10)
+	defer framePool.Put(buf)
+	var total int64
+	for {
+		for c.remaining == 0 {
+			header, err := c.reader.Peek(4)
+			if err != nil {
+				if err == io.EOF {
+					if len(header) == 0 {
+						return total, nil
+					}
+					err = io.ErrUnexpectedEOF
+				}
+				return total, err
+			}
+			kind := binary.BigEndian.Uint16(header)
+			length := binary.BigEndian.Uint16(header[2:])
+			_, _ = c.reader.Discard(4)
+			switch kind {
+			case 0x0100:
+				c.remaining = int(length)
+			case 0x0101:
+				return total, nil
+			default:
+				return total, fmt.Errorf("unexpected TCP tunnel data frame header: %04x %04x", kind, length)
+			}
+		}
+		n, readErr := c.reader.Read(buf.payload[:min(c.remaining, len(buf.payload))])
+		c.remaining -= n
+		for written := 0; written < n; {
+			m, err := w.Write(buf.payload[written:n])
+			if m > 0 {
+				written += m
+				total += int64(m)
+			}
+			if err != nil {
+				return total, err
+			}
+			if m == 0 {
+				return total, io.ErrShortWrite
+			}
+		}
+		if readErr != nil {
+			if c.remaining > 0 {
+				if readErr == io.EOF {
+					return total, io.ErrUnexpectedEOF
+				}
+				return total, readErr
+			}
+			if readErr == io.EOF {
+				return total, nil
+			}
+			return total, readErr
+		}
+	}
+}
+
+func (c *tcpTunnelConn) ReadFrom(r io.Reader) (int64, error) {
+	if c.raw {
+		c.writeMu.Lock()
+		defer c.writeMu.Unlock()
+		return io.Copy(c.Conn, r)
+	}
+	buf := getFrame(4 + 0xffff)
+	defer framePool.Put(buf)
+	var total int64
+	for {
+		n, readErr := r.Read(buf.payload[4:])
+		if n > 0 {
+			frame := buf.payload[:4+n]
+			frame[0], frame[1] = 1, 0
+			binary.BigEndian.PutUint16(frame[2:4], uint16(n))
+			c.writeMu.Lock()
+			err := writeFull(c.Conn, frame)
+			c.writeMu.Unlock()
+			if err != nil {
+				return total, err
+			}
+			total += int64(n)
+		}
+		if readErr != nil {
+			if readErr == io.EOF {
+				return total, nil
+			}
+			return total, readErr
+		}
+	}
+}
+
 func (c *tcpTunnelConn) CloseWrite() error {
 	c.closeWriteOnce.Do(func() {
 		c.writeMu.Lock()
@@ -283,11 +381,10 @@ func (c *DataPlane) DialTCP(ctx context.Context, addr netip.AddrPort, route TCPR
 	if nodeAddr == "" {
 		return nil, fmt.Errorf("no available aTrust node for group %q", route.NodeGroupID)
 	}
-	procName := "google-chrome-stable"
+	env := chromeTunnelEnv
 	if addr.Port() == 22 {
-		procName = "ssh"
+		env = sshTunnelEnv
 	}
-	env := tunnelEnv(procName, "/usr/bin/"+procName)
 	realDstHost, destAddr, destIP := tcpTunnelDestinations(addr, route)
 	authRequest := tcpTunnelAuthRequest{
 		SID:          sid.sid,

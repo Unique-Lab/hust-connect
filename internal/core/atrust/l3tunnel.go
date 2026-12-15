@@ -37,6 +37,10 @@ type TransportSetup struct {
 	tunnelTLS    *tls.Config
 }
 
+// activeConnMap is a read-only snapshot for established L3 groups. Mutations
+// publish a new map under connsMu; getConn avoids the lock on its fast path.
+type activeConnMap map[string]*l3TunnelConn
+
 // DataPlane owns TCP tunnel dialing, L3 connections, VIP and flow state.
 type DataPlane struct {
 	ctx       context.Context
@@ -44,13 +48,14 @@ type DataPlane struct {
 	cancel    context.CancelCauseFunc
 	gatewayMu sync.Mutex
 
-	groups            map[string]*l3Group
-	connsMu           sync.Mutex
-	pendingBytes      atomic.Int64
-	reconnectAttempts atomic.Uint64
-	packetDrops       l3PacketDropCounters
-	connect           func(context.Context, string, *conntrackMgr) (*l3TunnelConn, error)
-	reconnectInterval time.Duration
+	groups             map[string]*l3Group
+	connsMu            sync.Mutex
+	activeConnSnapshot atomic.Pointer[activeConnMap]
+	pendingBytes       atomic.Int64
+	reconnectAttempts  atomic.Uint64
+	packetDrops        l3PacketDropCounters
+	connect            func(context.Context, string, *conntrackMgr) (*l3TunnelConn, error)
+	reconnectInterval  time.Duration
 
 	// vipMu serializes address changes with L3 publication, node refresh and shutdown.
 	// Publish in order vipMu -> connsMu -> manager.mu.
@@ -194,6 +199,7 @@ func (t *DataPlane) closeGroups() {
 	t.connsMu.Lock()
 	groups := t.groups
 	t.groups = nil
+	t.publishActiveLocked()
 	t.connsMu.Unlock()
 	t.applyVIP = nil
 	t.vipMu.Unlock()
@@ -228,7 +234,27 @@ func (g *l3Group) finishLocked() {
 	g.connecting = nil
 }
 
+func (t *DataPlane) publishActiveLocked() {
+	active := make(activeConnMap)
+	for id, group := range t.groups {
+		if group.conn != nil {
+			active[id] = group.conn
+		}
+	}
+	t.activeConnSnapshot.Store(&active)
+}
+
 func (t *DataPlane) getConn(id string) (*l3TunnelConn, error) {
+	if active := t.activeConnSnapshot.Load(); active != nil {
+		if conn := (*active)[id]; conn != nil {
+			select {
+			case <-t.ctx.Done():
+				return nil, net.ErrClosed
+			default:
+				return conn, nil
+			}
+		}
+	}
 	t.connsMu.Lock()
 	if t.ctx.Err() != nil {
 		t.connsMu.Unlock()
@@ -281,6 +307,7 @@ func (t *DataPlane) retireConn(id string, conn *l3TunnelConn) {
 	if g.manager != nil {
 		g.manager.advanceEpoch()
 	}
+	t.publishActiveLocked()
 	t.ensureLocked(id, g, false)
 	t.connsMu.Unlock()
 	_ = conn.Close()
@@ -423,6 +450,7 @@ func (t *DataPlane) publishConn(nodeGroupID string, group *l3Group, conn *l3Tunn
 		}
 	}
 	group.finishLocked()
+	t.publishActiveLocked()
 	return true
 }
 

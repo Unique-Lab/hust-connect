@@ -34,7 +34,7 @@ import (
 )
 
 func (m *conntrackMgr) getOrCreate(epoch uint64, key packetMeta, appID string) *conntrack {
-	return m.trackPacket(epoch, key, appID, nil, false)
+	return m.trackPacketObserved(epoch, key, appID, packetObservation{}, false)
 }
 
 func testSID() (sessionTicket, error) { return sessionTicket{sid: "sid"}, nil }
@@ -503,6 +503,32 @@ func TestReadFrameHandlesSplitAndCoalescedFrames(t *testing.T) {
 	defer heartbeatFrame.payload.Release()
 	if heartbeatFrame.cmd != cmdHeartbeatResp || heartbeatFrame.status != 0 || heartbeatFrame.payload.Size() != 0 {
 		t.Fatalf("heartbeat frame = %#v", heartbeatFrame)
+	}
+}
+
+func TestAuthTupleRejectsOutOfRangeProtocol(t *testing.T) {
+	m := newConntrackMgr()
+	key := packetMeta{srcIP: [4]byte{192, 0, 2, 1}, dstIP: [4]byte{192, 0, 2, 2}, srcPort: 12345, dstPort: 443, proto: 6}
+	ct := m.getOrCreate(m.epoch, key, "app")
+	if err := m.cachePacket(m.epoch, ct, []byte{1}); err != nil {
+		t.Fatal(err)
+	}
+	m.nextAuthBatch(m.epoch, 1)
+	for _, protocol := range []int{-250, 262} {
+		ip := authIP{Atype: l3IPv4AddressType, Protocol: protocol, SrcAddr: "192.0.2.1", DestAddr: "192.0.2.2", SrcPort: 12345, DestPort: 443}
+		if got := m.getByAuthResponseIP(ip); got != nil {
+			t.Errorf("protocol %d matched flow %d", protocol, got.authID)
+		}
+	}
+}
+
+func TestReadFrameRejectsMissingPayload(t *testing.T) {
+	for _, payload := range [][]byte{nil, {'o'}} {
+		data := append([]byte{l3Version, cmdAuthResp, 0x84, 0, 2}, payload...)
+		conn := &l3TunnelConn{reader: bufio.NewReader(bytes.NewReader(data))}
+		if _, err := conn.readFrame(); !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Errorf("payload %q error = %v, want unexpected EOF", payload, err)
+		}
 	}
 }
 
@@ -1044,6 +1070,42 @@ func TestPendingPacketsFlushInOrderAfterAuthentication(t *testing.T) {
 	}
 }
 
+func TestBuildAuthRequestPreservesSignedJSONBytes(t *testing.T) {
+	info := clientInfo{
+		sidProvider: func() (sessionTicket, error) { return sessionTicket{sid: "sid\"\\\n\u2026"}, nil },
+		deviceID:    "device\"\\<>&", connectionID: "connection\n",
+	}
+	meta := packetMeta{proto: 6, srcIP: [4]byte{192, 0, 2, 1}, dstIP: [4]byte{198, 51, 100, 2}, srcPort: 12345, dstPort: 443}
+	ct := &conntrack{key: meta, appID: "app\"\\\n", authID: 42}
+	key := []byte("signing-key")
+
+	encoded, err := buildAuthRequest(info, key, ct)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var signed authRequestIP
+	if err := json.Unmarshal(encoded, &signed); err != nil {
+		t.Fatal(err)
+	}
+	signature := signed.XRequestSig
+	signed.XRequestSig = ""
+	unsigned, err := json.Marshal(signed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if signature != auth.Signature(key, unsigned) {
+		t.Fatal("signature does not cover the canonical unsigned JSON")
+	}
+	signed.XRequestSig = signature
+	want, err := json.Marshal(signed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(encoded, want) {
+		t.Fatalf("encoded request changed:\n got %s\nwant %s", encoded, want)
+	}
+}
+
 func TestBuildAuthRequestMatchesOfficialFieldOrderAndSignature(t *testing.T) {
 	info := clientInfo{sidProvider: testSID, deviceID: "device", connectionID: "connection"}
 	meta := packetMeta{
@@ -1168,7 +1230,7 @@ func TestAuthResponseFallsBackToIPTuple(t *testing.T) {
 	response, err := json.Marshal(authResponseIP{Data: authResponseIPData{
 		ConnectToken: "token",
 		IP: authIP{
-			Atype: l3IPv4AddressType, Protocol: meta.proto,
+			Atype: l3IPv4AddressType, Protocol: int(meta.proto),
 			SrcAddr: netip.AddrFrom4(meta.srcIP).String(), SrcPort: meta.srcPort,
 			DestAddr: netip.AddrFrom4(meta.dstIP).String(), DestPort: meta.dstPort,
 		},
@@ -1514,12 +1576,12 @@ func TestIncomingPacketRefreshesReverseConntrack(t *testing.T) {
 
 func TestConntrackKeyIncludesTransportProtocol(t *testing.T) {
 	meta := packetMeta{
-		proto: int(header.TCPProtocolNumber),
+		proto: uint8(header.TCPProtocolNumber),
 		srcIP: [4]byte{192, 0, 2, 1}, dstIP: [4]byte{198, 51, 100, 1},
 		srcPort: 12345, dstPort: 443,
 	}
 	tcpKey := meta
-	meta.proto = int(header.UDPProtocolNumber)
+	meta.proto = uint8(header.UDPProtocolNumber)
 	udpKey := meta
 	if tcpKey == udpKey {
 		t.Fatalf("TCP and UDP conntrack keys collided: %+v", tcpKey)
@@ -1822,7 +1884,7 @@ func TestAuthTupleRequiresUniqueProtocolMatch(t *testing.T) {
 	manager := newConntrackMgr()
 	meta := packetMeta{srcIP: [4]byte{192, 0, 2, 1}, dstIP: [4]byte{192, 0, 2, 2}, srcPort: 12345, dstPort: 443}
 	var tcp, udp *conntrack
-	for _, proto := range []int{6, 17} {
+	for _, proto := range []uint8{6, 17} {
 		meta.proto = proto
 		flow := manager.getOrCreate(manager.epoch, meta, "app")
 		if err := manager.cachePacket(manager.epoch, flow, []byte{1}); err != nil {
@@ -2093,7 +2155,7 @@ func TestRetiredAuthCannotConsumeReplacementQueue(t *testing.T) {
 			m.expireAuth(old.epoch, deadline, errL3TunnelAuthTimeout)
 			for _, id := range []uint64{ct.authID, 0} {
 				resp, err := json.Marshal(authResponseIP{Data: authResponseIPData{ConntrackHash: id, ConnectToken: "old", IP: authIP{
-					Atype: l3IPv4AddressType, Protocol: key.proto, SrcAddr: netip.AddrFrom4(key.srcIP).String(), SrcPort: key.srcPort,
+					Atype: l3IPv4AddressType, Protocol: int(key.proto), SrcAddr: netip.AddrFrom4(key.srcIP).String(), SrcPort: key.srcPort,
 					DestAddr: netip.AddrFrom4(key.dstIP).String(), DestPort: key.dstPort,
 				}}})
 				if err != nil {
@@ -2360,6 +2422,52 @@ func TestCompletedFlowRejectsWritesAfterEviction(t *testing.T) {
 				t.Fatalf("cache on evicted flow = %v", err)
 			}
 		})
+	}
+}
+
+func BenchmarkBuildAuthRequest(b *testing.B) {
+	manager := newConntrackMgr()
+	now := time.Unix(1000, 0)
+	manager.now = func() time.Time { return now }
+	ct := manager.getOrCreate(manager.epoch, packetMeta{srcIP: [4]byte{10, 0, 0, 2}, dstIP: [4]byte{192, 0, 2, 10}, srcPort: 12345, dstPort: 8080, proto: 6}, "portal")
+	info := clientInfo{
+		sidProvider: testSID,
+		deviceID:    "00112233445566778899aabbccddeeff", connectionID: "connection",
+	}
+	key := []byte("0123456789abcdef0123456789abcdef")
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := buildAuthRequest(info, key, ct); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkGetConnActiveParallel(b *testing.B) {
+	tunnel := &DataPlane{ctx: context.Background(), groups: map[string]*l3Group{
+		"group": {conn: &l3TunnelConn{closeCh: make(chan struct{})}},
+	}}
+	tunnel.publishActiveLocked()
+	b.ReportAllocs()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			if conn, err := tunnel.getConn("group"); err != nil || conn == nil {
+				b.Fatalf("getConn() = %v, %v", conn, err)
+			}
+		}
+	})
+}
+
+func BenchmarkGetConnActive(b *testing.B) {
+	tunnel := &DataPlane{ctx: context.Background(), groups: map[string]*l3Group{
+		"group": {conn: &l3TunnelConn{closeCh: make(chan struct{})}},
+	}}
+	tunnel.publishActiveLocked()
+	b.ReportAllocs()
+	for b.Loop() {
+		if conn, err := tunnel.getConn("group"); err != nil || conn == nil {
+			b.Fatalf("getConn() = %v, %v", conn, err)
+		}
 	}
 }
 

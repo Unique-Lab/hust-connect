@@ -6,6 +6,7 @@
 package atrust
 
 import (
+	"bytes"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
@@ -59,6 +60,20 @@ func appendSizedPayload(prefix, payload []byte) ([]byte, error) {
 		return nil, fmt.Errorf("tunnel payload too large: %d bytes", len(payload))
 	}
 	return append(binary.BigEndian.AppendUint16(prefix, uint16(len(payload))), payload...), nil
+}
+
+// appendRequestSignature replaces the empty trailing signature field without
+// re-encoding the signed JSON. Callers fall back to json.Marshal if the field
+// order changes.
+func appendRequestSignature(unsigned []byte, signature string) ([]byte, bool) {
+	const emptySignatureTail = `"xRequestSig":""}`
+	if !bytes.HasSuffix(unsigned, []byte(emptySignatureTail)) {
+		return nil, false
+	}
+	prefix := unsigned[:len(unsigned)-len(emptySignatureTail)+len(`"xRequestSig":`)]
+	signed := append(prefix, '"')
+	signed = append(signed, signature...)
+	return append(signed, '"', '}'), true
 }
 
 func parseTunnelAuthResponse(transport string, payload []byte) error {
