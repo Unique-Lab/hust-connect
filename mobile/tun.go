@@ -64,7 +64,7 @@ func (c *Client) StartVPN(platform VPNPlatform, publicDNS, localPrefixes string)
 		Gateway:          controller.DefaultGateway,
 		StateFile:        c.statePath,
 		LoginMethod:      caslogin.LoginMethod(""),
-		ChallengeHandler: authchallenge.HandlerFuncs{ExternalLogin: c.handleLogin},
+		ChallengeHandler: authchallenge.HandlerFunc(c.handleLogin),
 		TUN: &controller.TUNConfig{
 			UnderlayDialer: dialer,
 			PublicDNS:      upstream,

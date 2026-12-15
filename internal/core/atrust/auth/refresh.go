@@ -16,15 +16,6 @@ func IsSessionInvalidCode(code int64) bool {
 	return code == 10000004 || code == 75500002
 }
 
-// Snapshot must be taken after the last HTTP response, which may replace sid.
-func (s *Session) Snapshot() (LoginResult, error) {
-	sid, cookies := sessionCookies(s)
-	if sid == "" {
-		return LoginResult{}, ErrSessionInvalid
-	}
-	return LoginResult{SID: sid, Cookies: cookies}, nil
-}
-
 // Refresh maintains an existing session; it never starts an interactive login.
 // Calls on the same Session must be serialized with login and other requests.
 func (s *Session) Refresh(ctx context.Context) (LoginResult, error) {

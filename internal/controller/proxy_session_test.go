@@ -237,7 +237,7 @@ func TestProxyRestoresBeforeListenerShutdown(t *testing.T) {
 }
 
 type desktopLoginStub struct {
-	authchallenge.HandlerFuncs
+	authchallenge.HandlerFunc
 	usesProxy bool
 }
 

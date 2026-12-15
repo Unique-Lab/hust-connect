@@ -49,9 +49,6 @@ type loginResult struct {
 }
 
 func (c *Client) handleLogin(challenge authchallenge.ExternalLoginChallenge) (authchallenge.ExternalLoginResponse, error) {
-	if challenge.Kind != authchallenge.ExternalLoginOAuth2 {
-		return authchallenge.UnsupportedHandler{}.HandleExternalLogin(challenge)
-	}
 	if !AllowLoginNavigation(challenge.LoginURL) ||
 		!authchallenge.MatchesOAuth2Callback(challenge.CallbackURL, challenge.CallbackURL) {
 		return authchallenge.ExternalLoginResponse{}, errLoginOrigin
@@ -84,12 +81,6 @@ func (c *Client) handleLogin(challenge authchallenge.ExternalLoginChallenge) (au
 		}
 		return authchallenge.ExternalLoginResponse{CallbackURL: result.callback}, result.err
 	}
-}
-
-func (c *Client) PendingLogin() *LoginRequest {
-	c.loginMu.Lock()
-	defer c.loginMu.Unlock()
-	return c.pendingLoginLocked()
 }
 
 func (c *Client) pendingLoginLocked() *LoginRequest {

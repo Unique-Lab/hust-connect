@@ -19,43 +19,52 @@ import (
 const DefaultDomain = "customOAuth39725"
 
 func LoginMethod(domain string) auth.LoginMethod {
-	return func(available []auth.AuthInfo) (string, error) {
+	return func(available []auth.AuthInfo) (auth.AuthInfo, error) {
 		return selectDomain(available, domain)
 	}
 }
 
-func selectDomain(available []auth.AuthInfo, explicit string) (string, error) {
+func selectDomain(available []auth.AuthInfo, explicit string) (auth.AuthInfo, error) {
 	wanted := explicit
 	if wanted == "" {
 		wanted = DefaultDomain
 	}
-	counts := make(map[string]int)
-	var fallback []string
-	for _, candidate := range available {
+	selected := make(map[string]*auth.AuthInfo)
+	casURLs := 0
+	casDomain := ""
+	for i := range available {
+		candidate := &available[i]
 		if candidate.AuthType != "auth/httpsOauth2" || candidate.LoginDomain == "" {
 			continue
 		}
-		counts[candidate.LoginDomain]++
+		if _, ok := selected[candidate.LoginDomain]; ok {
+			selected[candidate.LoginDomain] = nil
+		} else {
+			selected[candidate.LoginDomain] = candidate
+		}
 		login, err := url.Parse(candidate.LoginURL)
 		if err == nil && IsCAS(login) && login.EscapedPath() == "/cas/login" {
-			fallback = append(fallback, candidate.LoginDomain)
+			casURLs++
+			casDomain = candidate.LoginDomain
 		}
 	}
-	if counts[wanted] == 1 {
-		return wanted, nil
+	if info := selected[wanted]; info != nil {
+		return *info, nil
 	}
 	// Even a single CAS login is ambiguous if another method shares its domain.
-	if explicit == "" && counts[wanted] == 0 && len(fallback) == 1 && counts[fallback[0]] == 1 {
-		return fallback[0], nil
+	if _, ok := selected[wanted]; explicit == "" && !ok && casURLs == 1 {
+		if info := selected[casDomain]; info != nil {
+			return *info, nil
+		}
 	}
-	if len(counts) == 0 {
-		return "", errors.New("gateway advertised no OAuth2 authentication domains")
+	if len(selected) == 0 {
+		return auth.AuthInfo{}, errors.New("gateway advertised no OAuth2 authentication domains")
 	}
-	domains := slices.Sorted(maps.Keys(counts))
+	domains := slices.Sorted(maps.Keys(selected))
 	for i, domain := range domains {
 		domains[i] = fmt.Sprintf("%q", domain)
 	}
-	return "", fmt.Errorf("OAuth2 domain %q did not select one HUST login; choose --auth-domain from %s", wanted, strings.Join(domains, ", "))
+	return auth.AuthInfo{}, fmt.Errorf("OAuth2 domain %q did not select one HUST login; choose --auth-domain from %s", wanted, strings.Join(domains, ", "))
 }
 
 func IsCAS(u *url.URL) bool {

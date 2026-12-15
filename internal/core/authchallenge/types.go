@@ -7,16 +7,11 @@ package authchallenge
 
 import (
 	"context"
-	"fmt"
+	"errors"
 )
-
-type ExternalLoginKind string
-
-const ExternalLoginOAuth2 ExternalLoginKind = "oauth2"
 
 type ExternalLoginChallenge struct {
 	Context     context.Context
-	Kind        ExternalLoginKind
 	LoginURL    string
 	CallbackURL string
 }
@@ -29,19 +24,13 @@ type Handler interface {
 	HandleExternalLogin(ExternalLoginChallenge) (ExternalLoginResponse, error)
 }
 
-type HandlerFuncs struct {
-	ExternalLogin func(ExternalLoginChallenge) (ExternalLoginResponse, error)
-}
+var ErrUnsupported = errors.New("unsupported external login challenge: oauth2")
 
-func (h HandlerFuncs) HandleExternalLogin(challenge ExternalLoginChallenge) (ExternalLoginResponse, error) {
-	if h.ExternalLogin == nil {
-		return UnsupportedHandler{}.HandleExternalLogin(challenge)
+type HandlerFunc func(ExternalLoginChallenge) (ExternalLoginResponse, error)
+
+func (h HandlerFunc) HandleExternalLogin(challenge ExternalLoginChallenge) (ExternalLoginResponse, error) {
+	if h == nil {
+		return ExternalLoginResponse{}, ErrUnsupported
 	}
-	return h.ExternalLogin(challenge)
-}
-
-type UnsupportedHandler struct{}
-
-func (UnsupportedHandler) HandleExternalLogin(challenge ExternalLoginChallenge) (ExternalLoginResponse, error) {
-	return ExternalLoginResponse{}, fmt.Errorf("unsupported external login challenge: %s", challenge.Kind)
+	return h(challenge)
 }

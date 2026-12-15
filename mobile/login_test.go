@@ -78,7 +78,7 @@ func TestLoginCancelAndMalformedResponse(t *testing.T) {
 	cancel(errLoginTimeout)
 	if !errors.Is((<-thirdResult).err, errLoginTimeout) ||
 		client.SubmitOAuthCallback(third.AttemptID(), callback+"?code=late") ||
-		client.PendingLogin() != nil {
+		pendingLoginForTest(client) != nil {
 		t.Fatal("expired context left a usable login attempt")
 	}
 }
@@ -190,12 +190,18 @@ func TestSnapshotKeepsStateAndLoginWithinAttempt(t *testing.T) {
 	}
 }
 
+func pendingLoginForTest(client *Client) *LoginRequest {
+	client.loginMu.Lock()
+	defer client.loginMu.Unlock()
+	return client.pendingLoginLocked()
+}
+
 func beginLogin(t *testing.T, client *Client, ctx context.Context, callback string) (*LoginRequest, <-chan loginResult) {
 	t.Helper()
 	result := make(chan loginResult, 1)
 	go func() {
 		response, err := client.handleLogin(authchallenge.ExternalLoginChallenge{
-			Context: ctx, Kind: authchallenge.ExternalLoginOAuth2,
+			Context:  ctx,
 			LoginURL: "https://pass.hust.edu.cn/cas/login", CallbackURL: callback,
 		})
 		result <- loginResult{callback: response.CallbackURL, err: err}
@@ -204,7 +210,7 @@ func beginLogin(t *testing.T, client *Client, ctx context.Context, callback stri
 	tick := time.NewTicker(time.Millisecond)
 	defer tick.Stop()
 	for {
-		if request := client.PendingLogin(); request != nil {
+		if request := pendingLoginForTest(client); request != nil {
 			return request, result
 		}
 		select {

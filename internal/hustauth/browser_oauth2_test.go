@@ -71,7 +71,7 @@ func TestBrowserOAuth2Handoff(t *testing.T) {
 		chromedp.Flag("headless", true),
 		chromedp.Flag("ignore-certificate-errors-spki-list", base64.StdEncoding.EncodeToString(fingerprint[:])),
 	}
-	challenge := authchallenge.ExternalLoginChallenge{Kind: authchallenge.ExternalLoginOAuth2, LoginURL: gateway.URL + "/login", CallbackURL: gateway.URL + path}
+	challenge := authchallenge.ExternalLoginChallenge{LoginURL: gateway.URL + "/login", CallbackURL: gateway.URL + path}
 	callback, err := captureOAuth2Callback(ctx, browser, challenge, options...)
 	if err != nil {
 		t.Fatal(err)

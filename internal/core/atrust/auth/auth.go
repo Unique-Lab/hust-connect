@@ -96,8 +96,6 @@ type Session struct {
 	env       string
 	csrfToken string
 	ticket    string
-
-	challengeHandler authchallenge.Handler
 }
 
 func NewSessionContext(ctx context.Context, server string, roots *x509.CertPool, dial func(context.Context, string, string) (net.Conn, error)) *Session {
@@ -148,8 +146,8 @@ type LoginResult struct {
 	Cookies  []Cookie
 }
 
-// LoginMethod selects the domain for the HUST OAuth2 login.
-type LoginMethod func([]AuthInfo) (string, error)
+// LoginMethod selects the method for the HUST OAuth2 login.
+type LoginMethod func([]AuthInfo) (AuthInfo, error)
 
 func traceID() string {
 	var hexes [8]byte
@@ -181,10 +179,6 @@ func (s *Session) Login(method LoginMethod, opts LoginOptions) (LoginResult, err
 	}
 	s.deviceID = opts.DeviceID
 	s.macAddresses = opts.MACAddresses
-	s.challengeHandler = opts.ChallengeHandler
-	if s.challengeHandler == nil {
-		s.challengeHandler = authchallenge.UnsupportedHandler{}
-	}
 	s.env = base64.StdEncoding.EncodeToString([]byte(`{"deviceId":"` + opts.DeviceID + `"}`))
 
 	resuming := len(opts.Cookies) > 0
@@ -204,12 +198,12 @@ func (s *Session) Login(method LoginMethod, opts LoginOptions) (LoginResult, err
 	if method == nil {
 		return LoginResult{}, fmt.Errorf("login method is nil, but user is not logged in")
 	}
-	authInfo, err := selectOAuth2Info(authInfoList, method)
+	authInfo, err := method(authInfoList)
 	if err != nil {
 		return LoginResult{}, err
 	}
 	log.Infof("auth", "Starting aTrust OAuth2 login in domain %q", authInfo.LoginDomain)
-	if err := s.loginOAuth2(authInfo); err != nil {
+	if err := s.loginOAuth2(authInfo, opts.ChallengeHandler); err != nil {
 		return LoginResult{}, err
 	}
 
@@ -221,17 +215,7 @@ func (s *Session) Login(method LoginMethod, opts LoginOptions) (LoginResult, err
 		return LoginResult{}, err
 	}
 
-	username, err := s.onlineInfo()
-	if err != nil {
-		return LoginResult{}, err
-	}
-
-	sid, cookies := sessionCookies(s)
-	return LoginResult{
-		Username: username,
-		SID:      sid,
-		Cookies:  cookies,
-	}, nil
+	return s.finishLogin(false)
 }
 
 func (s *Session) loginState(resuming bool) (*LoginResult, []AuthInfo, error) {
@@ -248,31 +232,39 @@ func (s *Session) loginState(resuming bool) (*LoginResult, []AuthInfo, error) {
 		}
 		return nil, methods, nil
 	}
+	result, err := s.finishLogin(resuming)
+	return &result, nil, err
+}
+
+func (s *Session) finishLogin(resumed bool) (LoginResult, error) {
 	username, err := s.onlineInfo()
 	if err != nil {
-		return nil, nil, err
+		return LoginResult{}, err
 	}
 	result, err := s.Snapshot()
 	if err != nil {
-		return nil, nil, err
+		return LoginResult{}, err
 	}
-	result.Username, result.Resumed = username, resuming
-	return &result, nil, nil
+	result.Username, result.Resumed = username, resumed
+	return result, nil
 }
 
-func sessionCookies(s *Session) (string, []Cookie) {
-	cookies := make([]Cookie, 0)
-	sid := ""
+// Snapshot must be taken after the last HTTP response, which may replace sid.
+func (s *Session) Snapshot() (LoginResult, error) {
+	var result LoginResult
 	for _, cookie := range s.client.Jar.Cookies(&url.URL{Host: s.baseHost, Scheme: "https"}) {
 		if cookie.Name == "sid" {
-			sid = cookie.Value
+			result.SID = cookie.Value
 		}
-		cookies = append(cookies, Cookie{
+		result.Cookies = append(result.Cookies, Cookie{
 			Host:   s.baseHost,
 			Scheme: "https",
 			Name:   cookie.Name,
 			Value:  cookie.Value,
 		})
 	}
-	return sid, cookies
+	if result.SID == "" {
+		return LoginResult{}, ErrSessionInvalid
+	}
+	return result, nil
 }
