@@ -5,6 +5,8 @@
 package localproxy
 
 import (
+	"github.com/Unique-Lab/hust-connect/internal/relay"
+
 	"context"
 	"net"
 	"net/http"
@@ -123,5 +125,5 @@ func serveConnect(ctx context.Context, w http.ResponseWriter, r *http.Request, d
 	if err := buffered.Flush(); err != nil {
 		return
 	}
-	relay(client, upstream, buffered.Reader)
+	relay.TCP(client, upstream, buffered.Reader)
 }

@@ -155,6 +155,29 @@ func TestCDPClientConcurrentOutOfOrder(t *testing.T) {
 	}
 }
 
+func TestCDPClientCancelBlockedWrite(t *testing.T) {
+	client, browserReader, _ := newTestCDPClient(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- client.call(ctx, "", "Test.echo", nil, nil) }()
+	// Reading one byte ensures Write has started but cannot finish.
+	if _, err := io.ReadFull(browserReader, make([]byte, 1)); err != nil {
+		t.Fatal(err)
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("call error = %v", err)
+		}
+	case <-time.After(time.Second):
+		client.Close()
+		<-done
+		t.Fatal("call remained blocked after cancellation")
+	}
+}
+
 func TestCDPClientFailures(t *testing.T) {
 	t.Run("canceled context", func(t *testing.T) {
 		client, _, _ := newTestCDPClient(t)

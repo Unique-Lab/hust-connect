@@ -5,6 +5,8 @@
 package localproxy
 
 import (
+	"github.com/Unique-Lab/hust-connect/internal/relay"
+
 	"context"
 	"encoding/binary"
 	"io"
@@ -91,7 +93,7 @@ func serveSOCKSConn(ctx context.Context, client net.Conn, dial DialContext) {
 	if err := socksReply(client, 0); err != nil {
 		return
 	}
-	relay(client, upstream, client)
+	relay.TCP(client, upstream, client)
 }
 
 func readSOCKSHost(client net.Conn, atyp byte) (string, bool) {

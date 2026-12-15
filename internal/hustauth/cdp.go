@@ -134,7 +134,18 @@ func (c *cdpClient) call(ctx context.Context, sessionID, method string, params, 
 		return err
 	}
 	payload = append(payload, 0)
-	if err := c.write(payload); err != nil {
+	// Canceling a partial write must terminate the pipe to preserve message framing.
+	stop := context.AfterFunc(ctx, func() {
+		c.fail(ctx.Err())
+		c.Close()
+	})
+	err = c.write(payload)
+	stop()
+	if ctx.Err() != nil {
+		c.forget(id)
+		return ctx.Err()
+	}
+	if err != nil {
 		c.forget(id)
 		c.fail(err)
 		return err

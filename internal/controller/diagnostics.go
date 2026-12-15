@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/Unique-Lab/hust-connect/internal/atrust"
-	"github.com/Unique-Lab/hust-connect/internal/atrust/auth"
 	"github.com/Unique-Lab/hust-connect/internal/core"
 	"github.com/Unique-Lab/hust-connect/internal/platform"
 	"github.com/Unique-Lab/hust-connect/internal/systemproxy"
@@ -67,8 +66,7 @@ func (p *progress) finish(err error) {
 	// Policy compilation runs after the initial VIP exchange. Its typed
 	// error points back to resources. Preserve the finer probe stage when
 	// older tunnel errors group probing and VIP negotiation together.
-	var setup *atrust.SetupError
-	if errors.As(err, &setup) && setup.Stage == atrust.SetupResources {
+	if ClassifyConnectionError(err).Stage == atrust.SetupResources {
 		p.view.Stage = string(atrust.SetupResources)
 	}
 	p.view.Reason = stopReason(err, p.view.Stage)
@@ -95,7 +93,7 @@ func stopReason(err error, stage string) string {
 		return "uplink-changed"
 	case errors.Is(err, systemproxy.ErrRecoveryBlocked):
 		return "proxy-recovery-blocked"
-	case errors.Is(err, auth.ErrSessionInvalid):
+	case ClassifyConnectionError(err).SessionInvalid:
 		return "session-invalid"
 	case errors.Is(err, context.DeadlineExceeded):
 		return "timeout"
