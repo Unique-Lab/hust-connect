@@ -270,7 +270,7 @@ func tcpTunnelDestinations(addr netip.AddrPort, route TCPRoute) (host, destAddr,
 }
 
 func (c *DataPlane) DialTCP(ctx context.Context, addr netip.AddrPort, route TCPRoute) (net.Conn, error) {
-	snapshot := c.setup.snapshot()
+	snapshot := c.snapshot()
 	sid, err := snapshot.sessionSID()
 	if err != nil {
 		return nil, err
@@ -315,12 +315,12 @@ func (c *DataPlane) DialTCP(ctx context.Context, addr netip.AddrPort, route TCPR
 		return nil, err
 	}
 
-	if err := c.setup.ctx.Err(); err != nil {
+	if err := c.ctx.Err(); err != nil {
 		return nil, err
 	}
 	ctx, cancel := context.WithTimeout(ctx, tcpTunnelHandshakeTimeout)
 	defer cancel()
-	stop := context.AfterFunc(c.setup.ctx, cancel)
+	stop := context.AfterFunc(c.ctx, cancel)
 	defer stop()
 	conn, err := dialTLSContext(ctx, c.setup.dialer, "tcp", nodeAddr, c.setup.tunnelTLS)
 	if err != nil {
@@ -343,8 +343,8 @@ func (c *DataPlane) DialTCP(ctx context.Context, addr netip.AddrPort, route TCPR
 	if err != nil {
 		// A failed handshake has no data stream to close gracefully.
 		_ = conn.NetConn().Close()
-		if errors.Is(err, auth.ErrSessionInvalid) && c.setup.rejectHandshake != nil {
-			c.setup.rejectHandshake(sid.generation, route.NodeGroupID, nodeAddr, err)
+		if errors.Is(err, auth.ErrSessionInvalid) {
+			c.rejectHandshake(sid.generation, route.NodeGroupID, nodeAddr, err)
 		}
 		return nil, err
 	}

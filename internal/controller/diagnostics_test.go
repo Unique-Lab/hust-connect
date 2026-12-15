@@ -59,8 +59,8 @@ func TestDiagnosticOnlineDuration(t *testing.T) {
 }
 
 func TestCanceledCloseIsNotNormalStop(t *testing.T) {
-	err := errors.Join(context.Canceled, &ConnectionCloseError{Err: context.Canceled})
-	if IsOnlyCanceled(err) || stopReason(err, "running") != "connection-close-failed" {
+	err := errors.Join(context.Canceled, &core.TUNCloseError{Err: context.Canceled})
+	if IsOnlyCanceled(err) || stopReason(err, "running") != "tun-cleanup-failed" {
 		t.Fatal("cancellation masked a cleanup failure")
 	}
 }

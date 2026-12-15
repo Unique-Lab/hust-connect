@@ -29,14 +29,14 @@ func (c *L3Conn) processIPV4(packet header.IPv4) error {
 	packet = packet[:packet.TotalLength()]
 	more := packet.More()
 	if packet.FragmentOffset() != 0 {
-		route, ok := t.fragmentFor(packet, !more)
+		route, ok := c.fragmentFor(packet, !more)
 		if !ok {
 			return nil // The first fragment holds the ports and the selected resource.
 		}
 		return t.writePacket(packet, route.meta, route.appID, route.nodeGroupID)
 	}
 	if more {
-		t.fragmentFor(packet, true) // An IPv4 ID may be reused.
+		c.fragmentFor(packet, true) // An IPv4 ID may be reused.
 	}
 	meta, err := buildPacketMeta(packet)
 	if err != nil {
@@ -49,7 +49,7 @@ func (c *L3Conn) processIPV4(packet header.IPv4) error {
 	}
 	resource, ok := c.selectL3Resource(meta, protocol, port)
 	if ok {
-		if more && !t.rememberFragment(packet, fragmentRoute{meta: meta, appID: resource.AppID, nodeGroupID: resource.NodeGroupID}) {
+		if more && !c.rememberFragment(packet, fragmentRoute{meta: meta, appID: resource.AppID, nodeGroupID: resource.NodeGroupID}) {
 			return nil
 		}
 		return t.writePacket(packet, meta, resource.AppID, resource.NodeGroupID)
@@ -77,41 +77,41 @@ type fragmentRoute struct {
 	expires            time.Time
 }
 
-func (t *DataPlane) fragmentFor(packet header.IPv4, remove bool) (fragmentRoute, bool) {
-	t.fragmentMu.Lock()
-	defer t.fragmentMu.Unlock()
+func (c *L3Conn) fragmentFor(packet header.IPv4, remove bool) (fragmentRoute, bool) {
+	c.fragmentMu.Lock()
+	defer c.fragmentMu.Unlock()
 	key := keyForFragment(packet)
-	route, ok := t.fragments[key]
+	route, ok := c.fragments[key]
 	if !ok {
 		return fragmentRoute{}, false
 	}
 	valid := time.Now().Before(route.expires)
 	if remove || !valid {
-		delete(t.fragments, key)
+		delete(c.fragments, key)
 	}
 	return route, valid
 }
 
-func (t *DataPlane) rememberFragment(packet header.IPv4, route fragmentRoute) bool {
-	t.fragmentMu.Lock()
-	defer t.fragmentMu.Unlock()
+func (c *L3Conn) rememberFragment(packet header.IPv4, route fragmentRoute) bool {
+	c.fragmentMu.Lock()
+	defer c.fragmentMu.Unlock()
 	const maxDatagrams = 1024
 	now := time.Now()
-	if len(t.fragments) >= maxDatagrams {
-		for key, entry := range t.fragments {
+	if len(c.fragments) >= maxDatagrams {
+		for key, entry := range c.fragments {
 			if !now.Before(entry.expires) {
-				delete(t.fragments, key)
+				delete(c.fragments, key)
 			}
 		}
-		if len(t.fragments) >= maxDatagrams {
+		if len(c.fragments) >= maxDatagrams {
 			return false
 		}
 	}
-	if t.fragments == nil {
-		t.fragments = make(map[fragmentKey]fragmentRoute)
+	if c.fragments == nil {
+		c.fragments = make(map[fragmentKey]fragmentRoute)
 	}
 	route.expires = now.Add(30 * time.Second)
-	t.fragments[keyForFragment(packet)] = route
+	c.fragments[keyForFragment(packet)] = route
 	return true
 }
 
@@ -162,8 +162,7 @@ func (t *DataPlane) writePacket(packet header.IPv4, meta packetMeta, appID, node
 		err = conn.WritePacket(meta, appID, packet)
 		switch {
 		case isClosedConnErr(err):
-			t.evictConn(nodeGroupID, conn)
-			t.startReconnect(nodeGroupID)
+			t.retireConn(nodeGroupID, conn)
 		case errors.Is(err, errL3TunnelAuthTimeout):
 			t.packetDrops.record(l3DropAuthTimeout)
 			return nil

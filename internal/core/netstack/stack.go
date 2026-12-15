@@ -9,7 +9,6 @@ import (
 	"errors"
 	"io"
 	"net"
-	"sync"
 
 	"github.com/Unique-Lab/hust-connect/internal/core/log"
 	"gvisor.dev/gvisor/pkg/buffer"
@@ -25,7 +24,6 @@ type Stack struct {
 	gvisorStack *stack.Stack
 
 	endpoint *Endpoint
-	ipMu     sync.Mutex
 	ip       tcpip.Address
 	done     chan struct{}
 	readErr  error
@@ -131,7 +129,14 @@ func writePacket(pkt *stack.PacketBuffer, write func([]byte) (int, error)) error
 	return err
 }
 
-func NewStack(ip net.IP, l3Conn packetLink, ignoreWriteError func(error) bool) (*Stack, error) {
+// The link installs the initial address before packet I/O starts and
+// serializes all subsequent address changes with the initial callback.
+type stackLink interface {
+	packetLink
+	AttachIPUpdates(func(net.IP) error) error
+}
+
+func NewStack(l3Conn stackLink, ignoreWriteError func(error) bool) (*Stack, error) {
 	s := &Stack{done: make(chan struct{})}
 	s.gvisorStack = stack.New(stack.Options{
 		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol},
@@ -148,7 +153,7 @@ func NewStack(ip net.IP, l3Conn packetLink, ignoreWriteError func(error) bool) (
 	if e := s.gvisorStack.CreateNIC(NICID, s.endpoint); e != nil {
 		err = errors.New(e.String())
 	} else {
-		err = s.UpdateIP(ip)
+		err = l3Conn.AttachIPUpdates(s.updateIP)
 	}
 	if err != nil {
 		_ = l3Conn.Close()
@@ -169,14 +174,12 @@ func NewStack(ip net.IP, l3Conn packetLink, ignoreWriteError func(error) bool) (
 	return s, nil
 }
 
-func (s *Stack) UpdateIP(ip net.IP) error {
+func (s *Stack) updateIP(ip net.IP) error {
 	ip = ip.To4()
 	if ip == nil {
 		return errors.New("virtual IP update is not IPv4")
 	}
 	newAddr := tcpip.AddrFromSlice(ip)
-	s.ipMu.Lock()
-	defer s.ipMu.Unlock()
 	if newAddr == s.ip {
 		return nil
 	}

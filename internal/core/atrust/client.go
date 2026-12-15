@@ -81,14 +81,13 @@ func (e *SetupError) Unwrap() error { return e.Err }
 
 // Control owns authentication, saved state and immutable transport snapshots.
 type Control struct {
-	publicationMu sync.Mutex // serializes gateway snapshot writers with local transport publication
+	publicationMu sync.Mutex // serializes the two refresh writers
 	current       atomic.Pointer[gatewaySnapshot]
+	updates       chan gatewaySnapshot
 	nodesChanged  chan struct{}
 
 	lifecycleCtx       context.Context
 	lifecycleCancel    context.CancelCauseFunc
-	setupMu            sync.Mutex
-	ready              bool
 	workers            sync.WaitGroup
 	refresh            atomic.Pointer[RefreshSnapshot]
 	lastNodeRefresh    atomic.Pointer[time.Time]
@@ -105,6 +104,7 @@ func NewControl(options ControlOptions) *Control {
 	}
 	lifecycleCtx, lifecycleCancel := context.WithCancelCause(parent)
 	return &Control{
+		updates:          make(chan gatewaySnapshot, 1),
 		nodesChanged:     make(chan struct{}, 1),
 		underlayDialer:   options.UnderlayDialer,
 		rootCAs:          options.RootCAs,
@@ -120,31 +120,29 @@ func (c *Control) Context() context.Context {
 
 func (c *Control) Close() {
 	c.lifecycleCancel(context.Canceled)
-	c.setupMu.Lock()
-	defer c.setupMu.Unlock()
 	c.workers.Wait()
 }
 
-func (c *Control) SetupContext(ctx context.Context, options SetupOptions) (*ClientResource, *TransportSetup, error) {
-	c.setupMu.Lock()
-	defer c.setupMu.Unlock()
-	if err := c.lifecycleCtx.Err(); err != nil {
-		return nil, nil, err
+// StartControl publishes only a fully initialized control plane. During
+// setup the caller owns cancellation through the parent context.
+func StartControl(config ControlOptions, options SetupOptions) (*Control, *ClientResource, *TransportSetup, error) {
+	c := NewControl(config)
+	resources, setup, err := c.setup(options)
+	if err != nil {
+		c.Close()
+		return nil, nil, nil, fmt.Errorf("set up aTrust session: %w", err)
 	}
-	setupCtx, cancelSetup := context.WithCancel(ctx)
-	defer cancelSetup()
-	stopLifecycleCancellation := context.AfterFunc(c.lifecycleCtx, cancelSetup)
-	defer stopLifecycleCancellation()
+	return c, resources, setup, nil
+}
+
+func (c *Control) setup(options SetupOptions) (*ClientResource, *TransportSetup, error) {
+	setupCtx := c.lifecycleCtx
 	if err := setupCtx.Err(); err != nil {
 		return nil, nil, err
 	}
 	if c.underlayDialer == nil {
 		return nil, nil, errors.New("underlay dialer is required")
 	}
-	if c.ready {
-		return nil, nil, errors.New("aTrust control already started")
-	}
-
 	var clientAuthData auth.ClientAuthData
 	if options.ClientData != nil {
 		var saved *auth.ClientAuthData
@@ -214,7 +212,8 @@ func (c *Control) SetupContext(ctx context.Context, options SetupOptions) (*Clie
 	}
 	// Setup owns the first publication. No transport or refresh worker can
 	// see a ticket before its corresponding nodes are available.
-	c.current.Store(&gatewaySnapshot{ticket: sessionTicket{prepared.sid, 1}, nodes: prepared.nodes})
+	initial := gatewaySnapshot{ticket: sessionTicket{prepared.sid, 1}, nodes: prepared.nodes}
+	c.current.Store(&initial)
 	if options.SessionRefreshInterval > 0 {
 		c.startSessionRefresh(sess.Refresh, clientAuthData, options.SaveClientData, options.SessionRefreshInterval)
 	}
@@ -222,10 +221,8 @@ func (c *Control) SetupContext(ctx context.Context, options SetupOptions) (*Clie
 	if options.BestNodesRefreshInterval > 0 {
 		c.startNodeRefresh(prepared.resources.nodes, tls, options.BestNodesRefreshInterval)
 	}
-	c.ready = true
 	return prepared.resources, &TransportSetup{
-		ctx: c.Context(), snapshot: c.snapshot, withSnapshot: c.withSnapshot, nodesChanged: c.nodesChanged,
-		rejectSession: c.invalidateSession, rejectHandshake: c.invalidateTunnelSession,
+		gateway: initial, updates: c.updates, nodesChanged: c.nodesChanged,
 		vip: prepared.vip, identity: prepared.identity, zeroRTT: zeroRTT, dialer: c.underlayDialer, tunnelTLS: tls,
 	}, nil
 }

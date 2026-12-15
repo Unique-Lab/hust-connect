@@ -24,9 +24,10 @@ func TestAuthTimeoutDropsOnlyMatchingErrors(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			m := newConntrackMgr()
 			ct := m.getOrCreate(m.epoch, packetMeta{}, "app")
-			ct.authDone, ct.authErr = true, tt.err
+			m.finishLocked(ct)
+			ct.authErr = tt.err
 			conn := &l3TunnelConn{conntrackMgr: m, writeFrameHook: func([]byte) error { return nil }}
-			plane := &DataPlane{setup: TransportSetup{ctx: t.Context()}, groups: map[string]*l3Group{"group": {conn: conn}}}
+			plane := &DataPlane{ctx: t.Context(), groups: map[string]*l3Group{"group": {conn: conn}}}
 			err := plane.writePacket(makeUDPPacket(12345, 53), ct.key, "app", "group")
 			wantErr := tt.err
 			if tt.wantDrops == 1 {

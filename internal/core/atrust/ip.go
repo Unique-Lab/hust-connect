@@ -21,7 +21,7 @@ import (
 	"github.com/Unique-Lab/hust-connect/internal/core/log"
 )
 
-func readL3SessionReply(reader io.Reader, ipv4Only bool) ([]net.IP, error) {
+func readL3SessionReply(reader io.Reader, ipv4Only bool) (net.IP, error) {
 	var method [2]byte
 	if _, err := io.ReadFull(reader, method[:]); err != nil {
 		return nil, err
@@ -72,7 +72,7 @@ func readL3SessionReply(reader io.Reader, ipv4Only bool) ([]net.IP, error) {
 	if _, err := io.ReadFull(reader, vipData); err != nil {
 		return nil, err
 	}
-	return parseVirtualIPData(vipData), nil
+	return net.IPv4(vipData[0], vipData[1], vipData[2], vipData[3]), nil
 }
 
 func initialVIP(parent context.Context, dialer UnderlayDialer, config *tls.Config, nodes nodeSnapshot, sid string) (net.IP, error) {
@@ -118,10 +118,8 @@ func requestVIP(ctx context.Context, dialer UnderlayDialer, config *tls.Config, 
 
 	var vip net.IP
 	err = withHandshakeDeadline(ctx, conn, func() error {
-		ips, err := exchangeL3Session(conn, conn, sid, true)
-		if err == nil {
-			vip = ips[0]
-		}
+		var err error
+		vip, err = exchangeL3Session(conn, conn, sid, true)
 		return err
 	})
 	if err != nil {
@@ -131,7 +129,7 @@ func requestVIP(ctx context.Context, dialer UnderlayDialer, config *tls.Config, 
 	return vip, nil
 }
 
-func exchangeL3Session(writer io.Writer, reader io.Reader, sid string, ipv4Only bool) ([]net.IP, error) {
+func exchangeL3Session(writer io.Writer, reader io.Reader, sid string, ipv4Only bool) (net.IP, error) {
 	if err := writeL3SessionRequest(writer, sid); err != nil {
 		return nil, err
 	}

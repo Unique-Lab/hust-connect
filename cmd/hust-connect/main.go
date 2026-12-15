@@ -141,14 +141,11 @@ func loadRootCAs(path string) (*x509.CertPool, error) {
 // Never interpolate an underlying platform or authentication error here.
 func diagnosticResult(err error) string {
 	var cleanup *core.TUNCloseError
-	var closed *controller.ConnectionCloseError
 	switch {
 	case errors.Is(err, controller.ErrSystemProxyRestore):
 		return "proxy-restore-failed"
 	case errors.As(err, &cleanup):
 		return "tun-cleanup-failed"
-	case errors.As(err, &closed):
-		return "connection-close-failed"
 	case errors.Is(err, systemproxy.ErrRecoveryBlocked):
 		return "proxy-recovery-blocked"
 	case errors.Is(err, platform.ErrTUNUplink):

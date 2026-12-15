@@ -63,6 +63,14 @@ func TestSessionWindow(t *testing.T) {
 		case <-time.After(3 * time.Second):
 			t.Fatal("controller did not receive Stop")
 		}
+		starts, stops := session.calls()
+		for i := 0; i < 3; i++ {
+			ui.toggle()
+			ui.trayToggle()
+		}
+		if s, st := session.calls(); s != starts || st != stops {
+			t.Fatal("session restarted or stopped again during cleanup")
+		}
 		session.stopRelease <- struct{}{}
 	}
 
@@ -217,8 +225,11 @@ func TestStartupProxyRecovery(t *testing.T) {
 	if !ui.face.Peek().disabled || !ui.trayItem.Disabled {
 		t.Fatal("connection actions were enabled during recovery")
 	}
-	ui.toggle()
-	if session.State().Status != controller.Disconnected {
+	for i := 0; i < 3; i++ {
+		ui.toggle()
+		ui.trayToggle()
+	}
+	if starts, stops := session.calls(); starts != 0 || stops != 0 || session.State().Status != controller.Disconnected {
 		t.Fatal("connection started before recovery completed")
 	}
 	close(finish)
@@ -353,15 +364,28 @@ type fakeSession struct {
 	stopStarted      chan struct{}
 	stopRelease      chan struct{}
 	stopErr          error
+	starts, stops    int
+}
+
+func (session *fakeSession) calls() (int, int) {
+	session.mu.Lock()
+	defer session.mu.Unlock()
+	return session.starts, session.stops
 }
 
 func (session *fakeSession) Start(_ context.Context, options controller.Options) error {
+	session.mu.Lock()
+	session.starts++
+	session.mu.Unlock()
 	session.tunnelServerName = options.TunnelServerName
 	session.publish(controller.Snapshot{Status: controller.Connecting, Mode: options.Mode})
 	return nil
 }
 
 func (session *fakeSession) Stop(_ context.Context) error {
+	session.mu.Lock()
+	session.stops++
+	session.mu.Unlock()
 	session.publish(controller.Snapshot{Status: controller.Disconnecting})
 	select {
 	case <-session.ctx.Done():
@@ -493,7 +517,6 @@ func TestExitCleanup(t *testing.T) {
 		{controller.ModeSystemProxy, private, "system-proxy"},
 		{controller.ModeTUN, errors.Join(context.Canceled, private), "TUN"},
 		{controller.ModeManual, nil, ""},
-		{controller.ModeManual, &controller.ConnectionCloseError{Err: private}, "Local connection"},
 		{controller.ModeTUN, context.Canceled, ""},
 	} {
 		err := stopOnExit(&exitSession{state: controller.Snapshot{Mode: tc.mode}, stopErr: tc.stop})

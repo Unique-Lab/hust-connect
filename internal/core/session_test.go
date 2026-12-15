@@ -96,7 +96,8 @@ func TestReconnectReplacesPolicyAndCapture(t *testing.T) {
 		router := newSessionRouter(stack, mustCompilePolicy(t, r), nil, nil)
 		defer router.Close()
 		c := &Connection{data: dataSession{router: router}, lifecycle: t.Context()}
-		prefixes, domains := c.TUNCapture()
+		prefixes, domains := c.TUNPrefixes(), c.TUNDomains()
+		slices.Sort(domains)
 		if router.policy.generation <= previous || !slices.Equal(domains, []string{"hust.edu.cn", host, "tjmu.edu.cn"}) || !slices.Equal(prefixes, []netip.Prefix{netip.MustParsePrefix(ip + "/32")}) {
 			t.Fatalf("capture %v %v", prefixes, domains)
 		}

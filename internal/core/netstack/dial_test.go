@@ -52,7 +52,7 @@ func TestGVisorBindsEachRouteBeforeFirstPacket(t *testing.T) {
 	reader, writer := net.Pipe()
 	defer writer.Close()
 	link := &testRoutedLink{pipePacketLink: pipePacketLink{reader}, sent: make(chan string, 8)}
-	stack, err := NewStack(net.IPv4(192, 0, 2, 10).To4(), link, nil)
+	stack, err := NewStack(link, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

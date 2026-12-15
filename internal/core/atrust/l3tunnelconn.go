@@ -75,8 +75,8 @@ type l3TunnelConn struct {
 	signKey           []byte
 	info              clientInfo
 	sessionGeneration uint64
-	initialVIP        []net.IP
-	onVIP             func([]net.IP)
+	initialVIP        net.IP
+	onVIP             func(net.IP)
 	heartbeatMisses   int32
 	authWake          chan struct{}
 	writeFrameHook    func([]byte) error
@@ -369,11 +369,20 @@ func (c *l3TunnelConn) notifyAuth() {
 func (c *l3TunnelConn) authLoop() {
 	ticker := time.NewTicker(defaultAuthScanInterval)
 	defer ticker.Stop()
+	ticks := ticker.C
 	for {
 		select {
 		case <-c.authWake:
-		case now := <-ticker.C:
-			c.conntrackMgr.expireAuth(c.epoch, now, errL3TunnelAuthTimeout)
+			if ticks == nil {
+				ticker.Reset(defaultAuthScanInterval)
+				ticks = ticker.C
+			}
+		case now := <-ticks:
+			if !c.conntrackMgr.expireAuth(c.epoch, now, errL3TunnelAuthTimeout) {
+				ticker.Stop()
+				ticks = nil
+				continue
+			}
 		case <-c.closeCh:
 			return
 		}
@@ -456,8 +465,8 @@ func (c *l3TunnelConn) handleSecondVipResp(status byte, payload []byte) {
 	if status != 0 || c.onVIP == nil {
 		return
 	}
-	if ips := extractVIPs(payload); len(ips) != 0 {
-		c.onVIP(ips)
+	if ip := extractVIP(payload); ip != nil {
+		c.onVIP(ip)
 	}
 }
 
@@ -622,14 +631,14 @@ func (c *l3TunnelConn) authTunnel() error {
 		return err
 	}
 	c.sessionGeneration = sid.generation
-	ips, err := exchangeL3Session(c.tlsConn, c.reader, sid.sid, false)
+	vip, err := exchangeL3Session(c.tlsConn, c.reader, sid.sid, false)
 	if err != nil {
 		if errors.Is(err, auth.ErrSessionInvalid) {
 			return &l3HandshakeRejection{err, sid.generation}
 		}
 		return err
 	}
-	c.initialVIP = ips
+	c.initialVIP = vip
 	return nil
 }
 
@@ -662,21 +671,7 @@ func parseInitialVIPHeader(header []byte) (int, error) {
 	}
 }
 
-func parseVirtualIPData(data []byte) []net.IP {
-	var ips []net.IP
-	switch len(data) {
-	case 6:
-		ips = append(ips, net.IPv4(data[0], data[1], data[2], data[3]))
-	case 18:
-		ips = append(ips, net.IP(data[:16]))
-	case 22:
-		ips = append(ips, net.IPv4(data[0], data[1], data[2], data[3]))
-		ips = append(ips, net.IP(data[4:20]))
-	}
-	return ips
-}
-
-func extractVIPs(payload []byte) []net.IP {
+func extractVIP(payload []byte) net.IP {
 	type virtualIPs struct {
 		VIP  string `json:"vip"`
 		VIP6 string `json:"vip6"`
@@ -692,14 +687,7 @@ func extractVIPs(payload []byte) []net.IP {
 	if values.VIP == "" && values.VIP6 == "" {
 		values = resp.Data
 	}
-	ips := make([]net.IP, 0, 2)
-	if ip := net.ParseIP(values.VIP); ip != nil && ip.To4() != nil {
-		ips = append(ips, ip.To4())
-	}
-	if ip := net.ParseIP(values.VIP6); ip != nil && ip.To4() == nil {
-		ips = append(ips, ip.To16())
-	}
-	return ips
+	return net.ParseIP(values.VIP).To4()
 }
 
 func protoName(proto int) string {

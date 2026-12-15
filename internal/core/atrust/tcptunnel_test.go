@@ -344,11 +344,8 @@ func TestTCPTunnelHandshakeDeadline(t *testing.T) {
 		defer cancel()
 		parent, _ := ctx.Deadline()
 		start := time.Now()
-		dp := &DataPlane{setup: TransportSetup{
-			ctx: t.Context(),
-			snapshot: func() gatewaySnapshot {
-				return gatewaySnapshot{nodes: nodeSnapshot{addresses: map[string]string{"group": "node:441"}}}
-			},
+		dp := &DataPlane{ctx: t.Context(), setup: TransportSetup{
+			gateway: gatewaySnapshot{nodes: nodeSnapshot{addresses: map[string]string{"group": "node:441"}}},
 			dialer: probeDialFunc(func(ctx context.Context, _, _ string) (net.Conn, error) {
 				got, ok := ctx.Deadline()
 				earliest := start.Add(tcpTunnelHandshakeTimeout)
@@ -844,7 +841,7 @@ func TestWaitForTCPConnectRejectsMalformedResponse(t *testing.T) {
 }
 
 func TestDialTCPUsesSelectedRoute(t *testing.T) {
-	atrustClient := &DataPlane{setup: TransportSetup{snapshot: func() gatewaySnapshot { return gatewaySnapshot{} }}}
+	atrustClient := &DataPlane{}
 	addr := netip.MustParseAddrPort("10.0.0.1:443")
 	_, err := atrustClient.DialTCP(context.Background(), addr, TCPRoute{AppID: "selected", NodeGroupID: "selected-node"})
 	if err == nil || !strings.Contains(err.Error(), "selected-node") {
@@ -929,18 +926,21 @@ func TestTCPHandshakeRejectionChecksTarget(t *testing.T) {
 				msg, _ := appendSizedPayload([]byte{5, 0x81, 0x53, 0}, []byte(`{"code":75500002}`))
 				_, _ = server.Write(msg)
 			}()
-			dp := &DataPlane{setup: TransportSetup{
-				snapshot: c.snapshot, ctx: c.Context(), tunnelTLS: c.tunnelTLSConfig(),
-				dialer:          probeDialFunc(func(context.Context, string, string) (net.Conn, error) { return client, nil }),
-				rejectHandshake: c.invalidateTunnelSession, rejectSession: c.invalidateSession,
-			}}
+			dp := NewDataPlane(t.Context(), &TransportSetup{
+				updates: c.updates, tunnelTLS: c.tunnelTLSConfig(),
+				dialer: probeDialFunc(func(context.Context, string, string) (net.Conn, error) { return client, nil }),
+			})
+			defer dp.Close()
 			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 			defer cancel()
 			_, err := dp.DialTCP(ctx, netip.MustParseAddrPort("192.0.2.1:443"), TCPRoute{AppID: "app", NodeGroupID: "group"})
 			if !errors.Is(err, auth.ErrSessionInvalid) {
 				t.Fatalf("handshake error = %v", err)
 			}
-			if cause := context.Cause(c.Context()); errors.Is(cause, auth.ErrSessionInvalid) != (tt.change == nil) {
+			if c.Context().Err() != nil {
+				t.Fatal("transport canceled control directly")
+			}
+			if cause := context.Cause(dp.ctx); errors.Is(cause, auth.ErrSessionInvalid) != (tt.change == nil) {
 				t.Fatalf("session cause = %v", cause)
 			}
 		})

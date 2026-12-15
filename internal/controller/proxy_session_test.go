@@ -50,7 +50,7 @@ type localTestConnection struct{ net.Dialer }
 
 func (localTestConnection) Done() <-chan struct{} { return nil }
 func (localTestConnection) Err() error            { return nil }
-func (localTestConnection) Close() error          { return nil }
+func (localTestConnection) Close()                {}
 
 func freeProxyAddresses(t *testing.T) (string, string) {
 	t.Helper()
@@ -264,22 +264,22 @@ func (localTestConnection) Health() core.HealthSnapshot   { return core.HealthSn
 
 type failedProxyConnection struct {
 	localTestConnection
-	failure, cleanup error
-	closes           int
+	failure error
+	closes  int
 }
 
-func (c *failedProxyConnection) Err() error   { return c.failure }
-func (c *failedProxyConnection) Close() error { c.closes++; return c.cleanup }
+func (c *failedProxyConnection) Err() error { return c.failure }
+func (c *failedProxyConnection) Close()     { c.closes++ }
 
 func TestFailedActivationPreservesCleanup(t *testing.T) {
 	socks, httpAddr := freeProxyAddresses(t)
-	conn := &failedProxyConnection{failure: errors.New("transport failed"), cleanup: errors.New("close failed")}
+	conn := &failedProxyConnection{failure: errors.New("transport failed")}
 	txn := &fakeProxyTransaction{closeErr: errors.New("restore failed")}
 	err := runProxySession(t.Context(), Options{Mode: ModeSystemProxy, SOCKSAddr: socks, HTTPAddr: httpAddr, StateFile: filepath.Join(t.TempDir(), "state")}, nil,
 		func(Snapshot) { t.Fatal("published a failed connection") },
 		func(context.Context) (proxyTransaction, error) { return txn, nil },
 		func(context.Context, core.Options) (proxyConnection, error) { return conn, nil })
-	for _, want := range []error{conn.failure, conn.cleanup, txn.closeErr, ErrSystemProxyRestore} {
+	for _, want := range []error{conn.failure, txn.closeErr, ErrSystemProxyRestore} {
 		if !errors.Is(err, want) {
 			t.Errorf("missing %v in %v", want, err)
 		}
@@ -331,12 +331,11 @@ func TestCancelAtProxyStage(t *testing.T) {
 	}
 }
 
-func TestStopRetainsJoinedProxyCleanup(t *testing.T) {
+func TestStopRetainsProxyCleanup(t *testing.T) {
 	var c Controller
 	restore := errors.New("restore failed")
-	shutdown := errors.New("connection close failed")
 	primary := errors.New("connection failed")
-	conn := &failedProxyConnection{failure: primary, cleanup: shutdown}
+	conn := &failedProxyConnection{failure: primary}
 	txn := &fakeProxyTransaction{closeErr: restore}
 	socks, web := freeProxyAddresses(t)
 	opts := Options{Mode: ModeSystemProxy, SOCKSAddr: socks, HTTPAddr: web, StateFile: filepath.Join(t.TempDir(), "state")}
@@ -347,7 +346,7 @@ func TestStopRetainsJoinedProxyCleanup(t *testing.T) {
 	}
 	state := waitForState(t, &c, Disconnected)
 	for _, err := range []error{state.CleanupErr, c.Stop(t.Context())} {
-		if !errors.Is(err, restore) || !errors.Is(err, shutdown) || errors.Is(err, primary) {
+		if !errors.Is(err, restore) || errors.Is(err, primary) {
 			t.Errorf("wrong cleanup errors: %v", err)
 		}
 	}
