@@ -17,8 +17,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Unique-Lab/hust-connect/internal/core/authchallenge"
-	"github.com/chromedp/chromedp"
+	"github.com/Unique-Lab/hust-connect/internal/authchallenge"
 )
 
 func TestBrowserOAuth2Handoff(t *testing.T) {
@@ -67,9 +66,9 @@ func TestBrowserOAuth2Handoff(t *testing.T) {
 	defer cancel()
 	fingerprint := sha256.Sum256(gateway.Certificate().RawSubjectPublicKeyInfo)
 	// Trust only the fixture certificate. Both httptest servers use the same certificate.
-	options := []chromedp.ExecAllocatorOption{
-		chromedp.Flag("headless", true),
-		chromedp.Flag("ignore-certificate-errors-spki-list", base64.StdEncoding.EncodeToString(fingerprint[:])),
+	options := []string{
+		"--headless",
+		"--ignore-certificate-errors-spki-list=" + base64.StdEncoding.EncodeToString(fingerprint[:]),
 	}
 	challenge := authchallenge.ExternalLoginChallenge{LoginURL: gateway.URL + "/login", CallbackURL: gateway.URL + path}
 	callback, err := captureOAuth2Callback(ctx, browser, challenge, options...)

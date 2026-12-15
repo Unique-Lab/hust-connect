@@ -13,7 +13,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/Unique-Lab/hust-connect/internal/core/atrust/auth"
+	"github.com/Unique-Lab/hust-connect/internal/atrust/auth"
 )
 
 const DefaultDomain = "customOAuth39725"

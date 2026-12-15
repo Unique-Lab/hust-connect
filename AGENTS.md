@@ -14,6 +14,8 @@ which can update local references. The same rules apply through scripts and tool
 Authorization is specific. Implementing a change does not authorize a commit,
 and permission to commit does not authorize a push.
 
+Use the commit message format `type: title` by default; do not include a body.
+
 ## Documentation
 
 Leave documentation unchanged unless the user explicitly requests an edit or

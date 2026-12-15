@@ -6,7 +6,6 @@ package gui
 
 import (
 	"context"
-	"crypto/x509"
 	"errors"
 	"fmt"
 	"net"
@@ -19,12 +18,12 @@ import (
 	"github.com/egoist/mygo"
 	native "github.com/egoist/mygo/ui"
 
+	"github.com/Unique-Lab/hust-connect/internal/atrust"
 	"github.com/Unique-Lab/hust-connect/internal/controller"
 	"github.com/Unique-Lab/hust-connect/internal/core"
-	"github.com/Unique-Lab/hust-connect/internal/core/atrust"
-	"github.com/Unique-Lab/hust-connect/internal/core/log"
 	"github.com/Unique-Lab/hust-connect/internal/hustauth"
 	"github.com/Unique-Lab/hust-connect/internal/hustauth/caslogin"
+	"github.com/Unique-Lab/hust-connect/internal/log"
 	"github.com/Unique-Lab/hust-connect/internal/platform"
 	"github.com/Unique-Lab/hust-connect/internal/state"
 	"github.com/Unique-Lab/hust-connect/internal/systemproxy"
@@ -419,13 +418,9 @@ func connectionIssue(err error) string {
 	}
 	var listen *net.OpError
 	var dns *net.DNSError
-	var setup *atrust.SetupError
+	info := controller.ClassifyConnectionError(err)
 	var probe *atrust.NodeProbeError
-	var timeout net.Error
 	var path *os.PathError
-	var untrusted x509.UnknownAuthorityError
-	var hostname x509.HostnameError
-	var cert x509.CertificateInvalidError
 	switch {
 	case errors.Is(err, platform.ErrTUNAuthorizationCanceled):
 		return "TUN authorization canceled. Reconnect to approve access."
@@ -455,12 +450,12 @@ func connectionIssue(err error) string {
 		return "Could not open the local proxy ports. Close other proxy clients and retry."
 	case errors.As(err, &path):
 		return "Could not access a local file. Check the browser path and session directory."
-	case errors.As(err, &untrusted), errors.As(err, &hostname), errors.As(err, &cert):
+	case info.Certificate:
 		return "Could not verify the VPN server certificate. Check your network and system clock."
 	}
-	timedOut := errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &timeout) && timeout.Timeout())
-	if errors.As(err, &setup) {
-		switch setup.Stage {
+	timedOut := info.Timeout
+	if info.Stage != "" {
+		switch info.Stage {
 		case atrust.SetupGateway:
 			return "Could not read the VPN gateway configuration. Check your network and retry."
 		case atrust.SetupSignIn:

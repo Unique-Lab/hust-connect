@@ -14,7 +14,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/Unique-Lab/hust-connect/internal/core/atrust"
+	"github.com/Unique-Lab/hust-connect/internal/atrust"
 )
 
 func TestDialUsesOneDomainRuleAcrossAddresses(t *testing.T) {

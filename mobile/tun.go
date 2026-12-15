@@ -16,9 +16,9 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/Unique-Lab/hust-connect/internal/authchallenge"
 	"github.com/Unique-Lab/hust-connect/internal/controller"
 	"github.com/Unique-Lab/hust-connect/internal/core"
-	"github.com/Unique-Lab/hust-connect/internal/core/authchallenge"
 	"github.com/Unique-Lab/hust-connect/internal/hustauth/caslogin"
 )
 

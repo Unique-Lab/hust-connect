@@ -7,16 +7,13 @@ package mobile
 
 import (
 	"context"
-	"crypto/tls"
 	"errors"
 	"os"
 	"sync"
 	"time"
 
 	"github.com/Unique-Lab/hust-connect/internal/controller"
-	"github.com/Unique-Lab/hust-connect/internal/core/atrust"
-	"github.com/Unique-Lab/hust-connect/internal/core/atrust/auth"
-	"github.com/Unique-Lab/hust-connect/internal/core/log"
+	"github.com/Unique-Lab/hust-connect/internal/log"
 )
 
 // FormatLog formats a local Android event without enabling private core logs.
@@ -138,8 +135,7 @@ func (c *Client) LastError() string {
 }
 
 func errorCode(err error) string {
-	var certErr *tls.CertificateVerificationError
-	var setupErr *atrust.SetupError
+	info := controller.ClassifyConnectionError(err)
 	switch {
 	case err == nil:
 		return ""
@@ -151,16 +147,16 @@ func errorCode(err error) string {
 		return "login-origin"
 	case errors.Is(err, errLoginResponse):
 		return "login-response"
-	case errors.Is(err, auth.ErrSessionInvalid):
+	case info.SessionInvalid:
 		return "session-expired"
 	case errors.Is(err, errTUN):
 		return "vpn-interface"
 	case errors.Is(err, errProtect):
 		return "vpn-underlay"
-	case errors.As(err, &certErr):
+	case info.Certificate:
 		return "gateway-certificate"
-	case errors.As(err, &setupErr):
-		return string(setupErr.Stage)
+	case info.Stage != "":
+		return string(info.Stage)
 	default:
 		return "connection"
 	}

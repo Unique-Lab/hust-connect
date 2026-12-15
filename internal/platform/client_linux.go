@@ -25,7 +25,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
-	"github.com/Unique-Lab/hust-connect/internal/core/log"
+	"github.com/Unique-Lab/hust-connect/internal/log"
 )
 
 const Supported = true

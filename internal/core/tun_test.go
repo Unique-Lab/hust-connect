@@ -17,8 +17,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Unique-Lab/hust-connect/internal/core/atrust"
-	"github.com/Unique-Lab/hust-connect/internal/core/log"
+	"github.com/Unique-Lab/hust-connect/internal/atrust"
+	"github.com/Unique-Lab/hust-connect/internal/log"
 	"golang.org/x/net/dns/dnsmessage"
 	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/tcpip"

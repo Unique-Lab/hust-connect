@@ -8,8 +8,8 @@ import (
 	"flag"
 
 	"github.com/Unique-Lab/hust-connect/internal/controller"
-	"github.com/Unique-Lab/hust-connect/internal/core/log"
 	"github.com/Unique-Lab/hust-connect/internal/gui"
+	"github.com/Unique-Lab/hust-connect/internal/log"
 )
 
 func main() {

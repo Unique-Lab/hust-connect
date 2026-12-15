@@ -13,8 +13,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Unique-Lab/hust-connect/internal/core/atrust"
-	"github.com/Unique-Lab/hust-connect/internal/tun"
+	"github.com/Unique-Lab/hust-connect/internal/atrust"
+	"github.com/Unique-Lab/hust-connect/internal/dnsutil"
 )
 
 type dnsTestStack struct {
@@ -108,7 +108,7 @@ func TestSplitDNSSelection(t *testing.T) {
 			router.system = &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, _, _ string) (net.Conn, error) {
 				return system.dial(ctx, netip.MustParseAddr("192.0.2.1"), 53, atrust.TCPRoute{AppID: "192.0.2.1"})
 			}}
-			ips, route, err := router.resolve(context.Background(), tun.NormalizeHostname(tc.host), "tcp", 80)
+			ips, route, err := router.resolve(context.Background(), dnsutil.NormalizeHostname(tc.host), "tcp", 80)
 			if err != nil || len(ips) == 0 || ips[0] != netip.MustParseAddr(tc.wantIP) ||
 				(tc.app == "" && route != nil) || (tc.app != "" && (route == nil || route.AppID != tc.app)) {
 				t.Fatalf("result = %v, %+v, %v", ips, route, err)

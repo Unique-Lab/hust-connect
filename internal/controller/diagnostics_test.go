@@ -11,9 +11,9 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/Unique-Lab/hust-connect/internal/atrust"
+	"github.com/Unique-Lab/hust-connect/internal/atrust/auth"
 	"github.com/Unique-Lab/hust-connect/internal/core"
-	"github.com/Unique-Lab/hust-connect/internal/core/atrust"
-	"github.com/Unique-Lab/hust-connect/internal/core/atrust/auth"
 	"github.com/Unique-Lab/hust-connect/internal/platform"
 )
 

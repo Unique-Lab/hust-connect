@@ -17,8 +17,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/Unique-Lab/hust-connect/internal/core/log"
-	"github.com/Unique-Lab/hust-connect/internal/tun"
+	"github.com/Unique-Lab/hust-connect/internal/dnsutil"
+	"github.com/Unique-Lab/hust-connect/internal/log"
 )
 
 type Router struct {
@@ -62,7 +62,7 @@ func (r *Router) resolve(ctx context.Context, host, network string, port int) ([
 // synthetic reply only needs one usable IPv4. Never borrow that rule's
 // addresses or privileges when selecting the route for a subsequent flow.
 func (r *Router) LookupTUNHost(ctx context.Context, host string) ([]netip.Addr, bool, error) {
-	host = tun.NormalizeHostname(host)
+	host = dnsutil.NormalizeHostname(host)
 	if host == "" {
 		return nil, false, errors.New("invalid hostname")
 	}
@@ -218,7 +218,7 @@ func (r *Router) runResolution(ctx context.Context, host string, call *sharedRes
 	if r.resolutions[host] != call {
 		return
 	}
-	r.dnsFailed.Store(call.err != nil && !tun.IsNegativeAnswer(call.err))
+	r.dnsFailed.Store(call.err != nil && !dnsutil.IsNegativeAnswer(call.err))
 	if call.err != nil || len(call.ips) == 0 {
 		delete(r.resolutions, host)
 		return

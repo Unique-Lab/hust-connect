@@ -13,7 +13,7 @@ import (
 	"io"
 	"time"
 
-	"github.com/Unique-Lab/hust-connect/internal/core/authchallenge"
+	"github.com/Unique-Lab/hust-connect/internal/authchallenge"
 	"github.com/Unique-Lab/hust-connect/internal/hustauth/qrdisplay"
 	"github.com/boombuler/barcode"
 )

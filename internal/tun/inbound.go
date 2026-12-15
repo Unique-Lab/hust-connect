@@ -7,15 +7,15 @@ package tun
 import (
 	"context"
 	"errors"
-	"io"
 	"net"
 	"net/netip"
 	"slices"
 	"sync"
 	"time"
 
-	"github.com/Unique-Lab/hust-connect/internal/core/log"
-	"github.com/Unique-Lab/hust-connect/internal/core/netstack"
+	"github.com/Unique-Lab/hust-connect/internal/log"
+	"github.com/Unique-Lab/hust-connect/internal/netstack"
+	"github.com/Unique-Lab/hust-connect/internal/relay"
 )
 
 type PacketDevice = netstack.PacketDevice
@@ -103,7 +103,7 @@ func Run(ctx context.Context, device PacketDevice, options Options, ready func()
 		defer stop()
 
 		if network == "tcp" {
-			relayTUNTCP(client, upstream)
+			relay.TCP(client, upstream, client)
 		} else {
 			relayTUNUDP(client, upstream)
 		}
@@ -124,18 +124,6 @@ func relayBoth(a, b net.Conn, transfer func(dst, src net.Conn)) {
 	flows.Go(func() { transfer(a, b) })
 	transfer(b, a)
 	flows.Wait()
-}
-
-func relayTUNTCP(a, b net.Conn) {
-	relayBoth(a, b, func(dst, src net.Conn) {
-		if _, err := io.Copy(dst, src); err == nil {
-			if conn, ok := dst.(interface{ CloseWrite() error }); ok && conn.CloseWrite() == nil {
-				return
-			}
-		}
-		_ = dst.Close()
-		_ = src.Close()
-	})
 }
 
 func relayTUNUDP(a, b net.Conn) {

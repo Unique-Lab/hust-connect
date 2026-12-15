@@ -17,10 +17,10 @@ import (
 	"sync"
 	"time"
 
-	"github.com/Unique-Lab/hust-connect/internal/core/atrust"
-	"github.com/Unique-Lab/hust-connect/internal/core/atrust/auth"
-	"github.com/Unique-Lab/hust-connect/internal/core/authchallenge"
-	"github.com/Unique-Lab/hust-connect/internal/core/log"
+	"github.com/Unique-Lab/hust-connect/internal/atrust"
+	"github.com/Unique-Lab/hust-connect/internal/atrust/auth"
+	"github.com/Unique-Lab/hust-connect/internal/authchallenge"
+	"github.com/Unique-Lab/hust-connect/internal/log"
 )
 
 type Options struct {
