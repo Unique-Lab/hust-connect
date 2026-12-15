@@ -307,6 +307,7 @@ func connectionOptions(ctx context.Context, opts Options) (core.Options, error) 
 		OnStage:          func(stage atrust.SetupStage) error { return opts.progress.advance(ctx, string(stage)) },
 		Gateway:          opts.Gateway,
 		RootCAs:          opts.RootCAs,
+		IssuerCachePath:  opts.StateFile + ".issuer.der",
 		TunnelServerName: opts.TunnelServerName,
 		LoginMethod:      opts.LoginMethod,
 		ChallengeHandler: opts.ChallengeHandler,

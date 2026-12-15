@@ -7,7 +7,6 @@ package auth
 
 import (
 	"context"
-	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
@@ -98,8 +97,15 @@ type Session struct {
 	ticket    string
 }
 
-func NewSessionContext(ctx context.Context, server string, roots *x509.CertPool, dial func(context.Context, string, string) (net.Conn, error)) *Session {
-	tr := &http.Transport{TLSClientConfig: &tls.Config{RootCAs: roots}, DialContext: dial, IdleConnTimeout: 90 * time.Second}
+type underlayDialer interface {
+	DialContext(context.Context, string, string) (net.Conn, error)
+}
+
+func NewSessionContext(ctx context.Context, server string, roots *x509.CertPool, underlay underlayDialer, cachePath string) *Session {
+	if underlay == nil {
+		underlay = &net.Dialer{}
+	}
+	tr := &http.Transport{TLSClientConfig: gatewayTLSConfig(ctx, server, roots, issuerDialer(underlay), cachePath), DialContext: underlay.DialContext, IdleConnTimeout: 90 * time.Second}
 	jar, _ := cookiejar.New(nil)
 	httpClient := &http.Client{Transport: tr, Jar: jar, Timeout: 20 * time.Second,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {

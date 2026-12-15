@@ -35,6 +35,7 @@ type ControlOptions struct {
 }
 
 type SetupOptions struct {
+	IssuerCachePath          string
 	OnStage                  func(SetupStage) error
 	ServerAddress            string
 	ServerPort               int
@@ -161,7 +162,7 @@ func (c *Control) setup(options SetupOptions) (*ClientResource, *TransportSetup,
 		authServerHost = net.JoinHostPort(options.ServerAddress, strconv.Itoa(options.ServerPort))
 	}
 	clientAuthData = scopeClientAuthData(clientAuthData, authServerHost)
-	sess := auth.NewSessionContext(setupCtx, authServerHost, c.rootCAs, c.underlayDialer.DialContext)
+	sess := auth.NewSessionContext(setupCtx, authServerHost, c.rootCAs, c.underlayDialer, options.IssuerCachePath)
 	defer func() { sess.CloseIdleConnections() }()
 	if err := options.report(setupCtx, SetupGateway); err != nil {
 		return nil, nil, err
@@ -195,7 +196,7 @@ func (c *Control) setup(options SetupOptions) (*ClientResource, *TransportSetup,
 	if login.Resumed && len(clientAuthData.Cookies) > 0 && options.LoginMethod != nil && errors.Is(err, auth.ErrSessionInvalid) {
 		log.Warnf("gateway", "Saved aTrust session rejected during startup; starting a new login")
 		sess.CloseIdleConnections()
-		sess = auth.NewSessionContext(setupCtx, authServerHost, c.rootCAs, c.underlayDialer.DialContext)
+		sess = auth.NewSessionContext(setupCtx, authServerHost, c.rootCAs, c.underlayDialer, options.IssuerCachePath)
 		clientAuthData.Cookies = nil
 		login, prepared, err = c.loginAndPrepare(setupCtx, sess, options, clientAuthData, tls)
 	}
