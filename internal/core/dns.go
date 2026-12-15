@@ -220,7 +220,7 @@ func (r *Router) newGatewayDNS(servers ...string) []gatewayDNS {
 				if !allowed {
 					return nil, fmt.Errorf("gateway DNS %s:53/%s: %w", server, network, atrust.ErrResourceNotFound)
 				}
-				return r.dispatch(ctx, r.vpnDecision(network, "gateway_dns", Route{policyRule: rule}), network, address)
+				return r.dispatch(ctx, rule.vpnDecision(network, "gateway_dns"), network, address)
 			})
 		}
 		if udpAllowed {

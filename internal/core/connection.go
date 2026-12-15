@@ -76,7 +76,7 @@ func Connect(ctx context.Context, options Options) (*Connection, error) {
 	if err != nil {
 		return nil, err
 	}
-	data, err := startData(resources, setup, underlay, resolver)
+	data, err := startData(ctx, resources, setup, underlay, resolver)
 	if err != nil {
 		cause := context.Cause(control.Context())
 		control.Close()
@@ -87,7 +87,7 @@ func Connect(ctx context.Context, options Options) (*Connection, error) {
 	}
 	c := joinPlanes(control, data)
 	if err := c.Err(); err != nil {
-		_ = c.Close()
+		c.Close()
 		return nil, err
 	}
 	return c, nil
@@ -96,13 +96,12 @@ func Connect(ctx context.Context, options Options) (*Connection, error) {
 // startControl publishes one consistent resource and transport configuration.
 // Only the control plane owns login, persistence and periodic refreshes.
 func startControl(ctx context.Context, options Options, underlay atrust.UnderlayDialer, host string, port int) (*atrust.Control, *atrust.ClientResource, *atrust.TransportSetup, error) {
-	control := atrust.NewControl(atrust.ControlOptions{
+	return atrust.StartControl(atrust.ControlOptions{
 		Context:          ctx,
 		UnderlayDialer:   underlay,
 		RootCAs:          options.RootCAs,
 		TunnelServerName: options.TunnelServerName,
-	})
-	resources, setup, err := control.SetupContext(ctx, atrust.SetupOptions{
+	}, atrust.SetupOptions{
 		OnStage:                  options.OnStage,
 		ServerAddress:            host,
 		ServerPort:               port,
@@ -113,12 +112,6 @@ func startControl(ctx context.Context, options Options, underlay atrust.Underlay
 		SessionRefreshInterval:   30 * time.Minute,
 		SaveClientData:           options.SaveClientData,
 	})
-	if err != nil {
-		control.Close()
-		return nil, nil, nil, fmt.Errorf("set up aTrust session: %w", err)
-	}
-
-	return control, resources, setup, nil
 }
 
 // The data plane consumes a transport setup, never a mutable Control or login options.
@@ -135,12 +128,12 @@ type packetStack interface {
 	Stats() atrust.TransportStats
 }
 
-func startData(resources *atrust.ClientResource, setup *atrust.TransportSetup, underlay atrust.UnderlayDialer, resolver *net.Resolver) (dataSession, error) {
+func startData(ctx context.Context, resources *atrust.ClientResource, setup *atrust.TransportSetup, underlay atrust.UnderlayDialer, resolver *net.Resolver) (dataSession, error) {
 	snapshot, err := compileSessionPolicy(resources)
 	if err != nil {
 		return dataSession{}, err
 	}
-	transport := atrust.NewDataPlane(setup)
+	transport := atrust.NewDataPlane(ctx, setup)
 	stack, err := newNodeStack(transport, snapshot)
 	if err != nil {
 		transport.Close()
@@ -169,7 +162,7 @@ func joinPlanes(control *atrust.Control, data dataSession) *Connection {
 			}
 			cancel(cause)
 		}
-		_ = c.Close()
+		c.Close()
 	}()
 	return c
 }
@@ -197,11 +190,10 @@ func (c *Connection) Err() error {
 	return context.Cause(c.lifecycle)
 }
 
-func (c *Connection) Close() error {
+func (c *Connection) Close() {
 	c.closeOnce.Do(func() {
 		c.cancel(context.Canceled)
 		c.data.close()
 		c.control.Close()
 	})
-	return nil
 }

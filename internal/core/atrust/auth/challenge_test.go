@@ -18,23 +18,35 @@ import (
 
 func TestInteractiveOAuthUsesExternalLoginChallenge(t *testing.T) {
 	session := newDefaultTestSession("vpn.example.com")
-	session.challengeHandler = authchallenge.HandlerFuncs{
-		ExternalLogin: func(challenge authchallenge.ExternalLoginChallenge) (authchallenge.ExternalLoginResponse, error) {
-			if challenge.Kind != authchallenge.ExternalLoginOAuth2 || challenge.LoginURL != "https://idp.example/oauth" ||
-				challenge.CallbackURL != "https://vpn.example.com"+httpsOauth2Path {
-				t.Fatalf("unexpected challenge: %+v", challenge)
-			}
-			return authchallenge.ExternalLoginResponse{
-				CallbackURL: "https://vpn.example.com/passport/v1/auth/httpsOauth2?code=oauth-code",
-			}, nil
-		},
-	}
-	callback, err := session.interactiveHttpsOauth2("https://idp.example/oauth")
+	handler := authchallenge.HandlerFunc(func(challenge authchallenge.ExternalLoginChallenge) (authchallenge.ExternalLoginResponse, error) {
+		if challenge.LoginURL != "https://idp.example/oauth" ||
+			challenge.CallbackURL != "https://vpn.example.com"+httpsOauth2Path {
+			t.Fatalf("unexpected challenge: %+v", challenge)
+		}
+		return authchallenge.ExternalLoginResponse{
+			CallbackURL: "https://vpn.example.com/passport/v1/auth/httpsOauth2?code=oauth-code",
+		}, nil
+	})
+	callback, err := session.interactiveHttpsOauth2("https://idp.example/oauth", handler)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if callback != "https://vpn.example.com/passport/v1/auth/httpsOauth2?code=oauth-code" {
 		t.Fatalf("callback = %q", callback)
+	}
+}
+
+func TestInteractiveOAuthRequiresHandler(t *testing.T) {
+	const unsupported = "unsupported external login challenge: oauth2"
+	for _, handler := range []authchallenge.Handler{
+		nil,
+		authchallenge.HandlerFunc(nil),
+	} {
+		session := newDefaultTestSession("vpn.example.com")
+		callback, err := session.interactiveHttpsOauth2("https://idp.example/oauth", handler)
+		if callback != "" || err == nil || err.Error() != unsupported {
+			t.Fatalf("handler %#v: callback = %q, err = %v", handler, callback, err)
+		}
 	}
 }
 

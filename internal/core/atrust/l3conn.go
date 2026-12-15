@@ -6,6 +6,7 @@
 package atrust
 
 import (
+	"context"
 	"errors"
 	"io"
 	"net"
@@ -17,6 +18,10 @@ import (
 )
 
 type L3Conn struct {
+	fragmentMu sync.Mutex
+	fragments  map[fragmentKey]fragmentRoute
+	flowRoutes sync.Map
+
 	l3Tunnel      *DataPlane
 	lookupL3Route func(netip.Addr, string, int) (L3Route, bool)
 	closeCh       chan struct{}
@@ -31,7 +36,10 @@ func (c *L3Conn) ReadPacket() (*buffer.View, error) {
 		return packet, nil
 	case <-c.closeCh:
 		return nil, net.ErrClosed
-	case <-c.l3Tunnel.setup.ctx.Done():
+	case <-c.l3Tunnel.ctx.Done():
+		if cause := context.Cause(c.l3Tunnel.ctx); cause != context.Canceled {
+			return nil, cause
+		}
 		return nil, io.EOF
 	}
 }
@@ -40,7 +48,7 @@ func (c *L3Conn) Write(p []byte) (int, error) {
 	select {
 	case <-c.closeCh:
 		return 0, net.ErrClosed
-	case <-c.l3Tunnel.setup.ctx.Done():
+	case <-c.l3Tunnel.ctx.Done():
 		return 0, net.ErrClosed
 	default:
 	}
@@ -58,7 +66,7 @@ func (c *L3Conn) AttachIPUpdates(handler func(net.IP) error) error {
 	tunnel := c.l3Tunnel
 	tunnel.vipMu.Lock()
 	defer tunnel.vipMu.Unlock()
-	if tunnel.setup.ctx.Err() != nil {
+	if tunnel.ctx.Err() != nil {
 		return net.ErrClosed
 	}
 	if tunnel.vip == nil {

@@ -6,17 +6,34 @@
 package core
 
 import (
+	"fmt"
 	"net/netip"
 	"sync/atomic"
 )
 
+// ruleID identifies a compiled resource without storing a formatted string.
+type ruleID struct {
+	app, address, ip uint32
+}
+
+func (r ruleID) String() string {
+	if r == (ruleID{}) {
+		return ""
+	}
+	if r.ip != 0 {
+		return fmt.Sprintf("a%d-r%d-ip%d", r.app, r.address, r.ip)
+	}
+	return fmt.Sprintf("a%d-r%d", r.app, r.address)
+}
+
 // policyRule carries the same authorization and tunnel preference for
 // a domain, an IP range, and each static IPv4 derived from a domain.
 type policyRule struct {
-	TraceID, AppID, NodeGroupID string
-	Protocol                    string
-	PortMin, PortMax            int
-	EnableTCPPrefL3             bool
+	TraceID            ruleID
+	AppID, NodeGroupID string
+	Protocol           string
+	PortMin, PortMax   uint16
+	EnableTCPPrefL3    bool
 }
 
 type DomainResource struct {
@@ -25,12 +42,6 @@ type DomainResource struct {
 	Order       int
 	Addresses   []netip.Addr
 	cursor      atomic.Uint64
-}
-
-type Route struct {
-	policyRule
-	Host        string
-	AddrPretend bool
 }
 
 type DomainResources map[string][]*DomainResource
@@ -45,12 +56,12 @@ type selector struct {
 }
 
 // Domain order is suffix specificity followed by gateway order. IP order is
-// gateway order alone, independent of traversal of the interval tree.
+// gateway order alone, independent of index traversal.
 func (s *selector) consider(r *policyRule, order, ruleOrder int, width uint64) {
 	if s.l3Only && s.network == "tcp" && !r.EnableTCPPrefL3 {
 		return
 	}
-	result := matchProtocolPort(r.Protocol, r.PortMin, r.PortMax, s.network, s.port)
+	result := matchProtocolPort(r.Protocol, int(r.PortMin), int(r.PortMax), s.network, s.port)
 	rank := SelectionRank{Order: order}
 	if s.network == "tcp" && r.EnableTCPPrefL3 {
 		rank.TunnelPriority = 1
@@ -63,18 +74,21 @@ func (s *selector) consider(r *policyRule, order, ruleOrder int, width uint64) {
 	}
 }
 
-func SelectDomainTunnel(resources []*DomainResource, network string, port int, report func(Candidate)) *DomainResource {
+func (i DomainIndex) SelectTunnel(host, network string, port int, report func(Candidate)) *DomainResource {
 	s := selector{network: network, port: port, report: report}
-	for i, r := range resources {
-		s.consider(&r.policyRule, i, r.Order, 0)
+	var selected *DomainResource
+	order := 0
+	for r := range i.Match(host) {
+		s.consider(&r.policyRule, order, r.Order, 0)
+		order++
+		if s.best == &r.policyRule {
+			selected = r
+		}
 		if report == nil && s.best != nil && s.rank.TunnelPriority == 0 {
 			break
 		}
 	}
-	if s.best == nil {
-		return nil
-	}
-	return resources[s.rank.Order]
+	return selected
 }
 
 type Candidate struct {

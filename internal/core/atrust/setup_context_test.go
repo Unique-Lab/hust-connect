@@ -17,49 +17,37 @@ import (
 	"time"
 )
 
-type blockingUnderlayDialer struct{}
-
-func (blockingUnderlayDialer) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
-	<-ctx.Done()
-	return nil, ctx.Err()
-}
-
-func TestSetupContextCancellationReachesManifestDial(t *testing.T) {
-	client := NewControl(ControlOptions{UnderlayDialer: blockingUnderlayDialer{}})
-	ctx, cancel := context.WithCancel(context.Background())
+func TestCancelDuringControlStartup(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	started := make(chan struct{})
+	dial := probeDialFunc(func(ctx context.Context, _ string, _ string) (net.Conn, error) {
+		close(started)
+		<-ctx.Done()
+		return nil, ctx.Err()
+	})
 	done := make(chan error, 1)
 	go func() {
-		_, _, err := client.SetupContext(ctx, SetupOptions{ServerAddress: "vpn.example", ServerPort: 443})
+		c, _, _, err := StartControl(ControlOptions{Context: ctx, UnderlayDialer: dial}, SetupOptions{ServerAddress: "vpn.example", ServerPort: 443})
+		if c != nil {
+			c.Close()
+			t.Error("published a canceled control plane")
+		}
 		done <- err
 	}()
-	time.Sleep(20 * time.Millisecond)
-	cancel()
 	select {
-	case err := <-done:
-		if !errors.Is(err, context.Canceled) {
-			t.Fatalf("got %v, want context.Canceled", err)
-		}
+	case <-started:
+		cancel()
 	case <-time.After(time.Second):
-		t.Fatal("SetupContext did not cancel in-flight manifest dial")
+		t.Fatal("setup did not dial")
 	}
-}
-
-func TestClientCloseCancelsSetupContext(t *testing.T) {
-	client := NewControl(ControlOptions{UnderlayDialer: blockingUnderlayDialer{}})
-	done := make(chan error, 1)
-	go func() {
-		_, _, err := client.SetupContext(context.Background(), SetupOptions{ServerAddress: "vpn.example", ServerPort: 443})
-		done <- err
-	}()
-	time.Sleep(20 * time.Millisecond)
-	client.Close()
 	select {
 	case err := <-done:
 		if !errors.Is(err, context.Canceled) {
-			t.Fatalf("got %v, want context.Canceled", err)
+			t.Fatalf("startup cancellation: %v", err)
 		}
 	case <-time.After(time.Second):
-		t.Fatal("Control.Close did not cancel in-flight setup")
+		t.Fatal("cancellation did not interrupt setup")
 	}
 }
 
@@ -70,7 +58,7 @@ func TestSetupRejectsMalformedStateBeforeDial(t *testing.T) {
 	})})
 	defer c.Close()
 	for _, data := range []string{"", "null", `{"device_id":"secret",`, `{"cookies":"secret"}`} {
-		_, _, err := c.SetupContext(t.Context(), SetupOptions{ClientData: []byte(data)})
+		_, _, err := c.setup(SetupOptions{ClientData: []byte(data)})
 		if err != ErrInvalidClientData {
 			t.Fatalf("expected sanitized format error, got %v", err)
 		}
@@ -94,7 +82,7 @@ func TestSetupFailureReleasesIdleGatewayConnection(t *testing.T) {
 	c := NewControl(ControlOptions{RootCAs: roots, UnderlayDialer: &net.Dialer{}})
 	defer c.Close()
 	addr := server.Listener.Addr().(*net.TCPAddr)
-	_, _, err := c.SetupContext(t.Context(), SetupOptions{ServerAddress: addr.IP.String(), ServerPort: addr.Port})
+	_, _, err := c.setup(SetupOptions{ServerAddress: addr.IP.String(), ServerPort: addr.Port})
 	if err == nil {
 		t.Fatal("expected manifest rejection")
 	}
@@ -106,11 +94,9 @@ func TestSetupFailureReleasesIdleGatewayConnection(t *testing.T) {
 }
 
 func TestSetupObserverCancellationPrecedesGatewayIO(t *testing.T) {
-	c := NewControl(ControlOptions{UnderlayDialer: blockingUnderlayDialer{}})
-	defer c.Close()
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
-	_, _, err := c.SetupContext(ctx, SetupOptions{ServerAddress: "gateway.invalid", ServerPort: 443, OnStage: func(stage SetupStage) error {
+	_, _, _, err := StartControl(ControlOptions{Context: ctx, UnderlayDialer: &net.Dialer{}}, SetupOptions{ServerAddress: "gateway.invalid", ServerPort: 443, OnStage: func(stage SetupStage) error {
 		if stage != SetupGateway {
 			t.Fatalf("unexpected stage %q", stage)
 		}

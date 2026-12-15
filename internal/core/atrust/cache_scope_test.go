@@ -25,13 +25,8 @@ func TestGatewayCacheScope(t *testing.T) {
 		t.Fatalf("other gateway: %+v", other)
 	}
 	data.Gateway = ""
-	legacy := scopeClientAuthData(data, gateway)
-	if legacy.Gateway != gateway || legacy.DeviceID == "" || len(legacy.ServerVersionInfo) != 0 || len(legacy.Cookies) != 1 {
-		t.Fatalf("legacy gateway: %+v", legacy)
-	}
-	data.Cookies = nil
-	if got := scopeClientAuthData(data, gateway); len(got.ServerVersionInfo) != 0 || got.DeviceID != "" {
-		t.Fatalf("unscoped record was used: %+v", got)
+	if got := scopeClientAuthData(data, gateway); got.Gateway != gateway || len(got.Cookies) != 0 || len(got.ServerVersionInfo) != 0 || got.DeviceID != "" {
+		t.Fatal("unscoped record was used")
 	}
 	for _, value := range []string{"[2001:DB8::1]", "[2001:db8::1]:443", "2001:db8::1"} {
 		if got := gatewayCacheKey(value); got != "[2001:db8::1]:443" {

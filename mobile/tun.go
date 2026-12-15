@@ -64,7 +64,7 @@ func (c *Client) StartVPN(platform VPNPlatform, publicDNS, localPrefixes string)
 		Gateway:          controller.DefaultGateway,
 		StateFile:        c.statePath,
 		LoginMethod:      caslogin.LoginMethod(""),
-		ChallengeHandler: authchallenge.HandlerFuncs{ExternalLogin: c.handleLogin},
+		ChallengeHandler: authchallenge.HandlerFunc(c.handleLogin),
 		TUN: &controller.TUNConfig{
 			UnderlayDialer: dialer,
 			PublicDNS:      upstream,
@@ -145,18 +145,18 @@ func openTUN(ctx context.Context, platform VPNPlatform, campus, local []netip.Pr
 	if file == nil {
 		return nil, core.TUNOptions{}, errTUN
 	}
-	// EstablishTUN crosses into Android and may finish after Stop canceled us.
-	// It has already transferred the descriptor, so this path must close it.
-	if err := ctx.Err(); err != nil {
-		if closeErr := file.Close(); closeErr != nil {
-			err = errors.Join(err, fmt.Errorf("close canceled Android TUN: %w", closeErr))
+	// Stop may have raced with EstablishTUN. Keep ownership until Open succeeds.
+	err = ctx.Err()
+	if err == nil {
+		if pollErr := file.SetReadDeadline(time.Time{}); pollErr != nil {
+			err = fmt.Errorf("%w: %w", errTUN, pollErr)
+		}
+	}
+	if err != nil {
+		if closeErr := core.CloseTUNDevice(tunDevice{file}); closeErr != nil {
+			err = errors.Join(err, closeErr)
 		}
 		return nil, core.TUNOptions{}, err
-	}
-	// A pollable file lets Close wake both packet loops on cancellation.
-	if err := file.SetReadDeadline(time.Time{}); err != nil {
-		_ = file.Close()
-		return nil, core.TUNOptions{}, fmt.Errorf("%w: %w", errTUN, err)
 	}
 	return tunDevice{file}, core.TUNOptions{DNS: dns, FallbackDNS: fallback, DomainPrefix: domain}, nil
 }

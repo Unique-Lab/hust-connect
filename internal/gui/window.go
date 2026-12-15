@@ -78,7 +78,7 @@ type sessionWindow struct {
 
 // Run owns the desktop session, including cleanup after an OS quit.
 func Run(session sessionController, tunnelServerName string) error {
-	prefs, imported, prefsErr := loadPreferences()
+	prefs, prefsErr := loadPreferences()
 	if err := registerFonts(); err != nil {
 		return err
 	}
@@ -94,8 +94,6 @@ func Run(session sessionController, tunnelServerName string) error {
 		w.tunnelServerName = tunnelServerName
 		if prefsErr != nil {
 			w.showIssue("Desktop settings could not be loaded. Using defaults. Check your network mode and login settings.")
-		} else if imported {
-			w.showIssue("Imported desktop settings. Check the network mode and browser in Settings before connecting.")
 		}
 		if tunnelServerName == "" {
 			w.logAt(log.Warn, "Tunnel TLS verification disabled")
@@ -120,10 +118,6 @@ func stopOnExit(session sessionController) error {
 	err := session.Stop(context.Background())
 	if err == nil || controller.IsOnlyCanceled(err) {
 		return nil
-	}
-	var closed *controller.ConnectionCloseError
-	if errors.As(err, &closed) && !errors.Is(err, controller.ErrSystemProxyRestore) {
-		return errors.New("Local connection cleanup failed.")
 	}
 	if session.State().Mode == controller.ModeTUN {
 		return errors.New("TUN cleanup failed. Check network routes and DNS settings.")
@@ -418,10 +412,6 @@ func (ui *sessionWindow) render() {
 func connectionIssue(err error) string {
 	if message := systemProxyIssue(err); message != "" {
 		return message
-	}
-	var closed *controller.ConnectionCloseError
-	if errors.As(err, &closed) {
-		return "Local connection cleanup failed."
 	}
 	var closeErr *core.TUNCloseError
 	if errors.As(err, &closeErr) {

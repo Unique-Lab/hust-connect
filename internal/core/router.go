@@ -16,6 +16,7 @@ import (
 
 	"github.com/Unique-Lab/hust-connect/internal/core/atrust"
 	"github.com/Unique-Lab/hust-connect/internal/core/log"
+	"github.com/Unique-Lab/hust-connect/internal/tun"
 )
 
 type vpnDialer interface {
@@ -35,7 +36,7 @@ func (d *Router) dialContext(ctx context.Context, network, address string) (net.
 	if err == nil {
 		host = ""
 	} else {
-		host = NormalizeHostname(host)
+		host = tun.NormalizeHostname(host)
 		if host == "" {
 			return nil, errors.New("empty destination host")
 		}
@@ -143,11 +144,14 @@ func (d *Router) dial(ctx context.Context, network, host string, dst netip.AddrP
 
 func (d *Router) selectRoute(ctx context.Context, host, protocol string, destination netip.AddrPort, domain *DomainResource) routeDecision {
 	if domain != nil {
-		route := Route{policyRule: domain.policyRule, Host: host, AddrPretend: domain.AddrPretend}
+		decision := domain.vpnDecision(protocol, "domain_rule")
+		decision.resource.Host = host
+		decision.resource.AddrPretend = domain.AddrPretend
 		if !destination.Addr().Is4() {
-			return routeDecision{kind: routeReject, reason: "vpn_requires_ipv4", resource: route, reject: fmt.Errorf("VPN route for %s requires IPv4", host)}
+			decision.kind = routeReject
+			decision.reason = "vpn_requires_ipv4"
 		}
-		return d.vpnDecision(protocol, "domain_rule", route)
+		return decision
 	}
 	var report func(Candidate)
 	if log.RouteTraceEnabled(ctx) {
@@ -159,5 +163,5 @@ func (d *Router) selectRoute(ctx context.Context, host, protocol string, destina
 	if !ok {
 		return routeDecision{kind: routeDirect, reason: "no_vpn_resource"}
 	}
-	return d.vpnDecision(protocol, "ip_rule", Route{policyRule: rule})
+	return rule.vpnDecision(protocol, "ip_rule")
 }

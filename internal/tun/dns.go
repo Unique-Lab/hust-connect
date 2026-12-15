@@ -8,7 +8,6 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
-	"io"
 	"net"
 	"net/netip"
 	"strings"
@@ -89,16 +88,17 @@ func (dns *tunDNS) domainIP(host string) netip.Addr {
 
 // Decode before handing off to a worker. The question owns its name, so
 // the reader can reuse the wire buffer immediately.
-func dnsReply(packet []byte) *dnsmessage.Message {
+func dnsReply(packet []byte) (*dnsmessage.Message, string) {
 	var query dnsmessage.Message
 	err := query.Unpack(packet)
 	if len(packet) < 12 || query.Response {
-		return nil
+		return nil, ""
 	}
 	reply := &dnsmessage.Message{Header: dnsmessage.Header{
 		ID: query.ID, Response: true, OpCode: query.OpCode,
 		RecursionDesired: query.RecursionDesired, RecursionAvailable: true,
 	}}
+	host := ""
 	switch {
 	case err != nil || len(query.Questions) != 1:
 		reply.RCode = dnsmessage.RCodeFormatError
@@ -106,11 +106,21 @@ func dnsReply(packet []byte) *dnsmessage.Message {
 		reply.RCode = dnsmessage.RCodeNotImplemented
 	default:
 		reply.Questions = query.Questions
+		host = NormalizeHostname(query.Questions[0].Name.String())
 	}
-	return reply
+	return reply, host
 }
 
-func (dns *tunDNS) answer(ctx context.Context, reply *dnsmessage.Message, udp bool) []byte {
+// A trailing dot marks an absolute name; two or more are malformed.
+func NormalizeHostname(host string) string {
+	host = strings.TrimSpace(host)
+	if strings.HasSuffix(host, "..") {
+		return ""
+	}
+	return strings.TrimSuffix(strings.ToLower(host), ".")
+}
+
+func (dns *tunDNS) answer(ctx context.Context, reply *dnsmessage.Message, host string, udp bool) []byte {
 	if reply == nil {
 		return nil
 	}
@@ -118,7 +128,7 @@ func (dns *tunDNS) answer(ctx context.Context, reply *dnsmessage.Message, udp bo
 		question := reply.Questions[0]
 		switch question.Type {
 		case dnsmessage.TypeA:
-			dns.answerA(ctx, reply, question)
+			dns.answerA(ctx, reply, question, host)
 		case dnsmessage.TypeAAAA: // IPv4-only attachment.
 		default:
 			reply.RCode = dnsmessage.RCodeNotImplemented
@@ -189,8 +199,7 @@ func lookupRCode(err error) dnsmessage.RCode {
 	return dnsmessage.RCodeServerFailure
 }
 
-func (dns *tunDNS) answerA(ctx context.Context, reply *dnsmessage.Message, question dnsmessage.Question) {
-	host := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(question.Name.String())), ".")
+func (dns *tunDNS) answerA(ctx context.Context, reply *dnsmessage.Message, question dnsmessage.Question, host string) {
 	// The resolver coalesces lookups, but each waiter holds a DNS slot.
 	// Bound duplicates across both transports without caching failures.
 	dns.mu.Lock()
@@ -264,10 +273,10 @@ func (dns *tunDNS) start(ctx context.Context, workers *sync.WaitGroup, packet []
 			return
 		}
 	}
-	reply := dnsReply(packet)
+	reply, host := dnsReply(packet)
 	workers.Go(func() {
 		defer release(limits)
-		send(dns.answer(ctx, reply, pending == nil))
+		send(dns.answer(ctx, reply, host, pending == nil))
 	})
 }
 
@@ -287,55 +296,6 @@ func (dns *tunDNS) serveUDP(ctx context.Context, conn net.PacketConn) {
 				_, _ = conn.WriteTo(reply, peer)
 			}
 		})
-	}
-}
-
-func (dns *tunDNS) serveTCP(ctx context.Context, conn net.Conn) {
-	const idle = 30 * time.Second
-	ctx, cancel := context.WithCancel(ctx)
-	var workers sync.WaitGroup
-	// Leave at least half of the shared query budget for other clients
-	// when a single TCP peer pipelines requests without reading replies.
-	pending := make(chan struct{}, dnsPerConnection)
-	var writes sync.Mutex
-	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
-	defer func() {
-		cancel()
-		workers.Wait()
-		stop()
-	}()
-	send := func(reply []byte) {
-		writes.Lock()
-		defer writes.Unlock()
-		if ctx.Err() != nil {
-			return
-		}
-		if len(reply) == 0 {
-			cancel()
-			return
-		}
-		_ = conn.SetWriteDeadline(time.Now().Add(idle))
-		if n, err := conn.Write(reply); err != nil || n != len(reply) {
-			cancel()
-		}
-	}
-
-	packet := make([]byte, 65535)
-	var frame [2]byte
-	for ctx.Err() == nil {
-		_ = conn.SetReadDeadline(time.Now().Add(idle))
-		if _, err := io.ReadFull(conn, frame[:]); err != nil {
-			if err == io.EOF {
-				// A peer may half-close before reading pending replies.
-				workers.Wait()
-			}
-			return
-		}
-		n, err := io.ReadFull(conn, packet[:binary.BigEndian.Uint16(frame[:])])
-		if err != nil {
-			return
-		}
-		dns.start(ctx, &workers, packet[:n], pending, send)
 	}
 }
 

@@ -344,11 +344,8 @@ func TestTCPTunnelHandshakeDeadline(t *testing.T) {
 		defer cancel()
 		parent, _ := ctx.Deadline()
 		start := time.Now()
-		dp := &DataPlane{setup: TransportSetup{
-			ctx: t.Context(),
-			snapshot: func() gatewaySnapshot {
-				return gatewaySnapshot{nodes: nodeSnapshot{addresses: map[string]string{"group": "node:441"}}}
-			},
+		dp := &DataPlane{ctx: t.Context(), setup: TransportSetup{
+			gateway: gatewaySnapshot{nodes: nodeSnapshot{addresses: map[string]string{"group": "node:441"}}},
 			dialer: probeDialFunc(func(ctx context.Context, _, _ string) (net.Conn, error) {
 				got, ok := ctx.Deadline()
 				earliest := start.Add(tcpTunnelHandshakeTimeout)
@@ -402,6 +399,48 @@ func TestParseTCPTunnelAuthResponse(t *testing.T) {
 				t.Fatalf("parseTCPTunnelAuthResponse() error = %v, want message %q", err, test.wantErrMsg)
 			}
 		})
+	}
+}
+
+func TestMarshalTCPTunnelAuthRequestPreservesSignedJSONBytes(t *testing.T) {
+	request := tcpTunnelAuthRequest{
+		SID:          "sid\"\\\n",
+		AppID:        "app\"\\<>&",
+		URL:          "tcp://host\n:443",
+		DeviceID:     "device",
+		UserName:     "user\"\\\n\u2026",
+		ConnectionID: "connection",
+		ProcHash:     "hash",
+		Lang:         "en-US",
+		DestAddr:     "host:443",
+		DestIP:       "192.0.2.1",
+		Env:          l3AuthEnv,
+	}
+	key := []byte("test-signing-key")
+	data, err := marshalTCPTunnelAuthRequest(request, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var signed tcpTunnelAuthRequest
+	if err := json.Unmarshal(data, &signed); err != nil {
+		t.Fatal(err)
+	}
+	signature := signed.XRequestSig
+	signed.XRequestSig = ""
+	unsigned, err := json.Marshal(signed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if signature != auth.Signature(key, unsigned) {
+		t.Fatal("tcp tunnel signature does not cover canonical unsigned JSON")
+	}
+	signed.XRequestSig = signature
+	want, err := json.Marshal(signed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(data, want) {
+		t.Fatalf("encoded tcp request changed:\n got %s\nwant %s", data, want)
 	}
 }
 
@@ -844,7 +883,7 @@ func TestWaitForTCPConnectRejectsMalformedResponse(t *testing.T) {
 }
 
 func TestDialTCPUsesSelectedRoute(t *testing.T) {
-	atrustClient := &DataPlane{setup: TransportSetup{snapshot: func() gatewaySnapshot { return gatewaySnapshot{} }}}
+	atrustClient := &DataPlane{}
 	addr := netip.MustParseAddrPort("10.0.0.1:443")
 	_, err := atrustClient.DialTCP(context.Background(), addr, TCPRoute{AppID: "selected", NodeGroupID: "selected-node"})
 	if err == nil || !strings.Contains(err.Error(), "selected-node") {
@@ -929,21 +968,188 @@ func TestTCPHandshakeRejectionChecksTarget(t *testing.T) {
 				msg, _ := appendSizedPayload([]byte{5, 0x81, 0x53, 0}, []byte(`{"code":75500002}`))
 				_, _ = server.Write(msg)
 			}()
-			dp := &DataPlane{setup: TransportSetup{
-				snapshot: c.snapshot, ctx: c.Context(), tunnelTLS: c.tunnelTLSConfig(),
-				dialer:          probeDialFunc(func(context.Context, string, string) (net.Conn, error) { return client, nil }),
-				rejectHandshake: c.invalidateTunnelSession, rejectSession: c.invalidateSession,
-			}}
+			dp := NewDataPlane(t.Context(), &TransportSetup{
+				updates: c.updates, tunnelTLS: c.tunnelTLSConfig(),
+				dialer: probeDialFunc(func(context.Context, string, string) (net.Conn, error) { return client, nil }),
+			})
+			defer dp.Close()
 			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 			defer cancel()
 			_, err := dp.DialTCP(ctx, netip.MustParseAddrPort("192.0.2.1:443"), TCPRoute{AppID: "app", NodeGroupID: "group"})
 			if !errors.Is(err, auth.ErrSessionInvalid) {
 				t.Fatalf("handshake error = %v", err)
 			}
-			if cause := context.Cause(c.Context()); errors.Is(cause, auth.ErrSessionInvalid) != (tt.change == nil) {
+			if c.Context().Err() != nil {
+				t.Fatal("transport canceled control directly")
+			}
+			if cause := context.Cause(dp.ctx); errors.Is(cause, auth.ErrSessionInvalid) != (tt.change == nil) {
 				t.Fatalf("session cause = %v", cause)
 			}
 		})
+	}
+}
+
+func TestTCPTunnelReadFromEncodesFramesWithoutChangingPayload(t *testing.T) {
+	payload := bytes.Repeat([]byte{0x5A}, 0x10001)
+	underlying := &recordingConn{}
+	conn := &tcpTunnelConn{Conn: underlying}
+
+	n, err := conn.ReadFrom(bytes.NewReader(payload))
+	if err != nil || n != int64(len(payload)) {
+		t.Fatalf("ReadFrom() = %d, %v; want %d, nil", n, err, len(payload))
+	}
+	encoded := underlying.Bytes()
+	first := 4 + 0xFFFF
+	if len(encoded) != first+4+2 {
+		t.Fatalf("encoded length = %d, want %d", len(encoded), first+4+2)
+	}
+	if !bytes.Equal(encoded[:4], []byte{1, 0, 0xFF, 0xFF}) || !bytes.Equal(encoded[first:first+4], []byte{1, 0, 0, 2}) {
+		t.Fatal("ReadFrom() did not split frames at the protocol limit")
+	}
+	decoded := append([]byte(nil), encoded[4:first]...)
+	decoded = append(decoded, encoded[first+4:]...)
+	if !bytes.Equal(decoded, payload) {
+		t.Fatal("ReadFrom() changed payload")
+	}
+}
+
+func TestTCPTunnelReadFromConcurrentWithWritePreservesFrames(t *testing.T) {
+	underlying := &recordingConn{}
+	conn := &tcpTunnelConn{Conn: underlying}
+	readPayload := bytes.Repeat([]byte{'a'}, 0x18000)
+	writePayload := bytes.Repeat([]byte{'b'}, 0x18000)
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		if n, err := conn.ReadFrom(bytes.NewReader(readPayload)); err != nil || n != int64(len(readPayload)) {
+			t.Errorf("ReadFrom() = %d, %v", n, err)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		if n, err := conn.Write(writePayload); err != nil || n != len(writePayload) {
+			t.Errorf("Write() = %d, %v", n, err)
+		}
+	}()
+	wg.Wait()
+	encoded := underlying.Bytes()
+	for len(encoded) > 0 {
+		if len(encoded) < 4 || encoded[0] != 1 || encoded[1] != 0 {
+			t.Fatal("invalid frame header")
+		}
+		length := int(binary.BigEndian.Uint16(encoded[2:4]))
+		if length == 0 || len(encoded) < 4+length {
+			t.Fatalf("invalid frame length %d", length)
+		}
+		payload := encoded[4 : 4+length]
+		for _, b := range payload {
+			if b != payload[0] {
+				t.Fatal("concurrent writes interleaved payloads")
+			}
+		}
+		encoded = encoded[4+length:]
+	}
+}
+
+func TestTCPTunnelReadFromEmptyAndRaw(t *testing.T) {
+	underlying := &recordingConn{}
+	conn := &tcpTunnelConn{Conn: underlying}
+	if n, err := conn.ReadFrom(bytes.NewReader(nil)); err != nil || n != 0 || underlying.Len() != 0 {
+		t.Fatalf("empty ReadFrom() = %d, %v, encoded=%d", n, err, underlying.Len())
+	}
+	raw := &tcpTunnelConn{Conn: underlying, raw: true}
+	if n, err := raw.ReadFrom(strings.NewReader("abc")); err != nil || n != 3 || underlying.String() != "abc" {
+		t.Fatalf("raw ReadFrom() = %d, %v, encoded=%q", n, err, underlying.String())
+	}
+}
+
+func TestTCPTunnelWriteToStreamsDecodedFrames(t *testing.T) {
+	wire := []byte{1, 0, 0, 0, 1, 0, 0, 2, 'a', 'b', 1, 0, 0, 1, 'c', 1, 1, 0, 0}
+	conn := &tcpTunnelConn{reader: bufio.NewReader(bytes.NewReader(wire))}
+	var out bytes.Buffer
+	n, err := conn.WriteTo(&out)
+	if err != nil || n != 3 || out.String() != "abc" {
+		t.Fatalf("WriteTo() = %d, %v, %q", n, err, out.String())
+	}
+}
+
+func TestTCPTunnelWriteToPreservesTruncationAndRaw(t *testing.T) {
+	wire := []byte{1, 0, 0, 0, 1, 0, 0, 2, 'a', 'b', 1, 0, 0, 1, 'c', 1, 0, 0, 5, 'd'}
+	conn := &tcpTunnelConn{reader: bufio.NewReader(bytes.NewReader(wire))}
+	var out bytes.Buffer
+	n, err := conn.WriteTo(&out)
+	if n != 4 || out.String() != "abcd" || !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("truncated WriteTo() = %d, %v, %q", n, err, out.String())
+	}
+	raw := &tcpTunnelConn{Conn: &recordingConn{}, reader: bufio.NewReader(strings.NewReader("raw")), raw: true}
+	out.Reset()
+	if n, err := raw.WriteTo(&out); err != nil || n != 3 || out.String() != "raw" {
+		t.Fatalf("raw WriteTo() = %d, %v, %q", n, err, out.String())
+	}
+}
+
+func TestTCPTunnelWriteToMatchesReadErrorsAndConsumesReadBytes(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		wire []byte
+		want string
+	}{
+		{"unknown frame", []byte{0x02, 0x00, 0x00, 0x00}, "unexpected TCP tunnel data frame header"},
+		{"truncated header", []byte{0x01, 0x00, 0x00}, io.ErrUnexpectedEOF.Error()},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			conn := &tcpTunnelConn{reader: bufio.NewReader(bytes.NewReader(tt.wire))}
+			var out bytes.Buffer
+			if _, err := conn.WriteTo(&out); err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Fatalf("WriteTo() error = %v, want %q", err, tt.want)
+			}
+		})
+	}
+
+	conn := &tcpTunnelConn{reader: bufio.NewReader(bytes.NewReader([]byte{1, 0, 0, 4, 'a', 'b', 'c', 'd'}))}
+	writer := &limitedErrorWriter{remaining: 2, err: errors.New("write failed")}
+	n, err := conn.WriteTo(writer)
+	if n != 2 || !errors.Is(err, writer.err) || writer.String() != "ab" {
+		t.Fatalf("WriteTo() = %d, %v, %q", n, err, writer.String())
+	}
+	rest, err := io.ReadAll(conn)
+	if err != nil || len(rest) != 0 {
+		t.Fatalf("Read() after WriteTo() error = %q, %v", rest, err)
+	}
+}
+
+type limitedErrorWriter struct {
+	bytes.Buffer
+	remaining int
+	err       error
+}
+
+func (w *limitedErrorWriter) Write(p []byte) (int, error) {
+	if w.remaining <= 0 {
+		return 0, w.err
+	}
+	n := min(len(p), w.remaining)
+	w.remaining -= n
+	_, _ = w.Buffer.Write(p[:n])
+	if w.remaining == 0 {
+		return n, w.err
+	}
+	return n, nil
+}
+
+func BenchmarkMarshalTCPTunnelAuthRequest(b *testing.B) {
+	request := tcpTunnelAuthRequest{
+		SID: "sid", AppID: "app", URL: "tcp://192.0.2.1:443", DeviceID: "device",
+		ConnectionID: "connection", ProcHash: "hash", UserName: "user", Lang: "en-US",
+		DestAddr: "192.0.2.1:443", DestIP: "192.0.2.1", Env: tunnelEnv("google-chrome-stable", "/usr/bin/google-chrome-stable"),
+	}
+	key := []byte("0123456789abcdef0123456789abcdef")
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := marshalTCPTunnelAuthRequest(request, key); err != nil {
+			b.Fatal(err)
+		}
 	}
 }
 
@@ -962,4 +1168,67 @@ func BenchmarkTunnelFrameWrite(b *testing.B) {
 			}
 		})
 	}
+}
+
+type benchmarkReader struct{ r *bytes.Reader }
+
+func (r *benchmarkReader) Read(p []byte) (int, error) { return r.r.Read(p) }
+
+type benchmarkSink struct {
+	n int64
+}
+
+func (s *benchmarkSink) Write(p []byte) (int, error) {
+	s.n += int64(len(p))
+	return len(p), nil
+}
+
+func (s *benchmarkSink) Reset() { s.n = 0 }
+
+type benchmarkConn struct{ benchmarkSink }
+
+func (c *benchmarkConn) Read([]byte) (int, error)         { return 0, io.EOF }
+func (c *benchmarkConn) Close() error                     { return nil }
+func (c *benchmarkConn) LocalAddr() net.Addr              { return nil }
+func (c *benchmarkConn) RemoteAddr() net.Addr             { return nil }
+func (c *benchmarkConn) SetDeadline(time.Time) error      { return nil }
+func (c *benchmarkConn) SetReadDeadline(time.Time) error  { return nil }
+func (c *benchmarkConn) SetWriteDeadline(time.Time) error { return nil }
+
+func BenchmarkTunnelFrameCopy(b *testing.B) {
+	const size = 32768
+	frame := binary.BigEndian.AppendUint16([]byte{0x01, 0x00}, size)
+	frame = append(frame, make([]byte, size)...)
+	b.Run("ReadFrom", func(b *testing.B) {
+		payload := make([]byte, size)
+		src := bytes.NewReader(payload)
+		r := &benchmarkReader{src}
+		out := tcpTunnelConn{Conn: &benchmarkConn{}}
+		b.ReportAllocs()
+		b.SetBytes(size)
+		for b.Loop() {
+			src.Reset(payload)
+			out.Conn.(*benchmarkConn).Reset()
+			if _, err := io.Copy(&out, r); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	b.Run("WriteTo", func(b *testing.B) {
+		src := bytes.NewReader(frame)
+		reader := bufio.NewReader(src)
+		conn := tcpTunnelConn{reader: reader}
+		out := new(benchmarkSink)
+		b.ReportAllocs()
+		b.SetBytes(size)
+		for b.Loop() {
+			src.Reset(frame)
+			reader.Reset(src)
+			conn.remaining = 0
+			out.Reset()
+			if _, err := io.Copy(out, &conn); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
 }

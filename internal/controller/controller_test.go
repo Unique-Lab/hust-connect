@@ -71,12 +71,20 @@ func TestStopDuringConnectionWaitsForCleanup(t *testing.T) {
 	if got := c.State().Status; got != Connecting {
 		t.Fatalf("state = %v, want Connecting", got)
 	}
+	if err := c.Start(t.Context(), Options{}); err == nil {
+		t.Fatal("duplicate Start accepted during login")
+	}
 	stopped := make(chan error, 2)
 	stopCtx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	go func() { stopped <- c.Stop(stopCtx) }()
 	go func() { stopped <- c.Stop(stopCtx) }()
 	waitForState(t, &c, Disconnecting)
+	expired, stopWaiting := context.WithCancel(t.Context())
+	stopWaiting()
+	if !errors.Is(c.Stop(expired), context.Canceled) {
+		t.Fatal("Stop ignored the wait deadline")
+	}
 	if err := c.Start(t.Context(), Options{}); err == nil {
 		t.Fatal("Start succeeded during cleanup")
 	}

@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"net"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -47,8 +48,8 @@ func TestSessionRefreshPublishesAndPersists(t *testing.T) {
 	}, time.Millisecond)
 	select {
 	case <-retried:
-		if n, failed := c.RefreshStatus(); n != 1 || failed {
-			t.Fatalf("refresh = %d failed=%v", n, failed)
+		if status := c.SessionRefresh(); status.Count != 1 || status.Failed {
+			t.Fatalf("refresh = %d failed=%v", status.Count, status.Failed)
 		}
 	case <-time.After(time.Second):
 		t.Fatal("next refresh did not start")
@@ -93,8 +94,8 @@ func TestSessionRefreshPreservesSIDOnTransientFailureAndCancels(t *testing.T) {
 	}, auth.ClientAuthData{}, nil, time.Millisecond)
 	select {
 	case <-second:
-		if n, failed := c.RefreshStatus(); n != 0 || !failed {
-			t.Fatalf("refresh = %d failed=%v", n, failed)
+		if status := c.SessionRefresh(); status.Count != 0 || !status.Failed {
+			t.Fatalf("refresh = %d failed=%v", status.Count, status.Failed)
 		}
 	case <-time.After(time.Second):
 		t.Fatal("no retry")
@@ -202,38 +203,30 @@ func TestTunnelAuthenticationReportsInvalidSession(t *testing.T) {
 }
 
 func TestLateSessionRejectionAfterRefresh(t *testing.T) {
-	c := NewControl(ControlOptions{})
-	c.setSessionSID("old", nil)
+	c := newSessionTestClient()
 	defer c.Close()
-	old, _ := c.snapshot().sessionSID()
+	c.publishNodes(nodeSnapshot{addresses: map[string]string{"g": "node"}})
+	data := testDataPlane(c)
+	defer data.Close()
+	conn := newTestL3Conn(newConntrackMgr())
+	conn.addr = "node"
+	conn.sessionGeneration = c.snapshot().ticket.generation
+	group := &l3Group{connecting: make(chan struct{}), manager: conn.conntrackMgr}
+	data.groups["g"] = group
+	if !data.publishConn("g", group, conn) {
+		t.Fatal("connection not published")
+	}
 	c.setSessionSID("new", nil)
-	// The gateway can reject an L3 resource request without echoing its ID.
-	conn := &l3TunnelConn{
-		info:              clientInfo{onSessionInvalid: c.invalidateSession},
-		sessionGeneration: old.generation,
-		tlsConn:           tls.Client(&trackingNetConn{closed: make(chan struct{})}, &tls.Config{}),
-		closeCh:           make(chan struct{}),
-	}
-	conn.handleAuthResp(1, []byte(`{"code":75500002}`))
-	select {
-	case <-conn.closeCh:
-	default:
-		t.Fatal("rejected L3 connection remained open")
-	}
-	if ticket, err := c.snapshot().sessionSID(); ticket.sid != "new" || err != nil || c.Context().Err() != nil {
-		t.Fatal("late rejection invalidated refreshed session")
-	}
-	current, _ := c.snapshot().sessionSID()
-	c.invalidateSession(current.generation, auth.ErrSessionInvalid)
-	if !errors.Is(context.Cause(c.Context()), auth.ErrSessionInvalid) {
-		t.Fatal("current generation rejection did not terminate session")
+	conn.handleAuthResp(1, []byte("{\"code\":75500002}"))
+	if isOpenL3Conn(conn) || data.ctx.Err() != nil || data.snapshot().ticket.sid != "new" {
+		t.Fatal("late rejection must close only the old tunnel")
 	}
 }
 
 func TestConcurrentVIPUpdatesCommitTogether(t *testing.T) {
 	conn := &l3TunnelConn{addr: "node.example:443", closeCh: make(chan struct{})}
 	tunnel := &DataPlane{
-		setup:  TransportSetup{ctx: t.Context(), snapshot: func() gatewaySnapshot { return gatewaySnapshot{} }},
+		ctx:    t.Context(),
 		groups: map[string]*l3Group{"group": {conn: conn}},
 	}
 	first, second := net.IPv4(192, 0, 2, 1), net.IPv4(192, 0, 2, 2)
@@ -251,9 +244,9 @@ func TestConcurrentVIPUpdatesCommitTogether(t *testing.T) {
 		return nil
 	}
 	var wg sync.WaitGroup
-	wg.Go(func() { tunnel.updateConnVIP("group", conn, []net.IP{first}) })
+	wg.Go(func() { tunnel.updateConnVIP("group", conn, first) })
 	<-entered
-	wg.Go(func() { tunnel.updateConnVIP("group", conn, []net.IP{second}) })
+	wg.Go(func() { tunnel.updateConnVIP("group", conn, second) })
 	select {
 	case <-secondEntered:
 		t.Error("second VIP reached the stack before first VIP was committed")
@@ -261,9 +254,9 @@ func TestConcurrentVIPUpdatesCommitTogether(t *testing.T) {
 	}
 	close(release)
 	wg.Wait()
-	got, err := tunnel.IP()
-	if err != nil || !got.Equal(second) || !applied.Equal(second) {
-		t.Fatalf("VIP mismatch: client=%v stack=%v err=%v", got, applied, err)
+	got := tunnel.testVIP()
+	if !got.Equal(second) || !applied.Equal(second) {
+		t.Fatalf("VIP mismatch: client=%v stack=%v", got, applied)
 	}
 }
 
@@ -286,18 +279,29 @@ func TestPublishedNodeSnapshotReplacesRoutesWithoutMutatingReaders(t *testing.T)
 	}
 }
 
-func TestTransportPublicationKeepsSnapshotReadersFree(t *testing.T) {
-	control := NewControl(ControlOptions{Context: t.Context()})
+func TestGatewayPublicationDoesNotWaitForDataPlane(t *testing.T) {
+	control := newSessionTestClient()
 	defer control.Close()
-	control.setSessionSID("initial", nil)
-	if !control.withSnapshot(func(snapshot gatewaySnapshot) bool {
-		if control.publicationMu.TryLock() {
-			control.publicationMu.Unlock()
-			t.Fatal("gateway mutations were not excluded during publication")
+	data := testDataPlane(control)
+	defer data.Close()
+	data.vipMu.Lock()
+	defer data.vipMu.Unlock()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := range 100 {
+			control.publishNodes(nodeSnapshot{addresses: map[string]string{"g": fmt.Sprint(i)}})
+			control.setSessionSID(fmt.Sprint(i), nil)
 		}
-		return control.snapshot().ticket == snapshot.ticket
-	}) {
-		t.Fatal("callback could not read its current gateway ticket")
+	}()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("control blocked on transport publication")
+	}
+	got := data.snapshot()
+	if got.ticket.sid != "99" || got.nodes.nodeForGroup("g") != "99" {
+		t.Fatal("unread revisions were not coalesced into the latest complete snapshot")
 	}
 }
 
@@ -306,9 +310,7 @@ func TestDataPlanePreparesNewNodeWithoutInterruptingIncumbent(t *testing.T) {
 	defer control.Close()
 	control.setSessionSID("sid", nil)
 	control.publishNodes(nodeSnapshot{addresses: map[string]string{"group": "old.example:443"}})
-	data := NewDataPlane(&TransportSetup{
-		ctx: control.Context(), snapshot: control.snapshot, withSnapshot: control.withSnapshot, nodesChanged: control.nodesChanged,
-	})
+	data := NewDataPlane(t.Context(), &TransportSetup{updates: control.updates, nodesChanged: control.nodesChanged})
 	defer data.Close()
 
 	old := &l3TunnelConn{
@@ -365,10 +367,7 @@ func TestL3HandshakeRejectionUsesCurrentNodeAndTicket(t *testing.T) {
 			defer control.Close()
 			control.setSessionSID("initial", nil)
 			control.publishNodes(nodeSnapshot{addresses: map[string]string{"group": "old.example:443"}})
-			data := NewDataPlane(&TransportSetup{
-				ctx: control.Context(), snapshot: control.snapshot, rejectHandshake: control.invalidateTunnelSession,
-			})
-			defer data.Close()
+			data := NewDataPlane(t.Context(), &TransportSetup{updates: control.updates})
 			data.reconnectInterval = time.Millisecond
 			started := make(chan struct{})
 			changed := make(chan struct{})
@@ -390,9 +389,12 @@ func TestL3HandshakeRejectionUsesCurrentNodeAndTicket(t *testing.T) {
 					return nil, ctx.Err()
 				}
 			}
-			data.connsMu.Lock()
-			data.startConnectLocked("group", data.groupLocked("group"), true)
-			data.connsMu.Unlock()
+			waiter := make(chan struct{})
+			go func() {
+				defer close(waiter)
+				_, _ = data.getConn("group")
+			}()
+			defer func() { data.Close(); <-waiter }()
 			select {
 			case <-started:
 			case <-time.After(time.Second):
@@ -407,9 +409,13 @@ func TestL3HandshakeRejectionUsesCurrentNodeAndTicket(t *testing.T) {
 			close(changed)
 			if stale == "" {
 				select {
-				case <-data.setup.ctx.Done():
-					if !errors.Is(context.Cause(control.Context()), auth.ErrSessionInvalid) {
-						t.Fatal("current rejection did not invalidate the session")
+				case <-data.ctx.Done():
+					if control.Context().Err() != nil {
+						t.Fatal("transport canceled control directly")
+					}
+					_, err := data.NewL3Conn(nil).ReadPacket()
+					if !errors.Is(err, auth.ErrSessionInvalid) {
+						t.Fatal("packet reader lost the terminal session cause")
 					}
 				case <-time.After(time.Second):
 					t.Fatal("session invalidation did not close the data plane")
@@ -426,15 +432,6 @@ func TestL3HandshakeRejectionUsesCurrentNodeAndTicket(t *testing.T) {
 			}
 		})
 	}
-}
-
-func (c *Control) setSessionSID(sid string, err error) {
-	c.publicationMu.Lock()
-	defer c.publicationMu.Unlock()
-	next := c.snapshot()
-	next.ticket = sessionTicket{sid, next.ticket.generation + 1}
-	next.sessionErr = err
-	c.current.Store(&next)
 }
 
 // Exercise overlapping timers without shortening production intervals.
@@ -460,12 +457,12 @@ func TestMaintenanceAcrossRefreshCycles(t *testing.T) {
 		synctest.Wait()
 		time.Sleep(30 * time.Minute)
 		synctest.Wait()
-		if n, failed := c.RefreshStatus(); n != 0 || !failed || c.Context().Err() != nil || !c.SessionRefresh().LastSuccess.IsZero() || c.snapshot().ticket.sid != "initial" {
+		if status := c.SessionRefresh(); status.Count != 0 || !status.Failed || c.Context().Err() != nil || !c.SessionRefresh().LastSuccess.IsZero() || c.snapshot().ticket.sid != "initial" {
 			t.Fatal("transient error changed active ticket or availability")
 		}
 		time.Sleep(35 * time.Minute)
 		synctest.Wait()
-		if n, failed := c.RefreshStatus(); n != 2 || failed || c.snapshot().ticket.sid != "latest" || c.Context().Err() != nil {
+		if status := c.SessionRefresh(); status.Count != 2 || status.Failed || c.snapshot().ticket.sid != "latest" || c.Context().Err() != nil {
 			t.Fatal("refresh did not recover")
 		}
 		if c.SessionRefresh().LastSuccess.Sub(start) != 61*time.Minute || c.LastNodeRefresh().Sub(start) != 65*time.Minute {
@@ -484,4 +481,127 @@ func TestRefreshSnapshotAfterFailure(t *testing.T) {
 	if !next.Failed || first.Failed || next.Count != 1 || first.LastSuccess.IsZero() || next.LastSuccess != first.LastSuccess {
 		t.Fatalf("first=%+v next=%+v", first, next)
 	}
+}
+
+func TestNodeSwitchKeepsIncumbentAndSharesBlockedCandidate(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		control := NewControl(ControlOptions{})
+		defer control.Close()
+		control.setSessionSID("sid", nil)
+		control.publishNodes(nodeSnapshot{addresses: map[string]string{"group": "A"}})
+		data := NewDataPlane(t.Context(), &TransportSetup{updates: control.updates, nodesChanged: control.nodesChanged})
+		defer data.Close()
+
+		var dials atomic.Int32
+		bStarted := make(chan *l3TunnelConn, 1)
+		releaseB := make(chan struct{})
+		data.connect = func(ctx context.Context, addr string, manager *conntrackMgr) (*l3TunnelConn, error) {
+			dials.Add(1)
+			switch addr {
+			case "A":
+				return newTestL3Conn(manager), nil
+			case "B":
+				conn := newTestL3Conn(manager)
+				select {
+				case bStarted <- conn:
+				default:
+				}
+				select {
+				case <-releaseB:
+					return conn, nil
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			default:
+				return nil, fmt.Errorf("unexpected node %q", addr)
+			}
+		}
+
+		connA, err := data.getConn("group")
+		if err != nil || connA == nil {
+			t.Fatalf("getConn() on A = %p, %v", connA, err)
+		}
+		control.publishNodes(nodeSnapshot{addresses: map[string]string{"group": "B"}})
+		var connB *l3TunnelConn
+		select {
+		case connB = <-bStarted:
+		case <-time.After(time.Second):
+			t.Fatal("B handshake did not start")
+		}
+		if got, err := data.getConn("group"); got != connA || err != nil {
+			t.Fatalf("getConn() while B blocked = %p, %v, want %p", got, err, connA)
+		}
+		data.retireConn("group", connA)
+
+		type result struct {
+			conn *l3TunnelConn
+			err  error
+		}
+		results := make(chan result, 16)
+		for range 16 {
+			go func() {
+				conn, err := data.getConn("group")
+				results <- result{conn, err}
+			}()
+		}
+		synctest.Wait()
+		if got := dials.Load(); got != 2 {
+			t.Fatalf("dials while B blocked = %d, want 2", got)
+		}
+		close(releaseB)
+		synctest.Wait()
+		for range 16 {
+			got := <-results
+			if got.err != nil || got.conn != connB {
+				t.Fatalf("getConn() after B ready = %p, %v, want %p", got.conn, got.err, connB)
+			}
+		}
+
+		data.retireConn("group", connA)
+		synctest.Wait()
+		if got, err := data.getConn("group"); got != connB || err != nil {
+			t.Fatalf("late retirement changed B to %p, %v", got, err)
+		}
+		if got := dials.Load(); got != 2 {
+			t.Fatalf("dials after late retirement = %d, want 2", got)
+		}
+	})
+}
+
+func TestNodeSwitchRejectedCandidateThenRevert(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		control := NewControl(ControlOptions{})
+		defer control.Close()
+		control.setSessionSID("sid", nil)
+		selectNode := func(addr string) {
+			control.publishNodes(nodeSnapshot{addresses: map[string]string{"group": addr}})
+			synctest.Wait()
+		}
+		selectNode("A")
+		data := NewDataPlane(t.Context(), &TransportSetup{updates: control.updates, nodesChanged: control.nodesChanged})
+		defer data.Close()
+		var dials []string
+		data.connect = func(_ context.Context, addr string, manager *conntrackMgr) (*l3TunnelConn, error) {
+			dials = append(dials, addr)
+			if addr == "B" {
+				return nil, &l3HandshakeRejection{auth.ErrSessionInvalid, control.snapshot().ticket.generation}
+			}
+			return newTestL3Conn(manager), nil
+		}
+		a, err := data.getConn("group")
+		if err != nil {
+			t.Fatal(err)
+		}
+		selectNode("B")
+		selectNode("A")
+		time.Sleep(defaultReconnectInterval)
+		synctest.Wait()
+		if got, err := data.getConn("group"); err != nil || got != a || !isOpenL3Conn(a) || len(dials) != 2 {
+			t.Fatalf("reverting to A lost incumbent or redialed: %v, %v", dials, err)
+		}
+		selectNode("C")
+		if got, err := data.getConn("group"); err != nil || got.addr != "C" || isOpenL3Conn(a) || len(dials) != 3 {
+			t.Fatalf("switch to C failed: %v, %v", dials, err)
+		}
+	})
 }

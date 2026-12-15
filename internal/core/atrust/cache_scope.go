@@ -34,7 +34,7 @@ func gatewayCacheKey(endpoint string) string {
 func scopeClientAuthData(data auth.ClientAuthData, endpoint string) auth.ClientAuthData {
 	key := gatewayCacheKey(endpoint)
 	empty := auth.ClientAuthData{Gateway: key}
-	if key == "" || data.Gateway != "" && gatewayCacheKey(data.Gateway) != key {
+	if key == "" || gatewayCacheKey(data.Gateway) != key {
 		return empty
 	}
 	var cookies []auth.Cookie
@@ -42,14 +42,6 @@ func scopeClientAuthData(data auth.ClientAuthData, endpoint string) auth.ClientA
 		if strings.EqualFold(cookie.Scheme, "https") && gatewayCacheKey(cookie.Host) == key {
 			cookies = append(cookies, cookie)
 		}
-	}
-	if data.Gateway == "" {
-		if len(cookies) == 0 {
-			return empty
-		}
-		// Old records identify each cookie's origin but not the origin of
-		// the cached manifest. Retain eligible cookies, not that manifest.
-		data.ServerVersionInfo = nil
 	}
 	data.Gateway, data.Cookies = key, cookies
 	return data

@@ -15,28 +15,8 @@ import (
 
 const httpsOauth2Path = "/passport/v1/auth/httpsOauth2"
 
-func selectOAuth2Info(available []AuthInfo, selectDomain LoginMethod) (AuthInfo, error) {
-	domain, err := selectDomain(available)
-	if err != nil {
-		return AuthInfo{}, err
-	}
-
-	var selected AuthInfo
-	matches := 0
-	for _, candidate := range available {
-		if candidate.AuthType == "auth/httpsOauth2" && candidate.LoginDomain == domain {
-			selected = candidate
-			matches++
-		}
-	}
-	if matches != 1 || domain == "" {
-		return AuthInfo{}, fmt.Errorf("expected one OAuth2 method for domain %q, got %d", domain, matches)
-	}
-	return selected, nil
-}
-
-func (s *Session) loginOAuth2(authInfo AuthInfo) error {
-	callback, err := s.interactiveHttpsOauth2(authInfo.LoginURL)
+func (s *Session) loginOAuth2(authInfo AuthInfo, challengeHandler authchallenge.Handler) error {
+	callback, err := s.interactiveHttpsOauth2(authInfo.LoginURL, challengeHandler)
 	if err != nil {
 		return err
 	}
@@ -49,10 +29,12 @@ func (s *Session) loginOAuth2(authInfo AuthInfo) error {
 	return err
 }
 
-func (s *Session) interactiveHttpsOauth2(loginURL string) (string, error) {
-	response, err := s.challengeHandler.HandleExternalLogin(authchallenge.ExternalLoginChallenge{
+func (s *Session) interactiveHttpsOauth2(loginURL string, challengeHandler authchallenge.Handler) (string, error) {
+	if challengeHandler == nil {
+		return "", authchallenge.ErrUnsupported
+	}
+	response, err := challengeHandler.HandleExternalLogin(authchallenge.ExternalLoginChallenge{
 		Context:     s.ctx,
-		Kind:        authchallenge.ExternalLoginOAuth2,
 		LoginURL:    loginURL,
 		CallbackURL: s.baseURL + httpsOauth2Path,
 	})

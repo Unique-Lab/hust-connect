@@ -34,7 +34,7 @@ import (
 )
 
 func (m *conntrackMgr) getOrCreate(epoch uint64, key packetMeta, appID string) *conntrack {
-	return m.trackPacket(epoch, key, appID, nil, false)
+	return m.trackPacketObserved(epoch, key, appID, packetObservation{}, false)
 }
 
 func testSID() (sessionTicket, error) { return sessionTicket{sid: "sid"}, nil }
@@ -78,7 +78,7 @@ func newTestPlane(t *testing.T, interval time.Duration) *DataPlane {
 }
 
 func testDataPlane(client *Control) *DataPlane {
-	return NewDataPlane(&TransportSetup{ctx: client.Context(), snapshot: client.snapshot, withSnapshot: client.withSnapshot, rejectSession: client.invalidateSession, rejectHandshake: client.invalidateTunnelSession})
+	return NewDataPlane(context.Background(), &TransportSetup{updates: client.updates})
 }
 
 func newTestL3Conn(manager *conntrackMgr) *l3TunnelConn {
@@ -110,7 +110,6 @@ func TestGetConnCoalescesConcurrentConnects(t *testing.T) {
 			}()
 		}
 		synctest.Wait()
-		tunnel.startReconnect("group")
 		close(release)
 		synctest.Wait()
 		if got := calls.Load(); got != 1 {
@@ -184,7 +183,7 @@ func TestTunnelReconnectUsesFixedIntervalUntilSuccessAndSharesResult(t *testing.
 				t.Errorf("retry delay %d = %s, want %s", calls, elapsed, interval)
 			}
 			last = time.Now()
-			if calls == 2 && tunnel.UnavailableGroups() != 1 {
+			if calls == 2 && tunnel.Stats().UnavailableGroups != 1 {
 				t.Error("failed group was not reported during retry")
 			}
 			if calls <= 6 {
@@ -192,7 +191,9 @@ func TestTunnelReconnectUsesFixedIntervalUntilSuccessAndSharesResult(t *testing.
 			}
 			return want, nil
 		}
-		tunnel.startReconnect("group")
+		old := newTestL3Conn(newConntrackMgr())
+		tunnel.groups["group"] = &l3Group{conn: old, manager: old.conntrackMgr}
+		tunnel.retireConn("group", old)
 		got, err := tunnel.getConn("group")
 		if err != nil || got != want {
 			t.Fatalf("getConn() = %p, %v, want %p, nil", got, err, want)
@@ -200,8 +201,8 @@ func TestTunnelReconnectUsesFixedIntervalUntilSuccessAndSharesResult(t *testing.
 		if got := tunnel.Stats().ReconnectAttempts; got != 7 {
 			t.Fatalf("got %d reconnect attempts", got)
 		}
-		if calls != 7 || tunnel.UnavailableGroups() != 0 {
-			t.Fatalf("calls = %d, unavailable = %d", calls, tunnel.UnavailableGroups())
+		if calls != 7 || tunnel.Stats().UnavailableGroups != 0 {
+			t.Fatalf("calls = %d, unavailable = %d", calls, tunnel.Stats().UnavailableGroups)
 		}
 	})
 }
@@ -254,8 +255,7 @@ func TestTunnelReconnectPreservesConntrackAndToken(t *testing.T) {
 	ct.authStarted = true
 	manager.completeAuth(manager.epoch, ct.authID, "connect-token", nil)
 
-	tunnel.evictConn("group", conn)
-	tunnel.startReconnect("group")
+	tunnel.retireConn("group", conn)
 	reconnected, err := tunnel.getConn("group")
 	if err != nil {
 		t.Fatal(err)
@@ -506,6 +506,32 @@ func TestReadFrameHandlesSplitAndCoalescedFrames(t *testing.T) {
 	}
 }
 
+func TestAuthTupleRejectsOutOfRangeProtocol(t *testing.T) {
+	m := newConntrackMgr()
+	key := packetMeta{srcIP: [4]byte{192, 0, 2, 1}, dstIP: [4]byte{192, 0, 2, 2}, srcPort: 12345, dstPort: 443, proto: 6}
+	ct := m.getOrCreate(m.epoch, key, "app")
+	if err := m.cachePacket(m.epoch, ct, []byte{1}); err != nil {
+		t.Fatal(err)
+	}
+	m.nextAuthBatch(m.epoch, 1)
+	for _, protocol := range []int{-250, 262} {
+		ip := authIP{Atype: l3IPv4AddressType, Protocol: protocol, SrcAddr: "192.0.2.1", DestAddr: "192.0.2.2", SrcPort: 12345, DestPort: 443}
+		if got := m.getByAuthResponseIP(ip); got != nil {
+			t.Errorf("protocol %d matched flow %d", protocol, got.authID)
+		}
+	}
+}
+
+func TestReadFrameRejectsMissingPayload(t *testing.T) {
+	for _, payload := range [][]byte{nil, {'o'}} {
+		data := append([]byte{l3Version, cmdAuthResp, 0x84, 0, 2}, payload...)
+		conn := &l3TunnelConn{reader: bufio.NewReader(bytes.NewReader(data))}
+		if _, err := conn.readFrame(); !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Errorf("payload %q error = %v, want unexpected EOF", payload, err)
+		}
+	}
+}
+
 func TestReadFrameRejectsUnknownProtocolHeaders(t *testing.T) {
 	tests := []struct {
 		name string
@@ -664,9 +690,20 @@ func TestEvictConnClosesRemovedTunnel(t *testing.T) {
 		closeCh:      make(chan struct{}),
 		conntrackMgr: newConntrackMgr(),
 	}
-	tunnel := &DataPlane{groups: map[string]*l3Group{"group": {conn: conn}}}
-
-	tunnel.evictConn("group", conn)
+	tunnel := newTestPlane(t, time.Hour)
+	group := &l3Group{conn: conn, manager: conn.conntrackMgr}
+	tunnel.groups["group"] = group
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() { tunnel.retireConn("group", conn) })
+	}
+	wg.Wait()
+	tunnel.connsMu.Lock()
+	ok := group.conn == nil && group.connecting != nil && group.manager.epoch == 1
+	tunnel.connsMu.Unlock()
+	if !ok {
+		t.Fatal("concurrent failures did not reserve exactly one replacement")
+	}
 
 	select {
 	case <-conn.closeCh:
@@ -696,12 +733,12 @@ func TestNodeReplacementRequiresVIPBeforePublishing(t *testing.T) {
 			}
 			old, candidate := makeConn("old.example:443"), makeConn("new.example:443")
 			defer candidate.Close()
-			call := &l3TunnelConnectCall{done: make(chan struct{})}
+			done := make(chan struct{})
 			tunnel := testDataPlane(control)
-			tunnel.groups["group"] = &l3Group{conn: old, connecting: call}
+			tunnel.groups["group"] = &l3Group{conn: old, connecting: done}
 			tunnel.vip = oldVIP
 			defer tunnel.Close()
-			candidate.initialVIP = []net.IP{newVIP}
+			candidate.initialVIP = newVIP
 			applied := false
 			tunnel.applyVIP = func(ip net.IP) error {
 				if !ip.Equal(newVIP) || tunnel.groups["group"].conn != old {
@@ -713,11 +750,11 @@ func TestNodeReplacementRequiresVIPBeforePublishing(t *testing.T) {
 				applied = true
 				return nil
 			}
-			if published := tunnel.publishConn("group", call, candidate); published == failVIP {
+			if published := tunnel.publishConn("group", tunnel.groups["group"], candidate); published == failVIP {
 				t.Fatalf("publication = %v with VIP failure = %v", published, failVIP)
 			}
 			if !failVIP {
-				if !applied || !tunnel.vip.Equal(newVIP) || call.conn != candidate || isOpenL3Conn(old) {
+				if !applied || !tunnel.vip.Equal(newVIP) || tunnel.groups["group"].conn != candidate || isOpenL3Conn(old) {
 					t.Fatal("replacement did not apply VIP, publish candidate, and close incumbent")
 				}
 				if candidate.onVIP == nil || candidate.info.onSessionInvalid == nil {
@@ -732,7 +769,7 @@ func TestNodeReplacementRequiresVIPBeforePublishing(t *testing.T) {
 				t.Fatal("failed candidate was activated")
 			}
 			select {
-			case <-call.done:
+			case <-done:
 				t.Fatal("waiters observed a failed candidate")
 			default:
 			}
@@ -744,14 +781,14 @@ func TestNodeReplacementRejectsOldTicket(t *testing.T) {
 	control := newSessionTestClient()
 	defer control.Close()
 	control.publishNodes(nodeSnapshot{addresses: map[string]string{"group": "candidate.example:443"}})
-	call := &l3TunnelConnectCall{done: make(chan struct{})}
+	done := make(chan struct{})
 	tunnel := &DataPlane{
-		setup:  TransportSetup{ctx: control.Context(), snapshot: control.snapshot, withSnapshot: control.withSnapshot},
-		groups: map[string]*l3Group{"group": {connecting: call}},
+		ctx: t.Context(), setup: TransportSetup{updates: control.updates},
+		groups: map[string]*l3Group{"group": {connecting: done}},
 	}
 	candidate := &l3TunnelConn{addr: "candidate.example:443", sessionGeneration: control.snapshot().ticket.generation}
 	control.setSessionSID("updated", nil)
-	if tunnel.publishConn("group", call, candidate) {
+	if tunnel.publishConn("group", tunnel.groups["group"], candidate) {
 		t.Fatal("published candidate authenticated with a stale ticket")
 	}
 }
@@ -777,7 +814,7 @@ func TestNodeRefreshDiscardsInFlightOldConnection(t *testing.T) {
 		}
 	}
 	oldConn := makeConn(nil)
-	oldConn.initialVIP = []net.IP{oldVIP}
+	oldConn.initialVIP = oldVIP
 	entered := make(chan struct{})
 	release := make(chan struct{})
 	tunnel.connect = func(_ context.Context, addr string, manager *conntrackMgr) (*l3TunnelConn, error) {
@@ -787,12 +824,17 @@ func TestNodeRefreshDiscardsInFlightOldConnection(t *testing.T) {
 			return oldConn, nil
 		}
 		conn := makeConn(manager)
-		conn.initialVIP = []net.IP{newVIP}
+		conn.initialVIP = newVIP
 		return conn, nil
 	}
-	tunnel.connsMu.Lock()
-	call := tunnel.startConnectLocked("group", tunnel.groupLocked("group"), true)
-	tunnel.connsMu.Unlock()
+	result := make(chan *l3TunnelConn, 1)
+	go func() {
+		conn, err := tunnel.getConn("group")
+		if err != nil {
+			t.Errorf("getConn: %v", err)
+		}
+		result <- conn
+	}()
 	select {
 	case <-entered:
 	case <-time.After(time.Second):
@@ -801,9 +843,10 @@ func TestNodeRefreshDiscardsInFlightOldConnection(t *testing.T) {
 	client.publishNodes(nodeSnapshot{addresses: map[string]string{"group": "new.example:443"}})
 	close(release)
 
+	var current *l3TunnelConn
 	select {
-	case <-call.done:
-		if call.conn == nil || call.conn == oldConn || call.conn.addr != "new.example:443" {
+	case current = <-result:
+		if current == nil || current == oldConn || current.addr != "new.example:443" {
 			t.Fatal("a completed handshake published the previous node")
 		}
 	case <-time.After(time.Second):
@@ -821,14 +864,14 @@ func TestNodeRefreshDiscardsInFlightOldConnection(t *testing.T) {
 		t.Fatalf("applied VIPs = %v, want only %v", applied, newVIP)
 	}
 	updatedVIP := net.IPv4(192, 0, 2, 4)
-	call.conn.handleSecondVipResp(0, []byte(`{"vip":"192.0.2.4"}`))
-	if vip, err := tunnel.IP(); err != nil || !vip.Equal(updatedVIP) {
-		t.Fatalf("current node's VIP notification = %v (err %v), want %v", vip, err, updatedVIP)
+	current.handleSecondVipResp(0, []byte(`{"vip":"192.0.2.4"}`))
+	if vip := tunnel.testVIP(); !vip.Equal(updatedVIP) {
+		t.Fatalf("current node's VIP notification = %v, want %v", vip, updatedVIP)
 	}
-	tunnel.evictConn("group", call.conn)
-	call.conn.handleSecondVipResp(0, []byte(`{"vip":"192.0.2.5"}`))
-	if vip, err := tunnel.IP(); err != nil || !vip.Equal(updatedVIP) {
-		t.Fatalf("late VIP notification changed the address to %v (err %v)", vip, err)
+	tunnel.retireConn("group", current)
+	current.handleSecondVipResp(0, []byte(`{"vip":"192.0.2.5"}`))
+	if vip := tunnel.testVIP(); !vip.Equal(updatedVIP) {
+		t.Fatalf("late VIP notification changed the address to %v", vip)
 	}
 }
 
@@ -887,6 +930,79 @@ func TestConntrackExpiryRemovesBothIndexes(t *testing.T) {
 	if manager.getByKey(second.key) != second || manager.getByID(second.authID) != second {
 		t.Fatal("active conntrack was removed")
 	}
+}
+
+func TestPendingScanAfterFlowRemoval(t *testing.T) {
+	m := newConntrackMgr()
+	now := time.Unix(1000, 0)
+	m.now = func() time.Time { return now }
+	var flows []*conntrack
+	for i := range 5 {
+		ct := m.getOrCreate(m.epoch, packetMeta{srcPort: uint16(i)}, "app")
+		if err := m.cachePacket(m.epoch, ct, []byte{byte(i)}); err != nil {
+			t.Fatal(err)
+		}
+		flows = append(flows, ct)
+	}
+	// Removing the first and middle entries moves live flows into their slots.
+	flows[0].expiresAt = now
+	flows[2].expiresAt = now
+	jobs, more := m.nextAuthBatch(m.epoch, 5)
+	if more || len(jobs) != 3 {
+		t.Fatalf("jobs after expiry = %d, more=%t", len(jobs), more)
+	}
+	for _, i := range []int{3, 1, 4} {
+		ct := flows[i]
+		packets := m.completeAuth(m.epoch, ct.authID, "ok", nil)
+		if len(packets) != 1 || !bytes.Equal(packets[0].data, []byte{byte(i)}) {
+			t.Fatalf("flow %d lost its packet", i)
+		}
+	}
+	if len(m.outstanding) != 0 || len(m.byID) != 0 || len(m.byKey) != 3 || m.pendingBytes.Load() != 0 {
+		t.Fatal("pending dispatch, request and packet accounting diverged")
+	}
+	m.close()
+}
+
+func TestIdleAuthLoopSleepsAndResumes(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := newConntrackMgr()
+		scans, writes := 0, 0
+		m.now = func() time.Time { scans++; return time.Now() }
+		c := newTestL3Conn(m)
+		c.authWake = make(chan struct{}, 1)
+		c.writeFrameHook = func([]byte) error { writes++; return nil }
+		go c.authLoop()
+		defer c.Close()
+		c.notifyAuth()
+		synctest.Wait()
+		for i := 1; i <= 2; i++ {
+			time.Sleep(2 * defaultAuthScanInterval)
+			synctest.Wait()
+			before := scans
+			time.Sleep(time.Minute)
+			synctest.Wait()
+			if scans != before {
+				t.Fatal("idle tunnel kept scanning flows")
+			}
+			pkt := makeUDPPacket(uint16(1200+i), 53)
+			key, err := buildPacketMeta(pkt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := c.WritePacket(key, "app", pkt); err != nil {
+				t.Fatal(err)
+			}
+			synctest.Wait()
+			time.Sleep(defaultAuthTimeout + defaultAuthScanInterval)
+			synctest.Wait()
+			if writes != 2*i {
+				t.Fatalf("writes=%d, want initial request and retry for each flow", writes)
+			}
+			ct := m.getByKey(key)
+			m.completeAuth(c.epoch, ct.authID, "done", nil)
+		}
+	})
 }
 
 func TestPendingPacketsFlushInOrderAfterAuthentication(t *testing.T) {
@@ -951,6 +1067,42 @@ func TestPendingPacketsFlushInOrderAfterAuthentication(t *testing.T) {
 		if !bytes.Equal(frame, append(header, want...)) {
 			t.Fatalf("flushed packet %d = %x, want cached copy %x", i, frame, want)
 		}
+	}
+}
+
+func TestBuildAuthRequestPreservesSignedJSONBytes(t *testing.T) {
+	info := clientInfo{
+		sidProvider: func() (sessionTicket, error) { return sessionTicket{sid: "sid\"\\\n\u2026"}, nil },
+		deviceID:    "device\"\\<>&", connectionID: "connection\n",
+	}
+	meta := packetMeta{proto: 6, srcIP: [4]byte{192, 0, 2, 1}, dstIP: [4]byte{198, 51, 100, 2}, srcPort: 12345, dstPort: 443}
+	ct := &conntrack{key: meta, appID: "app\"\\\n", authID: 42}
+	key := []byte("signing-key")
+
+	encoded, err := buildAuthRequest(info, key, ct)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var signed authRequestIP
+	if err := json.Unmarshal(encoded, &signed); err != nil {
+		t.Fatal(err)
+	}
+	signature := signed.XRequestSig
+	signed.XRequestSig = ""
+	unsigned, err := json.Marshal(signed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if signature != auth.Signature(key, unsigned) {
+		t.Fatal("signature does not cover the canonical unsigned JSON")
+	}
+	signed.XRequestSig = signature
+	want, err := json.Marshal(signed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(encoded, want) {
+		t.Fatalf("encoded request changed:\n got %s\nwant %s", encoded, want)
 	}
 }
 
@@ -1078,7 +1230,7 @@ func TestAuthResponseFallsBackToIPTuple(t *testing.T) {
 	response, err := json.Marshal(authResponseIP{Data: authResponseIPData{
 		ConnectToken: "token",
 		IP: authIP{
-			Atype: l3IPv4AddressType, Protocol: meta.proto,
+			Atype: l3IPv4AddressType, Protocol: int(meta.proto),
 			SrcAddr: netip.AddrFrom4(meta.srcIP).String(), SrcPort: meta.srcPort,
 			DestAddr: netip.AddrFrom4(meta.dstIP).String(), DestPort: meta.dstPort,
 		},
@@ -1154,7 +1306,7 @@ func TestPendingPacketCacheMatchesBinaryLimitAndAuthTimeoutRetries(t *testing.T)
 	if err := conn.WritePacket(meta, "app", makeUDPPacket(12345, 53)); !errors.Is(err, errPendingPacketCacheFull) {
 		t.Fatalf("WritePacket() = %v, want the cache-full status", err)
 	}
-	data := &DataPlane{setup: TransportSetup{ctx: t.Context()}, groups: map[string]*l3Group{"group": {conn: conn}}}
+	data := &DataPlane{ctx: t.Context(), groups: map[string]*l3Group{"group": {conn: conn}}}
 	if err := data.writePacket(makeUDPPacket(12345, 53), meta, "app", "group"); err != nil {
 		t.Fatalf("auth backpressure should not abort the link: %v", err)
 	}
@@ -1424,16 +1576,22 @@ func TestIncomingPacketRefreshesReverseConntrack(t *testing.T) {
 
 func TestConntrackKeyIncludesTransportProtocol(t *testing.T) {
 	meta := packetMeta{
-		proto: int(header.TCPProtocolNumber),
+		proto: uint8(header.TCPProtocolNumber),
 		srcIP: [4]byte{192, 0, 2, 1}, dstIP: [4]byte{198, 51, 100, 1},
 		srcPort: 12345, dstPort: 443,
 	}
 	tcpKey := meta
-	meta.proto = int(header.UDPProtocolNumber)
+	meta.proto = uint8(header.UDPProtocolNumber)
 	udpKey := meta
 	if tcpKey == udpKey {
 		t.Fatalf("TCP and UDP conntrack keys collided: %+v", tcpKey)
 	}
+}
+
+func (t *DataPlane) testVIP() net.IP {
+	t.vipMu.Lock()
+	defer t.vipMu.Unlock()
+	return bytes.Clone(t.vip)
 }
 
 func TestL3LinkSynchronizesCurrentAndFutureVIPs(t *testing.T) {
@@ -1452,7 +1610,7 @@ func TestL3LinkSynchronizesCurrentAndFutureVIPs(t *testing.T) {
 		t.Fatal(err)
 	}
 	tunnel.vipMu.Lock()
-	tunnel.updateVIPLocked([]net.IP{next})
+	tunnel.updateVIPLocked(next)
 	tunnel.vipMu.Unlock()
 	if len(observed) != 2 || !observed[0].Equal(current) || !observed[1].Equal(next) {
 		t.Fatalf("applied VIPs = %v, want %v and %v", observed, current, next)
@@ -1460,25 +1618,30 @@ func TestL3LinkSynchronizesCurrentAndFutureVIPs(t *testing.T) {
 }
 
 func TestUpdateVIPAppliesIPv4ToTunnelAndClient(t *testing.T) {
-	tunnel := &DataPlane{vip: net.IPv4(192, 0, 2, 1).To4()}
+	oldIP := net.IPv4(192, 0, 2, 1)
+	tunnel := &DataPlane{vip: oldIP.To4()}
 	var applied net.IP
+	calls := 0
 	tunnel.applyVIP = func(ip net.IP) error {
+		calls++
 		applied = append(net.IP(nil), ip...)
 		return nil
 	}
-	ips := []net.IP{net.ParseIP("2001:db8::1"), net.IPv4(198, 51, 100, 7)}
+	ipv4 := net.IPv4(198, 51, 100, 7)
 
 	tunnel.vipMu.Lock()
-	tunnel.updateVIPLocked(ips)
-	tunnel.vipMu.Unlock()
-	ips[1][len(ips[1])-1] = 99
-
-	got, err := tunnel.IP()
-	if err != nil {
-		t.Fatal(err)
+	tunnel.updateVIPLocked(nil)
+	tunnel.updateVIPLocked(net.ParseIP("2001:db8::1"))
+	if !tunnel.vip.Equal(oldIP) || calls != 0 {
+		t.Fatal("nil or IPv6-only update changed the IPv4 address")
 	}
+	tunnel.updateVIPLocked(ipv4)
+	tunnel.vipMu.Unlock()
+	ipv4[len(ipv4)-1] = 99
+
+	got := tunnel.testVIP()
 	want := net.IPv4(198, 51, 100, 7)
-	if !got.Equal(want) || !applied.Equal(want) {
+	if calls != 1 || !got.Equal(want) || !applied.Equal(want) {
 		t.Fatalf("active VIP client=%s stack=%s, want %s", got, applied, want)
 	}
 }
@@ -1488,19 +1651,57 @@ func TestUpdateVIPKeepsOldAddressWhenStackRejectsUpdate(t *testing.T) {
 	tunnel := &DataPlane{vip: oldIP.To4(), applyVIP: func(net.IP) error { return errors.New("apply failed") }}
 
 	tunnel.vipMu.Lock()
-	tunnel.updateVIPLocked([]net.IP{net.IPv4(198, 51, 100, 7)})
+	tunnel.updateVIPLocked(net.IPv4(198, 51, 100, 7))
 	tunnel.vipMu.Unlock()
-	got, err := tunnel.IP()
-	if err != nil || !got.Equal(oldIP) {
-		t.Fatalf("rejected update changed client=%s err=%v", got, err)
+	if got := tunnel.testVIP(); !got.Equal(oldIP) {
+		t.Fatalf("rejected update changed client=%s", got)
 	}
 }
 
-func TestExtractVIPsUsesOnlyProtocolFields(t *testing.T) {
-	payload := []byte(`{"code":0,"data":{"vip":"198.51.100.7","vip6":"2001:db8::7","gateway":"203.0.113.1"}}`)
-	ips := extractVIPs(payload)
-	if len(ips) != 2 || !ips[0].Equal(net.IPv4(198, 51, 100, 7)) || !ips[1].Equal(net.ParseIP("2001:db8::7")) {
-		t.Fatalf("extractVIPs() = %v", ips)
+func TestExtractVIPUsesOnlyProtocolFields(t *testing.T) {
+	tests := []struct {
+		name, payload string
+		want          net.IP
+	}{
+		{"data mixed", `{"code":0,"data":{"vip":"198.51.100.7","vip6":"2001:db8::7","gateway":"203.0.113.1"}}`, net.IPv4(198, 51, 100, 7)},
+		{"top-level mixed", `{"vip":"198.51.100.7","vip6":"2001:db8::7","data":{"vip":"203.0.113.9"}}`, net.IPv4(198, 51, 100, 7)},
+		{"IPv6-only", `{"vip6":"2001:db8::7"}`, nil},
+		{"data IPv6-only", `{"data":{"vip6":"2001:db8::7"}}`, nil},
+		{"top-level IPv6 suppresses data IPv4", `{"vip6":"2001:db8::7","data":{"vip":"198.51.100.7"}}`, nil},
+		{"other fields ignored", `{"gateway":"203.0.113.1","data":{"gateway":"203.0.113.2"}}`, nil},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := extractVIP([]byte(tt.payload))
+			if (got == nil) != (tt.want == nil) || (got != nil && !got.Equal(tt.want)) {
+				t.Fatalf("extractVIP() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestSecondVIPNotificationUsesOnlyIPv4(t *testing.T) {
+	for _, tt := range []struct {
+		name, payload string
+		want          net.IP
+	}{
+		{"IPv6-only", `{"vip6":"2001:db8::7"}`, nil},
+		{"mixed", `{"vip":"198.51.100.7","vip6":"2001:db8::7"}`, net.IPv4(198, 51, 100, 7)},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var updates []net.IP
+			conn := &l3TunnelConn{onVIP: func(ip net.IP) { updates = append(updates, ip) }}
+			conn.handleSecondVipResp(0, []byte(tt.payload))
+			if tt.want == nil {
+				if len(updates) != 0 {
+					t.Fatalf("updates = %v, want no update", updates)
+				}
+				return
+			}
+			if len(updates) != 1 || !updates[0].Equal(tt.want) {
+				t.Fatalf("updates = %v, want %v", updates, tt.want)
+			}
+		})
 	}
 }
 
@@ -1674,8 +1875,8 @@ func TestAuthBatchContinuesOnReplacementConnection(t *testing.T) {
 	for range defaultAuthMaxAttempts {
 		manager.expireAuth(manager.epoch, time.Now().Add(time.Hour), errL3TunnelAuthTimeout)
 	}
-	if !flows[0].authDeadline.IsZero() || manager.getByID(flows[0].authID) != flows[0] {
-		t.Fatal("successful authentication retained its old deadline")
+	if manager.getByKey(flows[0].key) != flows[0] || manager.getByID(flows[0].authID) != nil {
+		t.Fatal("completed flow must keep its route but leave the outstanding request index")
 	}
 }
 
@@ -1683,7 +1884,7 @@ func TestAuthTupleRequiresUniqueProtocolMatch(t *testing.T) {
 	manager := newConntrackMgr()
 	meta := packetMeta{srcIP: [4]byte{192, 0, 2, 1}, dstIP: [4]byte{192, 0, 2, 2}, srcPort: 12345, dstPort: 443}
 	var tcp, udp *conntrack
-	for _, proto := range []int{6, 17} {
+	for _, proto := range []uint8{6, 17} {
 		meta.proto = proto
 		flow := manager.getOrCreate(manager.epoch, meta, "app")
 		if err := manager.cachePacket(manager.epoch, flow, []byte{1}); err != nil {
@@ -1707,16 +1908,16 @@ func TestAuthTupleRequiresUniqueProtocolMatch(t *testing.T) {
 		conn.handleAuthResp(0, response)
 	}
 	respond(0)
-	if tcp.authDone || udp.authDone {
+	if tcp.authWork == nil || udp.authWork == nil {
 		t.Fatal("ambiguous response authenticated a flow")
 	}
 	tuple.Protocol = 6
 	respond(tcp.authID + 100)
-	if tcp.authDone || udp.authDone {
+	if tcp.authWork == nil || udp.authWork == nil {
 		t.Fatal("an unknown request ID fell back to the matching tuple")
 	}
 	respond(0)
-	if !tcp.authDone || tcp.authErr != nil || tcp.connectToken != "token" || udp.authDone {
+	if tcp.authWork != nil || tcp.authErr != nil || tcp.connectToken != "token" || udp.authWork == nil {
 		t.Fatal("a unique TCP tuple did not authenticate its flow")
 	}
 }
@@ -1731,7 +1932,7 @@ func TestOutboundFragmentsUseFirstFragmentRoute(t *testing.T) {
 
 	manager := newConntrackMgr()
 	conn := &l3TunnelConn{conntrackMgr: manager}
-	tunnel := &DataPlane{setup: TransportSetup{ctx: t.Context()}, groups: map[string]*l3Group{"campus": {conn: conn}}}
+	tunnel := &DataPlane{ctx: t.Context(), groups: map[string]*l3Group{"campus": {conn: conn}}}
 	link := tunnel.NewL3Conn(func(_ netip.Addr, protocol string, port int) (L3Route, bool) {
 		return L3Route{AppID: "dns", NodeGroupID: "campus"}, protocol == "udp" && port == 53
 	})
@@ -1740,7 +1941,7 @@ func TestOutboundFragmentsUseFirstFragmentRoute(t *testing.T) {
 	}
 	// Simulate the outbound stack releasing and reusing the first packet.
 	clear(first)
-	route, ok := tunnel.fragmentFor(last, false)
+	route, ok := link.fragmentFor(last, false)
 	if !ok || route.meta.srcIP != [4]byte(last.SourceAddressSlice()) ||
 		route.meta.dstIP != [4]byte(last.DestinationAddressSlice()) {
 		t.Fatal("retained fragment metadata borrowed the first packet")
@@ -1756,7 +1957,7 @@ func TestOutboundFragmentsUseFirstFragmentRoute(t *testing.T) {
 		t.Fatal("tail fragment provided transport metadata")
 	}
 	conn.refreshIncomingConntrack(last)
-	if len(tunnel.fragments) != 0 {
+	if len(link.fragments) != 0 {
 		t.Fatal("completed datagram retained a fragment route")
 	}
 }
@@ -1804,7 +2005,7 @@ func TestReconnectForegroundBoundAndHealthyGroup(t *testing.T) {
 		t.Fatal("foreground write did not finish")
 	}
 	<-retry
-	if got := tunnel.UnavailableGroups(); got != 1 {
+	if got := tunnel.Stats().UnavailableGroups; got != 1 {
 		t.Fatalf("unavailable groups = %d, want 1", got)
 	}
 	if got := tunnel.packetDrops.totals[l3DropConnectWait].Load(); got != 1 {
@@ -1920,8 +2121,8 @@ func TestRetiredAuthCannotConsumeReplacementQueue(t *testing.T) {
 						return nil
 					},
 				}
-				g.connecting = &l3TunnelConnectCall{done: make(chan struct{})}
-				if !plane.publishConn("g", g.connecting, c) {
+				g.connecting = make(chan struct{})
+				if !plane.publishConn("g", g, c) {
 					t.Fatal("publication failed")
 				}
 				return c
@@ -1954,7 +2155,7 @@ func TestRetiredAuthCannotConsumeReplacementQueue(t *testing.T) {
 			m.expireAuth(old.epoch, deadline, errL3TunnelAuthTimeout)
 			for _, id := range []uint64{ct.authID, 0} {
 				resp, err := json.Marshal(authResponseIP{Data: authResponseIPData{ConntrackHash: id, ConnectToken: "old", IP: authIP{
-					Atype: l3IPv4AddressType, Protocol: key.proto, SrcAddr: netip.AddrFrom4(key.srcIP).String(), SrcPort: key.srcPort,
+					Atype: l3IPv4AddressType, Protocol: int(key.proto), SrcAddr: netip.AddrFrom4(key.srcIP).String(), SrcPort: key.srcPort,
 					DestAddr: netip.AddrFrom4(key.dstIP).String(), DestPort: key.dstPort,
 				}}})
 				if err != nil {
@@ -1962,13 +2163,13 @@ func TestRetiredAuthCannotConsumeReplacementQueue(t *testing.T) {
 				}
 				for _, status := range []byte{authImmediateRetryStatus, authRetryStatusMin, 1, 0} {
 					old.handleAuthResp(status, resp)
-					if !ct.authStarted || ct.authDone || ct.authTimeouts != 0 || ct.authDeadline != deadline || ct.connectToken != "" || m.pendingBytes.Load() != int64(2*len(packet)) || len(data) > 0 {
+					if ct.authWork == nil || !ct.authStarted || ct.authTimeouts != 0 || ct.authDeadline != deadline || ct.connectToken != "" || m.pendingBytes.Load() != int64(2*len(packet)) || len(data) > 0 {
 						t.Fatalf("retired response status %x id %d changed replacement queue", status, id)
 					}
 				}
 			}
 			old.handleAuthResp(1, []byte(`{"code":75500002}`))
-			if control.Context().Err() != nil {
+			if plane.ctx.Err() != nil || control.Context().Err() != nil {
 				t.Fatal("retired rejection canceled session")
 			}
 			next.completeAuthentication(ct.authID, "new", nil)
@@ -1976,8 +2177,8 @@ func TestRetiredAuthCannotConsumeReplacementQueue(t *testing.T) {
 				t.Fatal("replacement did not flush both packets")
 			}
 			next.handleAuthResp(1, []byte(`{"code":75500002}`))
-			if !errors.Is(context.Cause(control.Context()), auth.ErrSessionInvalid) {
-				t.Fatal("current rejection ignored")
+			if !errors.Is(context.Cause(plane.ctx), auth.ErrSessionInvalid) || control.Context().Err() != nil {
+				t.Fatal("current rejection must terminate only the data plane")
 			}
 		})
 	}
@@ -2032,7 +2233,7 @@ func TestDataPlaneCloseJoinsDialAndWatcher(t *testing.T) {
 	defer control.Close()
 	control.publishNodes(nodeSnapshot{addresses: map[string]string{"g": "a:443"}})
 	for i := 0; i < 20; i++ {
-		plane := NewDataPlane(&TransportSetup{ctx: control.Context(), snapshot: control.snapshot})
+		plane := NewDataPlane(t.Context(), &TransportSetup{gateway: control.snapshot()})
 		start, done := make(chan struct{}), make(chan struct{})
 		plane.connect = func(ctx context.Context, _ string, _ *conntrackMgr) (*l3TunnelConn, error) {
 			close(start)
@@ -2056,7 +2257,7 @@ func TestDataPlaneCloseJoinsDialAndWatcher(t *testing.T) {
 
 func TestCanceledPlaneRejectsPacketsBeforeVIPCleanup(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
-	plane := NewDataPlane(&TransportSetup{ctx: ctx})
+	plane := NewDataPlane(ctx, &TransportSetup{})
 	defer plane.Close()
 	link := plane.NewL3Conn(nil)
 	// VIP application can still hold the publication lock when the session ends.
@@ -2157,5 +2358,152 @@ func TestL3PartialFramesBoundStorage(t *testing.T) {
 		if c.dataStream.Size() != size/2 || c.dataStream.Capacity() > 4096 {
 			t.Fatalf("frame %d retained %d bytes in %d bytes", i, c.dataStream.Size(), c.dataStream.Capacity())
 		}
+	}
+}
+
+// One pending flow amid established traffic. Exercise the same timeout
+// and dispatch passes as an active tunnel without involving network I/O.
+func BenchmarkL3PendingScan(b *testing.B) {
+	for _, size := range []int{1, 128, 8192} {
+		b.Run(strconv.Itoa(size), func(b *testing.B) {
+			m := newConntrackMgr()
+			now := time.Unix(1000, 0)
+			m.now = func() time.Time { return now }
+			for i := range size {
+				ct := m.getOrCreate(m.epoch, packetMeta{srcPort: uint16(i)}, "app")
+				if err := m.cachePacket(m.epoch, ct, []byte{1}); err != nil {
+					b.Fatal(err)
+				}
+				ct.authStarted = true
+				m.completeAuth(m.epoch, ct.authID, "ok", nil)
+			}
+			ct := m.getOrCreate(m.epoch, packetMeta{srcPort: 65535}, "app")
+			if err := m.cachePacket(m.epoch, ct, []byte{1}); err != nil {
+				b.Fatal(err)
+			}
+			m.nextAuthBatch(m.epoch, defaultAuthBatchSize)
+			m.markAuthSent(m.epoch, ct.authID, now.Add(time.Second))
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				if !m.expireAuth(m.epoch, now, errL3TunnelAuthTimeout) {
+					b.Fatal("lost pending flow")
+				}
+				m.nextAuthBatch(m.epoch, defaultAuthBatchSize)
+			}
+		})
+	}
+}
+
+func TestCompletedFlowRejectsWritesAfterEviction(t *testing.T) {
+	for _, replacement := range []bool{false, true} {
+		t.Run(fmt.Sprintf("replacement=%t", replacement), func(t *testing.T) {
+			now := time.Unix(1000, 0)
+			m := newConntrackMgr()
+			m.now = func() time.Time { return now }
+			key := testPacketKey("flow")
+			ct := m.getOrCreate(m.epoch, key, "app")
+			if err := m.cachePacket(m.epoch, ct, []byte{1}); err != nil {
+				t.Fatal(err)
+			}
+			m.nextAuthBatch(m.epoch, 1)
+			m.completeAuth(m.epoch, ct.authID, "old-token", nil)
+			if replacement {
+				m.getOrCreate(m.epoch, key, "new-app")
+			} else {
+				now = now.Add(defaultConntrackTTL)
+				m.removeExpired(nil)
+			}
+			// A writer can retain ct while waiting for the per-flow send lock.
+			if _, err, done := m.authResult(m.epoch, ct); !done || !errors.Is(err, errConntrackEvicted) {
+				t.Fatalf("evicted auth result = %v, %t", err, done)
+			}
+			if err := m.cachePacket(m.epoch, ct, []byte{2}); !errors.Is(err, errConntrackEvicted) {
+				t.Fatalf("cache on evicted flow = %v", err)
+			}
+		})
+	}
+}
+
+func BenchmarkBuildAuthRequest(b *testing.B) {
+	manager := newConntrackMgr()
+	now := time.Unix(1000, 0)
+	manager.now = func() time.Time { return now }
+	ct := manager.getOrCreate(manager.epoch, packetMeta{srcIP: [4]byte{10, 0, 0, 2}, dstIP: [4]byte{192, 0, 2, 10}, srcPort: 12345, dstPort: 8080, proto: 6}, "portal")
+	info := clientInfo{
+		sidProvider: testSID,
+		deviceID:    "00112233445566778899aabbccddeeff", connectionID: "connection",
+	}
+	key := []byte("0123456789abcdef0123456789abcdef")
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := buildAuthRequest(info, key, ct); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkGetConnActiveParallel(b *testing.B) {
+	tunnel := &DataPlane{ctx: context.Background(), groups: map[string]*l3Group{
+		"group": {conn: &l3TunnelConn{closeCh: make(chan struct{})}},
+	}}
+	tunnel.publishActiveLocked()
+	b.ReportAllocs()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			if conn, err := tunnel.getConn("group"); err != nil || conn == nil {
+				b.Fatalf("getConn() = %v, %v", conn, err)
+			}
+		}
+	})
+}
+
+func BenchmarkGetConnActive(b *testing.B) {
+	tunnel := &DataPlane{ctx: context.Background(), groups: map[string]*l3Group{
+		"group": {conn: &l3TunnelConn{closeCh: make(chan struct{})}},
+	}}
+	tunnel.publishActiveLocked()
+	b.ReportAllocs()
+	for b.Loop() {
+		if conn, err := tunnel.getConn("group"); err != nil || conn == nil {
+			b.Fatalf("getConn() = %v, %v", conn, err)
+		}
+	}
+}
+
+func TestAuthBackoffSurvivesReplacementAndStopsWhenEmpty(t *testing.T) {
+	now := time.Unix(1000, 0)
+	m := newConntrackMgr()
+	m.now = func() time.Time { return now }
+	ct := m.getOrCreate(m.epoch, testPacketKey("flow"), "app")
+	if err := m.cachePacket(m.epoch, ct, []byte{1}); err != nil {
+		t.Fatal(err)
+	}
+	m.nextAuthBatch(m.epoch, 1)
+	if !m.retryAuth(m.epoch, ct.authID, time.Second) {
+		t.Fatal("busy reply ignored")
+	}
+	epoch := m.advanceEpoch()
+	if jobs, _ := m.nextAuthBatch(epoch, 1); len(jobs) != 0 {
+		t.Fatal("replacement bypassed gateway backoff")
+	}
+	now = now.Add(time.Second)
+	m.expireAuth(epoch, now, errL3TunnelAuthTimeout)
+	if jobs, _ := m.nextAuthBatch(epoch, 1); len(jobs) != 1 || ct.authTimeouts != 0 {
+		t.Fatal("backoff counted as timeout")
+	}
+	// A retry was selected, but its write has not completed yet.
+	now = now.Add(defaultAuthTimeout)
+	if !m.expireAuth(epoch, now, errL3TunnelAuthTimeout) || ct.authTimeouts != 0 {
+		t.Fatal("retry inherited the expired backoff as its response deadline")
+	}
+	if !m.retryAuth(epoch, ct.authID, time.Second) {
+		t.Fatal("retry ignored")
+	}
+	now = now.Add(maxPendingAge)
+	ct.expiresAt = now.Add(time.Hour)
+	m.removeExpired(nil)
+	if m.expireAuth(epoch, now, errL3TunnelAuthTimeout) {
+		t.Fatal("empty queue kept retry scan alive")
 	}
 }

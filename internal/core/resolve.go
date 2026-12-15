@@ -51,9 +51,8 @@ type sharedResolution struct {
 
 // resolve accepts a normalized hostname and returns read-only shared answers.
 func (r *Router) resolve(ctx context.Context, host, network string, port int) ([]netip.Addr, *DomainResource, error) {
-	rules := r.policy.domain.Match(host)
 	report, emit := traceCandidates(ctx, "domain", host)
-	rule := SelectDomainTunnel(rules, network, port, report)
+	rule := r.policy.domain.SelectTunnel(host, network, port, report)
 	emit()
 	ips, err := r.resolveHost(ctx, host, rule, false)
 	return ips, rule, err
@@ -63,10 +62,13 @@ func (r *Router) resolve(ctx context.Context, host, network string, port int) ([
 // synthetic reply only needs one usable IPv4. Never borrow that rule's
 // addresses or privileges when selecting the route for a subsequent flow.
 func (r *Router) LookupTUNHost(ctx context.Context, host string) ([]netip.Addr, bool, error) {
-	host = NormalizeHostname(host)
+	host = tun.NormalizeHostname(host)
+	if host == "" {
+		return nil, false, errors.New("invalid hostname")
+	}
 	var rule *DomainResource
 choose:
-	for _, candidate := range r.policy.domain.Match(host) {
+	for candidate := range r.policy.domain.Match(host) {
 		// Prefer live DNS over a static IPv6-only rule if no static IPv4 exists.
 		if rule == nil || len(rule.Addresses) > 0 && len(candidate.Addresses) == 0 {
 			rule = candidate
@@ -93,7 +95,7 @@ func (r *Router) resolveHost(ctx context.Context, host string, rule *DomainResou
 	if log.RouteTraceEnabled(ctx) {
 		var id string
 		if rule != nil {
-			id = rule.TraceID
+			id = rule.TraceID.String()
 		}
 		defer func() {
 			sourceTag := strings.ReplaceAll(source, " ", "_")

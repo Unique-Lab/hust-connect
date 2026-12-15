@@ -75,7 +75,7 @@ func (p *progress) finish(err error) {
 	if p.view.Reason != "stopped" {
 		p.view.FailedAt = p.view.Stage
 		switch p.view.Reason {
-		case "proxy-restore-failed", "tun-cleanup-failed", "connection-close-failed":
+		case "proxy-restore-failed", "tun-cleanup-failed":
 			p.view.FailedAt = "cleanup"
 		}
 	}
@@ -84,7 +84,6 @@ func (p *progress) finish(err error) {
 
 func stopReason(err error, stage string) string {
 	var cleanup *core.TUNCloseError
-	var closeErr *ConnectionCloseError
 	switch {
 	case err == nil || IsOnlyCanceled(err):
 		return "stopped"
@@ -92,8 +91,6 @@ func stopReason(err error, stage string) string {
 		return "proxy-restore-failed"
 	case errors.As(err, &cleanup):
 		return "tun-cleanup-failed"
-	case errors.As(err, &closeErr):
-		return "connection-close-failed"
 	case errors.Is(err, platform.ErrTUNUplink):
 		return "uplink-changed"
 	case errors.Is(err, systemproxy.ErrRecoveryBlocked):

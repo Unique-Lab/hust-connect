@@ -10,12 +10,20 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync/atomic"
 	"testing"
 
 	"github.com/Unique-Lab/hust-connect/internal/core/authchallenge"
 )
+
+func selectMockLogin(available []AuthInfo) (AuthInfo, error) {
+	if len(available) != 1 || available[0].LoginDomain != "mock" || available[0].AuthType != "auth/httpsOauth2" {
+		return AuthInfo{}, errors.New("expected one mock OAuth2 method")
+	}
+	return available[0], nil
+}
 
 func TestLoginReturnsRefreshedCookiesForExistingSession(t *testing.T) {
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -37,13 +45,11 @@ func TestLoginReturnsRefreshedCookiesForExistingSession(t *testing.T) {
 
 	host := strings.TrimPrefix(server.URL, "https://")
 	session := newTLSTestSession(server)
-	result, err := session.Login(func([]AuthInfo) (string, error) { return "mock", nil }, LoginOptions{
-		ChallengeHandler: authchallenge.HandlerFuncs{
-			ExternalLogin: func(authchallenge.ExternalLoginChallenge) (authchallenge.ExternalLoginResponse, error) {
-				t.Fatal("valid session prompted for browser login")
-				return authchallenge.ExternalLoginResponse{}, nil
-			},
-		},
+	result, err := session.Login(selectMockLogin, LoginOptions{
+		ChallengeHandler: authchallenge.HandlerFunc(func(authchallenge.ExternalLoginChallenge) (authchallenge.ExternalLoginResponse, error) {
+			t.Fatal("valid session prompted for browser login")
+			return authchallenge.ExternalLoginResponse{}, nil
+		}),
 		DeviceID: "0123456789abcdef0123456789abcdef",
 		Cookies: []Cookie{{
 			Host:   host,
@@ -116,16 +122,14 @@ func TestLoginRetriesExpiredSavedSessionWithoutCookies(t *testing.T) {
 	defer server.Close()
 	session := newTLSTestSession(server)
 	canceled := errors.New("mock user canceled")
-	_, err := session.Login(func([]AuthInfo) (string, error) { return "mock", nil }, LoginOptions{
+	_, err := session.Login(selectMockLogin, LoginOptions{
 		Cookies: []Cookie{{Host: session.baseHost, Scheme: "https", Name: "sid", Value: "expired-mock-sid"}},
-		ChallengeHandler: authchallenge.HandlerFuncs{
-			ExternalLogin: func(challenge authchallenge.ExternalLoginChallenge) (authchallenge.ExternalLoginResponse, error) {
-				if challenge.LoginURL != login || challenge.CallbackURL != server.URL+httpsOauth2Path {
-					t.Fatalf("unexpected OAuth2 challenge: %+v", challenge)
-				}
-				return authchallenge.ExternalLoginResponse{}, canceled
-			},
-		},
+		ChallengeHandler: authchallenge.HandlerFunc(func(challenge authchallenge.ExternalLoginChallenge) (authchallenge.ExternalLoginResponse, error) {
+			if challenge.LoginURL != login || challenge.CallbackURL != server.URL+httpsOauth2Path {
+				t.Fatalf("unexpected OAuth2 challenge: %+v", challenge)
+			}
+			return authchallenge.ExternalLoginResponse{}, canceled
+		}),
 	})
 	if !errors.Is(err, canceled) {
 		t.Fatalf("expired session did not reach the fresh login challenge: %v", err)
@@ -172,12 +176,12 @@ func TestRestoreClassifiesOnlineInfoBeforePrompt(t *testing.T) {
 			defer server.Close()
 			s := newTLSTestSession(server)
 			promptErr := errors.New("end of mock login")
-			_, err := s.Login(func([]AuthInfo) (string, error) { return "mock", nil }, LoginOptions{
+			_, err := s.Login(selectMockLogin, LoginOptions{
 				Cookies: []Cookie{{Scheme: "https", Host: s.baseHost, Name: "sid", Value: "saved"}},
-				ChallengeHandler: authchallenge.HandlerFuncs{ExternalLogin: func(authchallenge.ExternalLoginChallenge) (authchallenge.ExternalLoginResponse, error) {
+				ChallengeHandler: authchallenge.HandlerFunc(func(authchallenge.ExternalLoginChallenge) (authchallenge.ExternalLoginResponse, error) {
 					prompts++
 					return authchallenge.ExternalLoginResponse{}, promptErr
-				}},
+				}),
 			})
 			if err == nil || errors.Is(err, promptErr) != tt.wantPrompt {
 				t.Fatalf("login error = %v, expected prompt %t", err, tt.wantPrompt)
@@ -186,6 +190,22 @@ func TestRestoreClassifiesOnlineInfoBeforePrompt(t *testing.T) {
 				t.Fatalf("configs=%d prompts=%d", configs, prompts)
 			}
 		})
+	}
+}
+
+func TestLoginRequiresHandlerOnlyWhenInteractionNeeded(t *testing.T) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/passport/v1/public/authConfig" {
+			http.NotFound(w, r)
+			return
+		}
+		fmt.Fprint(w, `{"code":0,"data":{"isLogin":0,"authServerInfoList":[{"loginDomain":"mock","authType":"auth/httpsOauth2","loginUrl":"https://idp.example/login"}]}}`)
+	}))
+	defer server.Close()
+	session := newTLSTestSession(server)
+	_, err := session.Login(selectMockLogin, LoginOptions{})
+	if err == nil || err.Error() != "unsupported external login challenge: oauth2" {
+		t.Fatalf("Login() error = %v", err)
 	}
 }
 
@@ -218,5 +238,36 @@ func TestResourceResponseErrors(t *testing.T) {
 				t.Fatalf("ClientResource = %s, %v", body, err)
 			}
 		})
+	}
+}
+
+func TestInteractiveLoginRequiresFinalSession(t *testing.T) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/passport/v1/public/authConfig":
+			fmt.Fprint(w, `{"code":0,"data":{"isLogin":0,"authServerInfoList":[{"loginDomain":"mock","authType":"auth/httpsOauth2","loginUrl":"https://idp.example/login"}]}}`)
+		case httpsOauth2Path:
+			ticket := url.QueryEscape(`{"ticket":"fake-ticket"}`)
+			w.Header().Set("Location", "https://"+r.Host+"/portal/shortcut.html?data="+ticket)
+			w.WriteHeader(http.StatusFound)
+		case "/controller/v1/public/reportEnv", "/passport/v1/auth/authCheck":
+			http.SetCookie(w, &http.Cookie{Name: "sid", Value: "temporary", Path: "/"})
+			fmt.Fprint(w, `{"code":0,"data":{}}`)
+		case "/passport/v1/user/onlineInfo":
+			http.SetCookie(w, &http.Cookie{Name: "sid", Path: "/", MaxAge: -1})
+			fmt.Fprint(w, `{"code":0,"data":{"username":"student"}}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	session := newTLSTestSession(server)
+	result, err := session.Login(selectMockLogin, LoginOptions{
+		ChallengeHandler: authchallenge.HandlerFunc(func(c authchallenge.ExternalLoginChallenge) (authchallenge.ExternalLoginResponse, error) {
+			return authchallenge.ExternalLoginResponse{CallbackURL: c.CallbackURL + "?code=mock&state=mock"}, nil
+		}),
+	})
+	if !errors.Is(err, ErrSessionInvalid) || result.Username != "" || len(result.Cookies) != 0 {
+		t.Fatalf("missing final session did not invalidate login, error = %v", err)
 	}
 }

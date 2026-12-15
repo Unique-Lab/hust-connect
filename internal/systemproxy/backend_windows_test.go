@@ -5,6 +5,7 @@ package systemproxy
 
 import (
 	"errors"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -59,27 +60,28 @@ func TestWindowsProxyPolicyChecksOnlyActiveRestrictions(t *testing.T) {
 }
 
 func TestWindowsProxyScopeAndLock(t *testing.T) {
-	first, err := proxyPaths()
+	first, err := proxyPath()
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("LOCALAPPDATA", t.TempDir())
-	second, err := proxyPaths()
-	if err != nil || first.current != second.current || first.legacy == second.legacy {
+	second, err := proxyPath()
+	if err != nil || first != second {
 		t.Fatalf("unexpected proxy scope: %v", err)
 	}
 	// Exercise LockFileEx and the production WinINet transaction without writing LAN settings.
-	dir := t.TempDir()
-	paths := journalPaths{current: filepath.Join(dir, "proxy.json"), legacy: filepath.Join(dir, "old.json")}
+	path := filepath.Join(t.TempDir(), "proxy.json")
 	b := &rasWinINET{}
 	b.values = map[string]value{windowsKey: snapshotWinINET(winOptions{Flags: 1})}
-	owner, err := paths.claim(t.Context(), windowsBackend{b}, false)
+	owner, err := claim(t.Context(), path, windowsBackend{b}, false)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer owner.Close()
-	paths.legacy = filepath.Join(dir, "other.json")
-	if other, err := paths.claim(t.Context(), windowsBackend{b}, false); !errors.Is(err, ErrActive) {
+	if _, err := os.Stat(filepath.Join(os.Getenv("LOCALAPPDATA"), "hust-connect")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("created an extra lock in the session directory")
+	}
+	if other, err := claim(t.Context(), path, windowsBackend{b}, false); !errors.Is(err, ErrActive) {
 		if other != nil {
 			other.Close()
 		}
@@ -88,7 +90,7 @@ func TestWindowsProxyScopeAndLock(t *testing.T) {
 	if err := owner.Close(); err != nil {
 		t.Fatal(err)
 	}
-	next, err := paths.claim(t.Context(), windowsBackend{b}, false)
+	next, err := claim(t.Context(), path, windowsBackend{b}, false)
 	if err != nil {
 		t.Fatal(err)
 	}

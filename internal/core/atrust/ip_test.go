@@ -29,11 +29,11 @@ func TestReadIPTunnelResponses(t *testing.T) {
 	response = append(response, auth...)
 	response = append(response, 0x05, 0x00, 0x7F, 0x01, 10, 249, 8, 102, 0x00, 0x00)
 
-	ips, err := readL3SessionReply(bytes.NewReader(response), true)
+	vip, err := readL3SessionReply(bytes.NewReader(response), true)
 	if err != nil {
 		t.Fatalf("readL3SessionReply() error = %v", err)
 	}
-	if got := ips[0].String(); got != "10.249.8.102" {
+	if got := vip.String(); got != "10.249.8.102" {
 		t.Fatalf("VIP = %s, want 10.249.8.102", got)
 	}
 }
@@ -48,9 +48,16 @@ func TestOperationalL3ReplyRequiresIPv4VIP(t *testing.T) {
 	dual := append(bytes.Clone(prefix), 5, 192, 0, 2, 4)
 	dual = append(dual, ipv6...)
 	dual = append(dual, 0, 0)
-	ips, err := readL3SessionReply(bytes.NewReader(dual), false)
-	if err != nil || len(ips) != 2 || !ips[0].Equal(net.IPv4(192, 0, 2, 4)) || !ips[1].Equal(ipv6) {
-		t.Fatalf("dual-stack reply = %v, %v", ips, err)
+	if _, err := readL3SessionReply(bytes.NewReader(dual), true); err == nil {
+		t.Fatal("dual-stack reply accepted by the IPv4-only handshake")
+	}
+	reader := bytes.NewReader(dual)
+	vip, err := readL3SessionReply(reader, false)
+	if err != nil || !vip.Equal(net.IPv4(192, 0, 2, 4)) {
+		t.Fatalf("dual-stack reply = %v, %v", vip, err)
+	}
+	if reader.Len() != 0 {
+		t.Fatalf("unread dual-stack VIP bytes = %d", reader.Len())
 	}
 }
 

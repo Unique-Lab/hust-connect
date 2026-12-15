@@ -19,7 +19,6 @@ import (
 )
 
 type handler struct {
-	authchallenge.UnsupportedHandler
 	mode              string
 	timeout           time.Duration
 	output            io.Writer
@@ -93,9 +92,6 @@ func (h *handler) presentQR(ctx context.Context, code barcode.Barcode) (func(), 
 }
 
 func (h *handler) HandleExternalLogin(challenge authchallenge.ExternalLoginChallenge) (authchallenge.ExternalLoginResponse, error) {
-	if challenge.Kind != authchallenge.ExternalLoginOAuth2 {
-		return h.UnsupportedHandler.HandleExternalLogin(challenge)
-	}
 	ctx := challenge.Context
 	if ctx == nil {
 		ctx = context.Background()

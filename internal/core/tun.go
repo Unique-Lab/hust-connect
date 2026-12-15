@@ -9,7 +9,6 @@ import (
 	"errors"
 	"net"
 	"net/netip"
-	"slices"
 	"strings"
 
 	"github.com/Unique-Lab/hust-connect/internal/core/netstack"
@@ -23,18 +22,23 @@ func CloseTUNDevice(device PacketDevice) error { return netstack.CloseTUNDevice(
 
 type TUNOptions = tun.Options
 
-// TUNCapture returns destination prefixes and split DNS suffixes for the
-// authenticated session. Resource authorization still happens per flow.
-func (c *Connection) TUNCapture() ([]netip.Prefix, []string) {
+// TUNPrefixes returns destination prefixes for the authenticated session.
+// Resource authorization still happens per flow.
+func (c *Connection) TUNPrefixes() []netip.Prefix {
+	return c.data.router.policy.ip.TUNPrefixes()
+}
+
+// TUNDomains returns split DNS suffixes for the authenticated session.
+func (c *Connection) TUNDomains() []string {
 	policy := c.data.router.policy
-	domains := slices.Clone(campusDNSSuffixes)
+	domains := make([]string, 0, len(campusDNSSuffixes)+len(policy.domain.bySuffix))
+	domains = append(domains, campusDNSSuffixes...)
 	for key := range policy.domain.bySuffix {
 		if domain := strings.TrimPrefix(key, "."); domain != "" {
 			domains = append(domains, domain)
 		}
 	}
-	slices.Sort(domains)
-	return policy.ip.TUNPrefixes(), slices.Compact(domains)
+	return domains
 }
 
 // RunTUN owns the supplied device and binds its lifetime to this connection.

@@ -75,13 +75,12 @@ type l3TunnelConn struct {
 	signKey           []byte
 	info              clientInfo
 	sessionGeneration uint64
-	initialVIP        []net.IP
-	onVIP             func([]net.IP)
+	initialVIP        net.IP
+	onVIP             func(net.IP)
 	heartbeatMisses   int32
 	authWake          chan struct{}
 	writeFrameHook    func([]byte) error
 	dataStream        *buffer.View
-	limited           io.LimitedReader
 	header            [2]byte
 }
 
@@ -149,7 +148,7 @@ type trustEnv struct {
 type packetMeta struct {
 	srcIP, dstIP     [4]byte
 	srcPort, dstPort uint16
-	proto            int
+	proto            uint8
 }
 
 type frame struct {
@@ -224,13 +223,14 @@ func (c *l3TunnelConn) readLoop() {
 }
 
 func (c *l3TunnelConn) refreshIncomingConntrack(packet []byte) {
-	meta, err := buildPacketMeta(packet)
+	parsed, err := parsePacket(packet)
 	if err != nil {
 		return
 	}
+	meta := parsed.meta
 	meta.srcIP, meta.dstIP = meta.dstIP, meta.srcIP
 	meta.srcPort, meta.dstPort = meta.dstPort, meta.srcPort
-	c.conntrackMgr.trackPacket(c.epoch, meta, "", packet, true)
+	c.conntrackMgr.trackPacketObserved(c.epoch, meta, "", parsed.observation, true)
 }
 
 // A full data queue must not stall control frames on the same stream.
@@ -316,10 +316,12 @@ func (c *l3TunnelConn) readFrame() (frame, error) {
 	} else {
 		fr.payload = buffer.NewView(size)
 	}
-	c.limited = io.LimitedReader{R: c.reader, N: int64(size)}
-	if _, err := fr.payload.ReadFrom(&c.limited); err != nil || c.limited.N != 0 {
+	fr.payload.Grow(size)
+	data := fr.payload.AsSlice()
+	data = data[len(data)-size:]
+	if _, err := io.ReadFull(c.reader, data); err != nil {
 		fr.payload.Release()
-		if err == nil {
+		if err == io.EOF {
 			err = io.ErrUnexpectedEOF
 		}
 		return frame{}, err
@@ -328,23 +330,27 @@ func (c *l3TunnelConn) readFrame() (frame, error) {
 }
 
 func (c *l3TunnelConn) WritePacket(meta packetMeta, appID string, pkt header.IPv4) error {
-	ct := c.conntrackMgr.trackPacket(c.epoch, meta, appID, pkt, false)
+	var observation packetObservation
+	if len(pkt) != 0 && pkt.FragmentOffset() == 0 {
+		observation = observePacketHeader(pkt)
+	}
+	return c.writePacketObserved(meta, appID, pkt, observation)
+}
+
+func (c *l3TunnelConn) writePacketObserved(meta packetMeta, appID string, pkt header.IPv4, observation packetObservation) error {
+	ct := c.conntrackMgr.trackPacketObserved(c.epoch, meta, appID, observation, false)
 	if ct == nil {
 		return net.ErrClosed
 	}
 	ct.sendMu.Lock()
 	defer ct.sendMu.Unlock()
 
-	token, authErr, authenticated := c.conntrackMgr.authResult(c.epoch, ct)
-	if authenticated {
-		if authErr != nil {
-			return authErr
-		}
-		return c.writeAuthenticatedPacket(token, pkt)
+	token, authErr, authenticated := c.conntrackMgr.packetAuthResult(c.epoch, ct, pkt)
+	if authErr != nil {
+		return authErr
 	}
-
-	if err := c.conntrackMgr.cachePacket(c.epoch, ct, pkt); err != nil {
-		return err
+	if authenticated {
+		return c.writeAuthenticatedPacket(token, pkt)
 	}
 	c.notifyAuth()
 	return nil
@@ -369,11 +375,20 @@ func (c *l3TunnelConn) notifyAuth() {
 func (c *l3TunnelConn) authLoop() {
 	ticker := time.NewTicker(defaultAuthScanInterval)
 	defer ticker.Stop()
+	ticks := ticker.C
 	for {
 		select {
 		case <-c.authWake:
-		case now := <-ticker.C:
-			c.conntrackMgr.expireAuth(c.epoch, now, errL3TunnelAuthTimeout)
+			if ticks == nil {
+				ticker.Reset(defaultAuthScanInterval)
+				ticks = ticker.C
+			}
+		case now := <-ticks:
+			if !c.conntrackMgr.expireAuth(c.epoch, now, errL3TunnelAuthTimeout) {
+				ticker.Stop()
+				ticks = nil
+				continue
+			}
 		case <-c.closeCh:
 			return
 		}
@@ -456,8 +471,8 @@ func (c *l3TunnelConn) handleSecondVipResp(status byte, payload []byte) {
 	if status != 0 || c.onVIP == nil {
 		return
 	}
-	if ips := extractVIPs(payload); len(ips) != 0 {
-		c.onVIP(ips)
+	if ip := extractVIP(payload); ip != nil {
+		c.onVIP(ip)
 	}
 }
 
@@ -505,26 +520,24 @@ func buildAuthRequest(info clientInfo, signKey []byte, ct *conntrack) ([]byte, e
 	meta := ct.key
 	src, dst := netip.AddrFrom4(meta.srcIP), netip.AddrFrom4(meta.dstIP)
 	url := fmt.Sprintf("%s:%s:%d", protoName(meta.proto), dst, meta.dstPort)
-	env := tunnelEnv("hust-connect", "/usr/bin/hust-connect")
-
 	req := authRequestIP{
 		Sid:           sid.sid,
 		AppID:         ct.appID,
 		URL:           url,
 		DeviceID:      info.deviceID,
 		ConnectionID:  info.connectionID,
-		Env:           &env,
+		Env:           &l3AuthEnv,
 		ConntrackHash: ct.authID,
 		Lang:          langFromEnv(),
 		IP: authIP{
 			Atype:    l3IPv4AddressType,
-			Protocol: meta.proto,
+			Protocol: int(meta.proto),
 			DestAddr: dst.String(),
 			DestPort: meta.dstPort,
 			SrcAddr:  src.String(),
 			SrcPort:  meta.srcPort,
 		},
-		ProcHash: env.Application.Runtime.Process.Fingerprint,
+		ProcHash: l3AuthEnv.Application.Runtime.Process.Fingerprint,
 	}
 
 	unsigned, err := json.Marshal(req)
@@ -532,8 +545,17 @@ func buildAuthRequest(info clientInfo, signKey []byte, ct *conntrack) ([]byte, e
 		return nil, err
 	}
 	req.XRequestSig = auth.Signature(signKey, unsigned)
+	if signed, ok := appendRequestSignature(unsigned, req.XRequestSig); ok {
+		return signed, nil
+	}
 	return json.Marshal(req)
 }
+
+var (
+	l3AuthEnv       = tunnelEnv("hust-connect", "/usr/bin/hust-connect")
+	chromeTunnelEnv = tunnelEnv("google-chrome-stable", "/usr/bin/google-chrome-stable")
+	sshTunnelEnv    = tunnelEnv("ssh", "/usr/bin/ssh")
+)
 
 func tunnelEnv(name, path string) trustEnv {
 	var env trustEnv
@@ -622,14 +644,14 @@ func (c *l3TunnelConn) authTunnel() error {
 		return err
 	}
 	c.sessionGeneration = sid.generation
-	ips, err := exchangeL3Session(c.tlsConn, c.reader, sid.sid, false)
+	vip, err := exchangeL3Session(c.tlsConn, c.reader, sid.sid, false)
 	if err != nil {
 		if errors.Is(err, auth.ErrSessionInvalid) {
 			return &l3HandshakeRejection{err, sid.generation}
 		}
 		return err
 	}
-	c.initialVIP = ips
+	c.initialVIP = vip
 	return nil
 }
 
@@ -662,21 +684,7 @@ func parseInitialVIPHeader(header []byte) (int, error) {
 	}
 }
 
-func parseVirtualIPData(data []byte) []net.IP {
-	var ips []net.IP
-	switch len(data) {
-	case 6:
-		ips = append(ips, net.IPv4(data[0], data[1], data[2], data[3]))
-	case 18:
-		ips = append(ips, net.IP(data[:16]))
-	case 22:
-		ips = append(ips, net.IPv4(data[0], data[1], data[2], data[3]))
-		ips = append(ips, net.IP(data[4:20]))
-	}
-	return ips
-}
-
-func extractVIPs(payload []byte) []net.IP {
+func extractVIP(payload []byte) net.IP {
 	type virtualIPs struct {
 		VIP  string `json:"vip"`
 		VIP6 string `json:"vip6"`
@@ -692,17 +700,10 @@ func extractVIPs(payload []byte) []net.IP {
 	if values.VIP == "" && values.VIP6 == "" {
 		values = resp.Data
 	}
-	ips := make([]net.IP, 0, 2)
-	if ip := net.ParseIP(values.VIP); ip != nil && ip.To4() != nil {
-		ips = append(ips, ip.To4())
-	}
-	if ip := net.ParseIP(values.VIP6); ip != nil && ip.To4() == nil {
-		ips = append(ips, ip.To16())
-	}
-	return ips
+	return net.ParseIP(values.VIP).To4()
 }
 
-func protoName(proto int) string {
+func protoName(proto uint8) string {
 	switch proto {
 	case 6:
 		return "tcp"

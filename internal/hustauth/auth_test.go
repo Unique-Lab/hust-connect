@@ -35,7 +35,7 @@ func TestDesktopBrowserRejectsInvalidExecutable(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, err = h.HandleExternalLogin(authchallenge.ExternalLoginChallenge{Kind: authchallenge.ExternalLoginOAuth2})
+		_, err = h.HandleExternalLogin(authchallenge.ExternalLoginChallenge{})
 		if !errors.Is(err, ErrBrowserUnavailable) {
 			t.Fatalf("invalid browser override %q returned %v", path, err)
 		}
@@ -51,7 +51,7 @@ func TestHandlerHonorsChallengeCancellation(t *testing.T) {
 			}
 			ctx, cancel := context.WithCancel(context.Background())
 			cancel()
-			_, err = handler.HandleExternalLogin(authchallenge.ExternalLoginChallenge{Context: ctx, Kind: authchallenge.ExternalLoginOAuth2})
+			_, err = handler.HandleExternalLogin(authchallenge.ExternalLoginChallenge{Context: ctx})
 			if !errors.Is(err, context.Canceled) {
 				t.Fatalf("canceled challenge returned %v", err)
 			}

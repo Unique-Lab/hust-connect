@@ -29,19 +29,20 @@ func (c *L3Conn) processIPV4(packet header.IPv4) error {
 	packet = packet[:packet.TotalLength()]
 	more := packet.More()
 	if packet.FragmentOffset() != 0 {
-		route, ok := t.fragmentFor(packet, !more)
+		route, ok := c.fragmentFor(packet, !more)
 		if !ok {
 			return nil // The first fragment holds the ports and the selected resource.
 		}
 		return t.writePacket(packet, route.meta, route.appID, route.nodeGroupID)
 	}
 	if more {
-		t.fragmentFor(packet, true) // An IPv4 ID may be reused.
+		c.fragmentFor(packet, true) // An IPv4 ID may be reused.
 	}
-	meta, err := buildPacketMeta(packet)
+	parsed, err := parsePacket(packet)
 	if err != nil {
 		return err
 	}
+	meta := parsed.meta
 	protocol := protoName(meta.proto)
 	port := int(meta.dstPort)
 	if packet.TransportProtocol() == header.ICMPv4ProtocolNumber {
@@ -49,10 +50,10 @@ func (c *L3Conn) processIPV4(packet header.IPv4) error {
 	}
 	resource, ok := c.selectL3Resource(meta, protocol, port)
 	if ok {
-		if more && !t.rememberFragment(packet, fragmentRoute{meta: meta, appID: resource.AppID, nodeGroupID: resource.NodeGroupID}) {
+		if more && !c.rememberFragment(packet, fragmentRoute{meta: meta, appID: resource.AppID, nodeGroupID: resource.NodeGroupID}) {
 			return nil
 		}
-		return t.writePacket(packet, meta, resource.AppID, resource.NodeGroupID)
+		return t.writePacketObserved(packet, meta, resource.AppID, resource.NodeGroupID, parsed.observation)
 	}
 
 	if port != -1 {
@@ -77,41 +78,41 @@ type fragmentRoute struct {
 	expires            time.Time
 }
 
-func (t *DataPlane) fragmentFor(packet header.IPv4, remove bool) (fragmentRoute, bool) {
-	t.fragmentMu.Lock()
-	defer t.fragmentMu.Unlock()
+func (c *L3Conn) fragmentFor(packet header.IPv4, remove bool) (fragmentRoute, bool) {
+	c.fragmentMu.Lock()
+	defer c.fragmentMu.Unlock()
 	key := keyForFragment(packet)
-	route, ok := t.fragments[key]
+	route, ok := c.fragments[key]
 	if !ok {
 		return fragmentRoute{}, false
 	}
 	valid := time.Now().Before(route.expires)
 	if remove || !valid {
-		delete(t.fragments, key)
+		delete(c.fragments, key)
 	}
 	return route, valid
 }
 
-func (t *DataPlane) rememberFragment(packet header.IPv4, route fragmentRoute) bool {
-	t.fragmentMu.Lock()
-	defer t.fragmentMu.Unlock()
+func (c *L3Conn) rememberFragment(packet header.IPv4, route fragmentRoute) bool {
+	c.fragmentMu.Lock()
+	defer c.fragmentMu.Unlock()
 	const maxDatagrams = 1024
 	now := time.Now()
-	if len(t.fragments) >= maxDatagrams {
-		for key, entry := range t.fragments {
+	if len(c.fragments) >= maxDatagrams {
+		for key, entry := range c.fragments {
 			if !now.Before(entry.expires) {
-				delete(t.fragments, key)
+				delete(c.fragments, key)
 			}
 		}
-		if len(t.fragments) >= maxDatagrams {
+		if len(c.fragments) >= maxDatagrams {
 			return false
 		}
 	}
-	if t.fragments == nil {
-		t.fragments = make(map[fragmentKey]fragmentRoute)
+	if c.fragments == nil {
+		c.fragments = make(map[fragmentKey]fragmentRoute)
 	}
 	route.expires = now.Add(30 * time.Second)
-	t.fragments[keyForFragment(packet)] = route
+	c.fragments[keyForFragment(packet)] = route
 	return true
 }
 
@@ -144,6 +145,14 @@ func (d *l3PacketDropCounters) record(reason l3PacketDropReason) {
 }
 
 func (t *DataPlane) writePacket(packet header.IPv4, meta packetMeta, appID, nodeGroupID string) error {
+	var observation packetObservation
+	if len(packet) != 0 && packet.FragmentOffset() == 0 {
+		observation = observePacketHeader(packet)
+	}
+	return t.writePacketObserved(packet, meta, appID, nodeGroupID, observation)
+}
+
+func (t *DataPlane) writePacketObserved(packet header.IPv4, meta packetMeta, appID, nodeGroupID string, observation packetObservation) error {
 	// Retry a failed write once after evicting the closed connection. A
 	// transient loss is not a fatal link error to the stack (TCP can retry),
 	// but every discarded outgoing packet here is explicitly accounted for.
@@ -159,11 +168,10 @@ func (t *DataPlane) writePacket(packet header.IPv4, meta packetMeta, appID, node
 		case err != nil:
 			return err
 		}
-		err = conn.WritePacket(meta, appID, packet)
+		err = conn.writePacketObserved(meta, appID, packet, observation)
 		switch {
 		case isClosedConnErr(err):
-			t.evictConn(nodeGroupID, conn)
-			t.startReconnect(nodeGroupID)
+			t.retireConn(nodeGroupID, conn)
 		case errors.Is(err, errL3TunnelAuthTimeout):
 			t.packetDrops.record(l3DropAuthTimeout)
 			return nil
@@ -191,42 +199,62 @@ func isClosedConnErr(err error) bool {
 	return strings.Contains(err.Error(), "use of closed network connection")
 }
 
+type parsedPacket struct {
+	meta        packetMeta
+	observation packetObservation
+}
+
 func buildPacketMeta(packet header.IPv4) (packetMeta, error) {
+	parsed, err := parsePacket(packet)
+	return parsed.meta, err
+}
+
+func parsePacket(packet header.IPv4) (parsedPacket, error) {
 	if !packet.IsValid(len(packet)) || packet.FragmentOffset() != 0 {
-		return packetMeta{}, errInvalidPacketLength
+		return parsedPacket{}, errInvalidPacketLength
 	}
 	payload := packet.Payload()
 	firstFragment := packet.More()
 	if firstFragment && (len(payload) == 0 || len(payload)%8 != 0) {
-		return packetMeta{}, errInvalidPacketLength
+		return parsedPacket{}, errInvalidPacketLength
 	}
+	observation := packetObservation{valid: true, protocol: uint8(packet.TransportProtocol())}
 	var srcPort, dstPort uint16
-	switch packet.TransportProtocol() {
-	case header.TCPProtocolNumber:
+	switch observation.protocol {
+	case uint8(header.TCPProtocolNumber):
 		tcp := header.TCP(payload)
 		if !firstFragment && (len(tcp) < header.TCPMinimumSize || tcp.DataOffset() < header.TCPMinimumSize || int(tcp.DataOffset()) > len(tcp)) {
-			return packetMeta{}, errInvalidPacketLength
+			return parsedPacket{}, errInvalidPacketLength
 		}
 		srcPort, dstPort = tcp.SourcePort(), tcp.DestinationPort()
-	case header.UDPProtocolNumber:
+		if len(tcp) >= header.TCPMinimumSize {
+			observation.tcpValid = true
+			observation.tcpFlags = tcp.Flags()
+			observation.tcpSeq = tcp.SequenceNumber()
+			observation.tcpAck = tcp.AckNumber()
+		}
+	case uint8(header.UDPProtocolNumber):
 		udp := header.UDP(payload)
 		if len(udp) < header.UDPMinimumSize || udp.Length() < header.UDPMinimumSize || (!firstFragment && int(udp.Length()) > len(udp)) {
-			return packetMeta{}, errInvalidPacketLength
+			return parsedPacket{}, errInvalidPacketLength
 		}
 		srcPort, dstPort = udp.SourcePort(), udp.DestinationPort()
-	case header.ICMPv4ProtocolNumber:
+	case uint8(header.ICMPv4ProtocolNumber):
 		if len(payload) < 4 {
-			return packetMeta{}, errInvalidPacketLength
+			return parsedPacket{}, errInvalidPacketLength
 		}
 	default:
-		return packetMeta{}, fmt.Errorf("protocol %d: %w", packet.TransportProtocol(), ErrResourceNotFound)
+		return parsedPacket{}, fmt.Errorf("protocol %d: %w", packet.TransportProtocol(), ErrResourceNotFound)
 	}
 
-	return packetMeta{
-		proto:   int(packet.TransportProtocol()),
-		srcIP:   [4]byte(packet.SourceAddressSlice()),
-		dstIP:   [4]byte(packet.DestinationAddressSlice()),
-		srcPort: srcPort,
-		dstPort: dstPort,
+	return parsedPacket{
+		meta: packetMeta{
+			proto:   observation.protocol,
+			srcIP:   [4]byte(packet.SourceAddressSlice()),
+			dstIP:   [4]byte(packet.DestinationAddressSlice()),
+			srcPort: srcPort,
+			dstPort: dstPort,
+		},
+		observation: observation,
 	}, nil
 }

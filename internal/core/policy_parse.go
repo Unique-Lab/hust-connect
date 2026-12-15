@@ -15,6 +15,7 @@ import (
 
 	"github.com/Unique-Lab/hust-connect/internal/core/atrust"
 	"github.com/Unique-Lab/hust-connect/internal/core/log"
+	"github.com/Unique-Lab/hust-connect/internal/tun"
 )
 
 // policySnapshot is built before the connection is published. The router and
@@ -135,10 +136,6 @@ type resourceSource struct {
 	order                  int
 }
 
-func (s resourceSource) id() string {
-	return fmt.Sprintf("g%d-a%d-r%d", s.generation, s.appIndex, s.addressIndex)
-}
-
 func (c *resourceRules) parseResourceAddress(app atrust.ResourceApp, address atrust.ResourceAddress, source resourceSource, trace bool) (kind, reason string) {
 	switch address.Protocol {
 	case "tcp", "udp", "all":
@@ -168,8 +165,9 @@ func (c *resourceRules) parseResourceAddress(app atrust.ResourceApp, address atr
 	if reason != "" {
 		return "", reason
 	}
+	baseID := ruleID{app: uint32(source.appIndex), address: uint32(source.addressIndex)}
 	rule := policyRule{
-		TraceID: source.id(), PortMin: portMin, PortMax: portMax,
+		TraceID: baseID, PortMin: uint16(portMin), PortMax: uint16(portMax),
 		Protocol: address.Protocol, AppID: app.ID, NodeGroupID: app.NodeGroupID, EnableTCPPrefL3: app.EnableTCPPrefL3,
 	}
 	if kind != "domain" {
@@ -199,7 +197,7 @@ func (c *resourceRules) parseResourceAddress(app atrust.ResourceApp, address atr
 		domainRule.Addresses = append(domainRule.Addresses, ip)
 		if ip.Is4() {
 			ipv4++
-			rule.TraceID = fmt.Sprintf("%s-ip%d", domainRule.TraceID, index+1)
+			rule.TraceID.ip = uint32(index + 1)
 			v := binary.BigEndian.Uint32(ip.AsSlice())
 			c.ipResources = append(c.ipResources, indexedResource{policyRule: rule, start: v, end: v})
 			if trace {
@@ -226,6 +224,11 @@ func resourceIP(text string) netip.Addr {
 }
 
 func classifyResourceHost(host string) (start, end uint32, kind, reason string) {
+	// IPv4 literals, prefixes and ranges start with a digit. IPv6 has a
+	// colon. Skip unsuccessful IP parses for ordinary domain rules.
+	if host != "" && (host[0] < '0' || host[0] > '9') && !strings.Contains(host, ":") {
+		return 0, 0, "domain", ""
+	}
 	if ip := resourceIP(host); ip.IsValid() {
 		if !ip.Is4() {
 			return 0, 0, "", "unsupported_ipv6"
@@ -260,7 +263,7 @@ func classifyResourceHost(host string) (start, end uint32, kind, reason string) 
 }
 
 func normalizePolicyDomain(domain string) string {
-	domain = NormalizeHostname(domain)
+	domain = tun.NormalizeHostname(domain)
 	if strings.HasPrefix(domain, "*.") {
 		domain = domain[1:]
 	}

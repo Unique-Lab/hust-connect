@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Unique-Lab/hust-connect/internal/core"
 	"golang.org/x/sys/unix"
 )
 
@@ -122,6 +123,26 @@ func TestTUNClosesDescriptorWhenCanceledDuringEstablish(t *testing.T) {
 	}
 	if _, err := unix.FcntlInt(uintptr(fds[0]), unix.F_GETFD, 0); !errors.Is(err, unix.EBADF) {
 		t.Fatalf("descriptor was not closed: %v", err)
+	}
+}
+
+func TestTUNReportsInvalidDescriptorCloseAfterCancel(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	// High positive descriptor outside the OS descriptor range; closing it
+	// cannot affect a real descriptor.
+	const invalidFD = 1 << 30
+	device, _, err := openTUN(ctx, &testVPNPlatform{fd: invalidFD, onEstablish: cancel}, nil, nil, nil)
+	if device != nil {
+		_ = device.Close()
+		t.Fatal("establishment returned a device after cancellation")
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("establishment after cancellation returned %v", err)
+	}
+	var closeErr *core.TUNCloseError
+	if !errors.As(err, &closeErr) {
+		t.Fatalf("establishment did not report TUN close error: %v", err)
 	}
 }
 

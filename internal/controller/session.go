@@ -74,13 +74,6 @@ var (
 	ErrSystemProxyRestore = errors.New("could not restore the system proxy")
 )
 
-// ConnectionCloseError distinguishes a failed shutdown from the error that
-// caused the session to stop, even when both wrap context.Canceled.
-type ConnectionCloseError struct{ Err error }
-
-func (e *ConnectionCloseError) Error() string { return "close connection: " + e.Err.Error() }
-func (e *ConnectionCloseError) Unwrap() error { return e.Err }
-
 type proxyRestoreError struct{ err error }
 
 func (e *proxyRestoreError) Error() string   { return "restore system proxy: " + e.err.Error() }
@@ -150,7 +143,7 @@ type proxyConnection interface {
 	DialContext(context.Context, string, string) (net.Conn, error)
 	Done() <-chan struct{}
 	Err() error
-	Close() error
+	Close()
 }
 
 func runProxySession(ctx context.Context, opts Options, warning error, publish func(Snapshot),
@@ -277,9 +270,7 @@ func (s *proxySession) close(cancelLifetime context.CancelFunc, err error) error
 		err = errors.Join(err, s.serveErr)
 	}
 	if s.conn != nil {
-		if closeErr := s.conn.Close(); closeErr != nil {
-			err = errors.Join(err, &ConnectionCloseError{Err: closeErr})
-		}
+		s.conn.Close()
 	}
 	if s.listeners != nil {
 		s.listeners.Close()
@@ -376,7 +367,7 @@ func runTUN(ctx context.Context, opts Options, warning error, publish func(Snaps
 	if err := opts.progress.advance(ctx, "tun"); err != nil {
 		return err
 	}
-	prefixes, domains := conn.TUNCapture()
+	prefixes := conn.TUNPrefixes()
 	if opts.TUN != nil {
 		device, network, err := config.Open(ctx, prefixes)
 		if err != nil {
@@ -394,7 +385,7 @@ func runTUN(ctx context.Context, opts Options, warning error, publish func(Snaps
 		}
 		return fmt.Errorf("%w: %w", platform.ErrDesktopTUN, err)
 	}
-	attachment, err := desktop.Open(ctx, prefixes, domains)
+	attachment, err := desktop.Open(ctx, prefixes, conn.TUNDomains())
 	if err != nil {
 		return desktopOpenError(err)
 	}

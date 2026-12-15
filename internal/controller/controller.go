@@ -129,7 +129,6 @@ func (c *Controller) startMode(ctx context.Context, mode Mode, run func(context.
 		defer c.mu.Unlock()
 		var proxyCleanup *proxyRestoreError
 		var tunCleanup *core.TUNCloseError
-		var connCleanup *ConnectionCloseError
 		// Keep all cleanup failures for Stop, without returning the original
 		// connection failure to a caller that only waited for teardown.
 		if errors.As(err, &proxyCleanup) {
@@ -137,9 +136,6 @@ func (c *Controller) startMode(ctx context.Context, mode Mode, run func(context.
 		}
 		if errors.As(err, &tunCleanup) {
 			active.cleanupErr = errors.Join(active.cleanupErr, tunCleanup)
-		}
-		if errors.As(err, &connCleanup) {
-			active.cleanupErr = errors.Join(active.cleanupErr, connCleanup)
 		}
 		if active.cleanupErr == nil && (ctx.Err() != nil || mode == ModeTUN) && IsOnlyCanceled(err) {
 			err = nil
@@ -180,7 +176,7 @@ func (c *Controller) Stop(ctx context.Context) error {
 // IsOnlyCanceled preserves cleanup errors joined with a normal interrupt.
 func IsOnlyCanceled(err error) bool {
 	switch err.(type) {
-	case *core.TUNCloseError, *ConnectionCloseError, *proxyRestoreError:
+	case *core.TUNCloseError, *proxyRestoreError:
 		return false
 	}
 	if err == context.Canceled {

@@ -205,7 +205,7 @@ func (c *Control) publishNodes(nodes nodeSnapshot) {
 	c.publicationMu.Lock()
 	next := c.snapshot()
 	next.nodes = nodes
-	c.current.Store(&next)
+	c.publish(next)
 	c.publicationMu.Unlock()
 	select {
 	case c.nodesChanged <- struct{}{}:

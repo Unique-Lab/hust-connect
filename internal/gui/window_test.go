@@ -6,7 +6,6 @@ package gui
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"image"
 	"os"
@@ -63,6 +62,14 @@ func TestSessionWindow(t *testing.T) {
 		case <-session.stopStarted:
 		case <-time.After(3 * time.Second):
 			t.Fatal("controller did not receive Stop")
+		}
+		starts, stops := session.calls()
+		for i := 0; i < 3; i++ {
+			ui.toggle()
+			ui.trayToggle()
+		}
+		if s, st := session.calls(); s != starts || st != stops {
+			t.Fatal("session restarted or stopped again during cleanup")
 		}
 		session.stopRelease <- struct{}{}
 	}
@@ -218,8 +225,11 @@ func TestStartupProxyRecovery(t *testing.T) {
 	if !ui.face.Peek().disabled || !ui.trayItem.Disabled {
 		t.Fatal("connection actions were enabled during recovery")
 	}
-	ui.toggle()
-	if session.State().Status != controller.Disconnected {
+	for i := 0; i < 3; i++ {
+		ui.toggle()
+		ui.trayToggle()
+	}
+	if starts, stops := session.calls(); starts != 0 || stops != 0 || session.State().Status != controller.Disconnected {
 		t.Fatal("connection started before recovery completed")
 	}
 	close(finish)
@@ -354,15 +364,28 @@ type fakeSession struct {
 	stopStarted      chan struct{}
 	stopRelease      chan struct{}
 	stopErr          error
+	starts, stops    int
+}
+
+func (session *fakeSession) calls() (int, int) {
+	session.mu.Lock()
+	defer session.mu.Unlock()
+	return session.starts, session.stops
 }
 
 func (session *fakeSession) Start(_ context.Context, options controller.Options) error {
+	session.mu.Lock()
+	session.starts++
+	session.mu.Unlock()
 	session.tunnelServerName = options.TunnelServerName
 	session.publish(controller.Snapshot{Status: controller.Connecting, Mode: options.Mode})
 	return nil
 }
 
 func (session *fakeSession) Stop(_ context.Context) error {
+	session.mu.Lock()
+	session.stops++
+	session.mu.Unlock()
 	session.publish(controller.Snapshot{Status: controller.Disconnecting})
 	select {
 	case <-session.ctx.Done():
@@ -494,7 +517,6 @@ func TestExitCleanup(t *testing.T) {
 		{controller.ModeSystemProxy, private, "system-proxy"},
 		{controller.ModeTUN, errors.Join(context.Canceled, private), "TUN"},
 		{controller.ModeManual, nil, ""},
-		{controller.ModeManual, &controller.ConnectionCloseError{Err: private}, "Local connection"},
 		{controller.ModeTUN, context.Canceled, ""},
 	} {
 		err := stopOnExit(&exitSession{state: controller.Snapshot{Mode: tc.mode}, stopErr: tc.stop})
@@ -514,32 +536,16 @@ func TestHelperErrorNeverReachesSharedLogs(t *testing.T) {
 }
 
 func TestBrokenDesktopSettings(t *testing.T) {
-	for _, tc := range []struct {
-		legacy bool
-		data   string
-	}{
-		{false, ""},
-		{false, `{"login-mode":"qr","appearance":42}`},
-		{true, `{"login-mode":"qr","appearance":42}`},
-	} {
-		dir := t.TempDir()
-		current := filepath.Join(dir, "desktop.json")
-		path := current
-		if tc.legacy {
-			path = filepath.Join(dir, "io.github.uniquelab.hust-connect", "preferences.json")
-			if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
-				t.Fatal(err)
-			}
-		}
-		broken := tc.data
-		if err := os.WriteFile(path, []byte(broken), 0600); err != nil {
+	for _, broken := range []string{"", `{"login-mode":"qr","appearance":42}`} {
+		current := filepath.Join(t.TempDir(), "desktop.json")
+		if err := os.WriteFile(current, []byte(broken), 0600); err != nil {
 			t.Fatal(err)
 		}
-		p, imported, warning := readPreferences(current, dir)
-		if warning == nil || imported || p.Login != "browser" || p.Mode != controller.ModeManual || p.Appearance != "system" {
-			t.Fatalf("expected defaults and a warning, got %+v, %v, %v", p, imported, warning)
+		p, warning := readPreferences(current)
+		if warning == nil || p.Login != "browser" || p.Mode != controller.ModeManual || p.Appearance != "system" {
+			t.Fatalf("expected defaults and a warning, got %+v, %v", p, warning)
 		}
-		if data, err := os.ReadFile(path); err != nil || string(data) != broken {
+		if data, err := os.ReadFile(current); err != nil || string(data) != broken {
 			t.Fatal("startup changed the invalid settings")
 		}
 		p.Appearance = "light"
@@ -550,48 +556,27 @@ func TestBrokenDesktopSettings(t *testing.T) {
 		if err := p.save(); err != nil {
 			t.Fatal(err)
 		}
-		if !tc.legacy {
-			backups, _ := filepath.Glob(current + ".broken-*")
-			if len(backups) != 1 {
-				t.Fatal("missing backup", backups)
-			}
-			path = backups[0]
+		backups, _ := filepath.Glob(current + ".broken-*")
+		if len(backups) != 1 {
+			t.Fatal("missing backup", backups)
 		}
-		if data, err := os.ReadFile(path); err != nil || string(data) != broken {
+		if data, err := os.ReadFile(backups[0]); err != nil || string(data) != broken {
 			t.Fatal("saving lost the original settings")
 		}
-		if saved, _, err := readPreferences(current, dir); err != nil || saved.Appearance != "dark" {
+		if saved, err := readPreferences(current); err != nil || saved.Appearance != "dark" {
 			t.Fatal("could not reload repaired settings", err)
 		}
 	}
 }
 
-func TestLegacyDesktopSettings(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "io.github.hikaede.hust-connect", "preferences.json")
-	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
-		t.Fatal(err)
+func TestMissingDesktopSettings(t *testing.T) {
+	current := filepath.Join(t.TempDir(), "desktop.json")
+	p, err := readPreferences(current)
+	if err != nil || p.Login != "browser" || p.Mode != controller.ModeManual || p.Appearance != "system" {
+		t.Fatal("expected defaults", p, err)
 	}
-	browser := filepath.Join(t.TempDir(), "browser")
-	data, err := json.Marshal(map[string]string{"login-mode": "browser", "network-mode": "system-proxy", "browser-executable": browser, "extra": "ignored"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(path, data, 0600); err != nil {
-		t.Fatal(err)
-	}
-	current := filepath.Join(dir, "desktop.json")
-	prefs, imported, err := readPreferences(current, dir)
-	if err != nil || !imported || prefs.Login != "browser" || prefs.Mode != controller.ModeSystemProxy || prefs.Browser != browser {
-		t.Fatal(prefs, err)
-	}
-	prefs.Browser = ""
-	if err := prefs.save(); err != nil {
-		t.Fatal(err)
-	}
-	again, imported, err := readPreferences(current, dir)
-	if err != nil || imported || again.Browser != "" {
-		t.Fatal("migration overwrote preference", err)
+	if _, err := os.Stat(current); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("startup should not create settings", err)
 	}
 }
 
@@ -626,7 +611,7 @@ func TestAppearanceAndLoginPreferences(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "browser")
 	ui.Type(path)
 	ui.click("保存")
-	saved, _, err := readPreferences(ui.prefs.path, t.TempDir())
+	saved, err := readPreferences(ui.prefs.path)
 	if err != nil || saved.Login != "qr" || saved.Browser != path {
 		t.Fatal(saved, err)
 	}

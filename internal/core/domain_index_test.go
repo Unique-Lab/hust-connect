@@ -7,6 +7,7 @@ package core
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -14,11 +15,11 @@ import (
 func TestDomainResourceMatchRequiresLabelBoundary(t *testing.T) {
 	index := newDomainIndex(DomainResources{"example.com": {{policyRule: policyRule{AppID: "vpn"}}}})
 	for _, host := range []string{"example.com", "service.example.com"} {
-		if len(index.Match(host)) == 0 {
+		if len(slices.Collect(index.Match(host))) == 0 {
 			t.Fatalf("expected %s to match", host)
 		}
 	}
-	if len(index.Match("notexample.com")) != 0 {
+	if len(slices.Collect(index.Match("notexample.com"))) != 0 {
 		t.Fatal("partial label suffix matched domain resource")
 	}
 }
@@ -29,14 +30,14 @@ func TestDomainResourceMatchPrefersMostSpecificDomain(t *testing.T) {
 		"www.cnki.net": {{policyRule: policyRule{PortMin: 80, PortMax: 80, Protocol: "tcp", AppID: "exact"}}},
 	})
 
-	resources := index.Match("www.cnki.net")
+	resources := slices.Collect(index.Match("www.cnki.net"))
 	if len(resources) != 2 || resources[0].AppID != "exact" {
 		t.Fatalf("Match() = %#v, want exact domain resource first", resources)
 	}
-	if unexpected := SelectDomainTunnel(resources, "tcp", 22, nil); unexpected != nil {
+	if unexpected := index.SelectTunnel("www.cnki.net", "tcp", 22, nil); unexpected != nil {
 		t.Fatalf("wrong port selected %+v", unexpected)
 	}
-	if resource := SelectDomainTunnel(resources, "tcp", 443, nil); resource == nil || resource.AppID != "wildcard" {
+	if resource := index.SelectTunnel("www.cnki.net", "tcp", 443, nil); resource == nil || resource.AppID != "wildcard" {
 		t.Fatalf("443 match = %#v, want wildcard fallback", resource)
 	}
 }
@@ -50,7 +51,7 @@ func TestDomainAliasOrderAndWildcardBoundaries(t *testing.T) {
 	for _, tc := range []struct{ host, want string }{
 		{"example", ""}, {"notexample", ""}, {"a.example", "wild-1,wild-2"}, {"api.example", "api,wild-1,wild-2"},
 	} {
-		got := index.Match(tc.host)
+		got := slices.Collect(index.Match(tc.host))
 		var ids []string
 		for _, rule := range got {
 			ids = append(ids, rule.AppID)
@@ -68,11 +69,18 @@ func BenchmarkDomainResourceMatch(b *testing.B) {
 	}
 	resources[".example"] = []*DomainResource{{}}
 	index := newDomainIndex(resources)
-	for _, host := range []string{"service-999.example", "missing.example.com"} {
+	for host, want := range map[string]int{"service-999.example": 2, "missing.example.com": 0} {
 		b.Run(host, func(b *testing.B) {
 			b.ReportAllocs()
+			count := 0
 			for b.Loop() {
-				index.Match(host)
+				count = 0
+				for range index.Match(host) {
+					count++
+				}
+			}
+			if count != want {
+				b.Fatalf("matched %d rules, want %d", count, want)
 			}
 		})
 	}

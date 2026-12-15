@@ -36,42 +36,27 @@ func (c *Control) snapshot() gatewaySnapshot {
 	return gatewaySnapshot{}
 }
 
-// Serialize transport publication with gateway changes. The local VIP
-// callback may read snapshots, but must not mutate Control or do network I/O.
-func (c *Control) withSnapshot(publish func(gatewaySnapshot) bool) bool {
-	c.publicationMu.Lock()
-	defer c.publicationMu.Unlock()
-	return publish(c.snapshot())
+// publish has one writer at a time. Replace any unread revision so a
+// stalled or stopped transport can never hold up either refresh worker.
+func (c *Control) publish(next gatewaySnapshot) {
+	c.current.Store(&next)
+	select {
+	case <-c.updates:
+	default:
+	}
+	c.updates <- next
 }
 
 func (s gatewaySnapshot) sessionSID() (sessionTicket, error) { return s.ticket, s.sessionErr }
 
-func (c *Control) invalidateSession(generation uint64, err error) {
-	c.updateSessionForNode(generation, "", "", "", err)
-}
-
-// A handshake failure can invalidate Control only if the target node is still
-// desired. Active-tunnel auth failures do not need that check: the old node
-// remains authoritative until a replacement is actually published.
-func (c *Control) invalidateTunnelSession(generation uint64, group, addr string, err error) {
-	c.updateSessionForNode(generation, "", group, addr, err)
-}
-
-func (c *Control) updateSessionForNode(generation uint64, sid, group, addr string, err error) bool {
+// The refresh worker is the sole ticket writer after setup.
+func (c *Control) setSessionSID(sid string, err error) {
 	c.publicationMu.Lock()
 	defer c.publicationMu.Unlock()
 	next := c.snapshot()
-	if next.ticket.generation != generation ||
-		(addr != "" && next.nodes.nodeForGroup(group) != addr) {
-		return false
-	}
-	next.ticket = sessionTicket{sid, generation + 1}
+	next.ticket = sessionTicket{sid, next.ticket.generation + 1}
 	next.sessionErr = err
-	c.current.Store(&next)
-	if err != nil {
-		c.lifecycleCancel(err)
-	}
-	return true
+	c.publish(next)
 }
 
 func (c *Control) startSessionRefresh(refresh func(context.Context) (auth.LoginResult, error), data auth.ClientAuthData, save func([]byte, bool) error, interval time.Duration) {
@@ -90,9 +75,10 @@ func (c *Control) startSessionRefresh(refresh func(context.Context) (auth.LoginR
 				return
 			}
 			if errors.Is(err, auth.ErrSessionInvalid) {
-				c.invalidateSession(ticket.generation, fmt.Errorf("aTrust session maintenance: %w", err))
-				timer.Reset(interval)
-				continue
+				cause := fmt.Errorf("aTrust session maintenance: %w", err)
+				c.setSessionSID("", cause)
+				c.lifecycleCancel(cause)
+				return
 			}
 			if err != nil {
 				c.recordRefresh(false)
@@ -100,10 +86,7 @@ func (c *Control) startSessionRefresh(refresh func(context.Context) (auth.LoginR
 				timer.Reset(min(interval, time.Minute))
 				continue
 			}
-			if !c.updateSessionForNode(ticket.generation, snapshot.SID, "", "", nil) {
-				timer.Reset(interval)
-				continue
-			}
+			c.setSessionSID(snapshot.SID, nil)
 			c.recordRefresh(true)
 			log.Infof("session", "aTrust session refreshed (SID changed: %t)", ticket.sid != snapshot.SID)
 			data.Cookies = snapshot.Cookies
@@ -150,11 +133,6 @@ func (c *Control) SessionRefresh() RefreshSnapshot {
 		return *s
 	}
 	return RefreshSnapshot{}
-}
-
-func (c *Control) RefreshStatus() (uint64, bool) {
-	s := c.SessionRefresh()
-	return s.Count, s.Failed
 }
 
 func (c *Control) GatewayCheckFailed() bool { return c.gatewayCheckFailed.Load() }

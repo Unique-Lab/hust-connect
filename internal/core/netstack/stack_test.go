@@ -11,6 +11,7 @@ import (
 	"io"
 	"net"
 	"testing"
+	"time"
 
 	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/tcpip"
@@ -43,10 +44,29 @@ func TestWritePacket(t *testing.T) {
 	}
 }
 
+type invalidAddressLink struct{ pipePacketLink }
+
+func (invalidAddressLink) AttachIPUpdates(apply func(net.IP) error) error {
+	return apply(net.IPv6loopback)
+}
+
+func TestStackClosesLinkOnInitialAddressFailure(t *testing.T) {
+	reader, writer := net.Pipe()
+	defer writer.Close()
+	s, err := NewStack(invalidAddressLink{pipePacketLink{reader}}, nil)
+	if err == nil {
+		s.Close()
+		t.Fatal("accepted invalid initial address")
+	}
+	if err := reader.SetDeadline(time.Time{}); !errors.Is(err, io.ErrClosedPipe) {
+		t.Fatalf("link not closed: %v", err)
+	}
+}
+
 func TestStackCloseUnblocksPacketReader(t *testing.T) {
 	reader, writer := net.Pipe()
 	defer writer.Close()
-	stack, err := NewStack(net.IPv4(192, 0, 2, 10).To4(), pipePacketLink{reader}, nil)
+	stack, err := NewStack(pipePacketLink{reader}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -63,6 +83,10 @@ func TestStackCloseUnblocksPacketReader(t *testing.T) {
 }
 
 type pipePacketLink struct{ net.Conn }
+
+func (l pipePacketLink) AttachIPUpdates(apply func(net.IP) error) error {
+	return apply(net.IPv4(192, 0, 2, 10))
+}
 
 func (l pipePacketLink) ReadPacket() (*buffer.View, error) {
 	var packet [maxInboundPacketSize]byte

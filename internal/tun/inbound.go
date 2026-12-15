@@ -72,12 +72,12 @@ func Run(ctx context.Context, device PacketDevice, options Options, ready func()
 	}
 	return netstack.RunTUN(ctx, device, mtu, ready, options.DNS, dns.serveUDP, func(ctx context.Context, network string, destination netip.AddrPort, client net.Conn) {
 		if destination.Addr() == options.DNS && destination.Port() == 53 {
-			dns.serveTCP(ctx, client)
+			dns.serveConn(ctx, "tcp", client, nil)
 			return
 		}
 
 		if destination.Port() == 53 && slices.Contains(options.FallbackDNS, destination.Addr()) {
-			dns.serveFallback(ctx, network, client, func(ctx context.Context) (net.Conn, error) {
+			dns.serveConn(ctx, network, client, func(ctx context.Context) (net.Conn, error) {
 				return dial(ctx, network+"4", "", destination)
 			})
 			return

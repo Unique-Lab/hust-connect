@@ -237,76 +237,20 @@ func TestGNOMEInterruptedAcrossDesktops(t *testing.T) {
 	}
 }
 
-func TestLegacyProxyScope(t *testing.T) {
+func TestClaimUsesOnlyProxyConfigDir(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
-	t.Setenv("XDG_STATE_HOME", t.TempDir())
-	ctx := t.Context()
-	paths, err := proxyPaths()
+	sessionDir := filepath.Join(t.TempDir(), "session")
+	t.Setenv("XDG_STATE_HOME", sessionDir)
+	path, err := proxyPath()
 	if err != nil {
 		t.Fatal(err)
 	}
-	b := &fakeBackend{values: make(map[string]value)}
-	old := Transaction{unlock: func() {}, backend: b, path: paths.legacy}
-	if err := old.Apply(ctx, netip.MustParseAddrPort("127.0.0.1:1081")); err != nil {
-		t.Fatal(err)
-	}
-	release, err := lock(paths.legacy + ".lock")
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, err = paths.claim(ctx, b, false)
-	release()
-	if !errors.Is(err, ErrActive) {
-		t.Fatalf("active legacy owner = %v", err)
-	}
-	foreign := switchedBackend{fakeBackend: b}
-	if _, err := paths.claim(ctx, foreign, false); !errors.Is(err, ErrConflict) {
-		t.Fatalf("foreign legacy journal = %v", err)
-	}
-	if err := os.WriteFile(paths.current, []byte("ambiguous"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := paths.claim(ctx, b, false); !errors.Is(err, ErrConflict) || len(b.writes) != 2 {
-		t.Fatalf("ambiguous recovery order = %v, %v", err, b.writes)
-	}
-	if err := os.Remove(paths.current); err != nil {
-		t.Fatal(err)
-	}
-	b.values["host"] = value{true, "external.test:443"}
-	if _, err := paths.claim(ctx, b, false); !errors.Is(err, ErrConflict) || len(b.writes) != 2 {
-		t.Fatalf("external proxy overwritten: %v %v", err, b.writes)
-	}
-	b.values["host"] = value{true, "127.0.0.1:1081"}
-	txn, err := paths.claim(ctx, b, false)
+	txn, err := claim(t.Context(), path, &fakeBackend{}, false)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer txn.Close()
-	if b.values["host"].Present || journalPossible(paths.legacy) || txn.path != paths.current {
-		t.Fatal("legacy recovery did not switch to shared journal")
-	}
-}
-
-func TestClaimLocksEmptyLegacyScope(t *testing.T) {
-	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
-	t.Setenv("XDG_STATE_HOME", t.TempDir())
-	paths, err := proxyPaths()
-	if err != nil {
-		t.Fatal(err)
-	}
-	txn, err := paths.claim(t.Context(), &fakeBackend{}, false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer txn.Close()
-	if err := os.MkdirAll(filepath.Dir(paths.legacy), 0700); err != nil {
-		t.Fatal(err)
-	}
-	unlock, err := lock(paths.legacy + ".lock")
-	if err == nil {
-		unlock()
-	}
-	if !errors.Is(err, ErrActive) {
-		t.Fatalf("legacy client could claim proxy: %v", err)
+	if _, err := os.Stat(sessionDir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("proxy claim touched the session directory", err)
 	}
 }

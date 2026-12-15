@@ -5,11 +5,13 @@ package core
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"net/netip"
 	"sort"
 	"time"
 
+	"github.com/Unique-Lab/hust-connect/internal/core/atrust"
 	"github.com/Unique-Lab/hust-connect/internal/core/log"
 )
 
@@ -25,13 +27,18 @@ const (
 type routeDecision struct {
 	kind     routeKind
 	reason   string
-	resource Route
-	reject   error
+	traceID  ruleID
+	resource atrust.TCPRoute
 }
 
-func (r *Router) vpnDecision(protocol, matchSource string, route Route) routeDecision {
-	decision := routeDecision{kind: routeL3, reason: matchSource, resource: route}
-	if protocol == "tcp" && !route.EnableTCPPrefL3 {
+func (r policyRule) vpnDecision(protocol, matchSource string) routeDecision {
+	decision := routeDecision{
+		kind:     routeL3,
+		reason:   matchSource,
+		traceID:  r.TraceID,
+		resource: atrust.TCPRoute{AppID: r.AppID, NodeGroupID: r.NodeGroupID},
+	}
+	if protocol == "tcp" && !r.EnableTCPPrefL3 {
 		decision.kind = routeTCP
 	}
 	return decision
@@ -40,7 +47,7 @@ func (r *Router) vpnDecision(protocol, matchSource string, route Route) routeDec
 func (r *Router) dispatch(ctx context.Context, decision routeDecision, network string, dst netip.AddrPort) (conn net.Conn, err error) {
 	if log.RouteTraceEnabled(ctx) {
 		start := time.Now()
-		resourceTag := decision.resource.TraceID
+		resourceTag := decision.traceID.String()
 		if resourceTag == "" && decision.resource.AppID != "" {
 			resourceTag = log.RouteTag(decision.resource.AppID)
 		}
@@ -59,7 +66,7 @@ func (r *Router) dispatch(ctx context.Context, decision routeDecision, network s
 	case routeTCP, routeL3:
 		return r.stack.dialVPN(ctx, network, dst, decision)
 	case routeReject:
-		return nil, decision.reject
+		return nil, fmt.Errorf("VPN route for %s requires IPv4", decision.resource.Host)
 	default:
 		panic("unknown route decision")
 	}
