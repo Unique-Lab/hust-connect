@@ -71,7 +71,8 @@ type sessionWindow struct {
 	recovering                 bool
 	stopping                   bool
 	quitting                   bool
-	closeToTray                bool
+	fromSettings               bool
+	qrExpired                  *native.Signal[bool]
 	tunnelServerName           string
 }
 
@@ -127,11 +128,12 @@ func stopOnExit(session sessionController) error {
 func newSessionWindow(ctx context.Context, session sessionController, dispatch func(func())) *sessionWindow {
 	w := &sessionWindow{
 		controller: session, ctx: ctx,
-		face:    native.NewSignal(face{}),
-		page:    native.NewSignal(""),
-		dark:    native.NewSignal(false),
-		qr:      native.NewSignal[*native.Bitmap](nil),
-		logText: native.NewSignal(""),
+		face:      native.NewSignal(face{}),
+		page:      native.NewSignal(""),
+		dark:      native.NewSignal(false),
+		qrExpired: native.NewSignal(false),
+		qr:        native.NewSignal[*native.Bitmap](nil),
+		logText:   native.NewSignal(""),
 	}
 	w.dispatch = func(update func()) {
 		dispatch(func() {
@@ -204,7 +206,7 @@ func (w *sessionWindow) trayMenu() *mygo.Menu {
 		return &mygo.MenuItem{Label: label, Click: func(*mygo.MenuItem, *mygo.Window) { fn() }}
 	}
 	w.trayItem = item(w.face.Peek().action, w.toggle)
-	return mygo.NewMenu([]*mygo.MenuItem{item("Show", w.show), w.trayItem, item("Keep in tray", w.keepInTray), mygo.Separator(), item("Quit", w.quit)})
+	return mygo.NewMenu([]*mygo.MenuItem{item("Show", w.show), w.trayItem, mygo.Separator(), item("Quit", w.quit)})
 }
 
 func buildRevision() string {
@@ -270,20 +272,21 @@ func (ui *sessionWindow) toggle() {
 	}
 	switch ui.controller.State().Status {
 	case controller.Disconnected:
-		ui.start()
+		ui.startWith(ui.prefs.Login)
 	case controller.Connecting, controller.Connected:
 		ui.stop()
 	}
 }
 
-func (ui *sessionWindow) start() {
-	ui.page.Set("")
+func (ui *sessionWindow) startWith(method string) {
+	ui.qrExpired.Set(false)
+	ui.closeSettings()
 	stateFile, err := state.DefaultPath()
 	if err != nil {
 		ui.showIssue("Could not find the local session directory.")
 		return
 	}
-	handler, err := hustauth.NewDesktopHandler(ui.prefs.Login, 0, ui.prefs.Browser, ui.showQR)
+	handler, err := hustauth.NewDesktopHandler(method, 0, ui.prefs.Browser, ui.showQR)
 	if err != nil {
 		ui.showIssue(connectionIssue(err))
 		return
@@ -301,7 +304,9 @@ func (ui *sessionWindow) start() {
 	ui.render()
 }
 
-func (ui *sessionWindow) stop() {
+func (ui *sessionWindow) stop() { ui.stopThen(nil) }
+
+func (ui *sessionWindow) stopThen(after func()) {
 	if ui.stopping {
 		return
 	}
@@ -320,6 +325,8 @@ func (ui *sessionWindow) stop() {
 			if err != nil {
 				ui.showIssue(connectionIssue(err))
 				ui.show()
+			} else if after != nil && ui.editable() {
+				after()
 			}
 		})
 	}()
@@ -339,16 +346,8 @@ func (ui *sessionWindow) quit() {
 	ui.stop()
 }
 
-func (ui *sessionWindow) keepInTray() {
-	if !ui.quitting {
-		// A tray action confirms that the user can reach the menu on this desktop.
-		ui.closeToTray = true
-		ui.hide()
-	}
-}
-
 func (ui *sessionWindow) closeWindow() {
-	if ui.closeToTray && !ui.quitting {
+	if ui.trayItem != nil && !ui.quitting {
 		ui.hide()
 		return
 	}
@@ -384,7 +383,7 @@ func (ui *sessionWindow) render() {
 		// Read-only settings reflect a snapshot. Dismiss it on transition
 		// so a fallback or disconnect cannot leave obsolete ports on screen.
 		if ui.page.Peek() != "连接记录" {
-			ui.page.Set("")
+			ui.closeSettings()
 		}
 		ui.log(logStatus + " (" + string(mode) + ")")
 	}
@@ -527,11 +526,11 @@ func (ui *sessionWindow) updateFace(state controller.Snapshot, f face) {
 		if detail == "" {
 			detail = "正在准备连接"
 		}
-		travel, lamp = 42, 0xffb83a
+		travel, lamp = 43, 0xffb83a
 	case controller.Disconnecting:
-		status, travel, lamp = "断开中", 42, 0xffb83a
+		status, travel, lamp = "断开中", 43, 0xffb83a
 	case controller.Connected:
-		status, travel, lamp = "已连接", 84, 0x95e161
+		status, travel, lamp = "已连接", 86, 0x95e161
 		elapsed := int(state.Diagnostics.Online().Seconds())
 		detail = fmt.Sprintf("%02d:%02d:%02d", elapsed/3600, elapsed/60%60, elapsed%60)
 		if ui.networkMode(state) == controller.ModeManual {
@@ -548,7 +547,7 @@ func (ui *sessionWindow) updateFace(state controller.Snapshot, f face) {
 		if ui.recovering {
 			status = "检查代理中"
 		} else if ui.issue != "" {
-			status, detail, interactive, lamp = "连接失败", "查看错误详情", true, 0xff5429
+			status, detail, interactive, lamp = "连接失败", "查看错误详情", true, 0xe44038
 			if state.Err == nil {
 				status = "未连接"
 			}

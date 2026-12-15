@@ -26,7 +26,7 @@ type preferences struct {
 }
 
 func defaultPreferences(path string) preferences {
-	return preferences{path: path, Login: "browser", Mode: controller.ModeManual, Appearance: "system"}
+	return preferences{path: path, Login: "qr", Mode: controller.ModeSystemProxy, Appearance: "system"}
 }
 
 func loadPreferences() (preferences, error) {
@@ -52,8 +52,8 @@ func readPreferences(path string) (preferences, error) {
 		p.broken = data
 		return p, err
 	}
-	if p.Login != "qr" {
-		p.Login = "browser"
+	if p.Login != "browser" {
+		p.Login = "qr"
 	}
 	if !filepath.IsAbs(p.Browser) || strings.ContainsRune(p.Browser, 0) {
 		p.Browser = ""

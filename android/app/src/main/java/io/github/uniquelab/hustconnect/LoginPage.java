@@ -61,6 +61,14 @@ final class LoginPage extends LinearLayout {
         settings.setAllowFileAccess(false);
         settings.setAllowContentAccess(false);
         settings.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
+        findViewById(R.id.login_refresh).setOnClickListener(view -> {
+            if (browserClosed) return;
+            if (errorMessage.getVisibility() == VISIBLE) {
+                browser.loadUrl(request.loginURL());
+            } else {
+                browser.reload();
+            }
+        });
         browser.setWebViewClient(new LoginWebViewClient());
         browser.loadUrl(request.loginURL());
     }
@@ -73,6 +81,7 @@ final class LoginPage extends LinearLayout {
     }
 
     private void showError(int message) {
+        if (browserClosed) return;
         progress.setVisibility(GONE);
         errorMessage.setText(message);
         errorMessage.setVisibility(VISIBLE);

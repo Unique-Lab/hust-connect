@@ -86,6 +86,9 @@ func TestSessionWindow(t *testing.T) {
 	ui.power()
 	session.publish(controller.Snapshot{Status: controller.Connected, Mode: controller.ModeManual})
 	waitForAction("Disconnect")
+	if ui.face.Peek().travel != 86 {
+		t.Fatal("thumb must travel between the two track end centers")
+	}
 	if ui.face.Peek().status != "已连接" {
 		t.Fatalf("connected session text = %q", ui.face.Peek().detail)
 	}
@@ -115,7 +118,7 @@ func TestSessionWindow(t *testing.T) {
 	}
 
 	ui.power()
-	ui.closeWindow()
+	ui.quit()
 	if ui.exited {
 		t.Fatal("quit ran before controller cleanup")
 	}
@@ -155,6 +158,7 @@ func TestReferenceWindowLayoutAndPowerTarget(t *testing.T) {
 	if session.State().Status != controller.Connecting {
 		t.Fatal("power target missed")
 	}
+	ui.trayItem = nil // No system tray available.
 	ui.ClickAt(native.Point{X: 318, Y: 34})
 	if !ui.quitting || !ui.stopping {
 		t.Fatal("close skipped session cleanup")
@@ -163,10 +167,15 @@ func TestReferenceWindowLayoutAndPowerTarget(t *testing.T) {
 
 func TestNetworkMode(t *testing.T) {
 	ui, session, events := fakeWindow(t)
-	if ui.face.Peek().mode != manualMode {
+	if ui.face.Peek().mode != systemProxyMode {
 		t.Fatal(ui.face.Peek().mode)
 	}
 
+	ui.click("网络模式")
+	ui.click(manualMode)
+	if ui.preferredNetworkMode() != controller.ModeManual {
+		t.Fatal("manual mode not saved")
+	}
 	ui.click("网络模式")
 	ui.click(systemProxyMode)
 	if ui.face.Peek().mode != systemProxyMode || ui.preferredNetworkMode() != controller.ModeSystemProxy {
@@ -282,7 +291,7 @@ func TestQuitReportsProxyRestoreFailure(t *testing.T) {
 	ui, session, events := fakeWindow(t)
 	session.stopErr = systemproxy.ErrConflict
 	ui.power()
-	ui.closeWindow()
+	ui.quit()
 	select {
 	case <-session.stopStarted:
 	case <-time.After(3 * time.Second):
@@ -295,21 +304,15 @@ func TestQuitReportsProxyRestoreFailure(t *testing.T) {
 	}
 }
 
-func TestCloseToTrayRequiresOptIn(t *testing.T) {
+func TestCloseDefaultsToTray(t *testing.T) {
 	ui, session, events := fakeWindow(t)
 
 	ui.power()
 	session.publish(controller.Snapshot{Status: controller.Connected})
 	waitFor(t, events, func() bool { return ui.trayItem.Label == "Disconnect" })
-	for _, item := range ui.tray.Items() {
-		if item.Label == "Keep in tray" {
-			item.Click(item, nil)
-		}
-	}
-	ui.show()
 	ui.closeWindow()
 	if !ui.hidden || ui.quitting || ui.stopping || session.State().Status != controller.Connected {
-		t.Fatal("closing after tray opt-in stopped the session")
+		t.Fatal("closing with tray stopped the session")
 	}
 }
 
@@ -324,6 +327,10 @@ func TestQRDialog(t *testing.T) {
 	}
 
 	waitFor(t, events, func() bool { return ui.qr.Peek() != nil })
+	ui.Frame()
+	if !ui.HasText("等待扫码或手机确认…") {
+		t.Fatal(ui.Texts())
+	}
 	ui.click("取消登录")
 	select {
 	case <-session.stopStarted:
@@ -351,6 +358,7 @@ func (d *testDesktop) click(label string) {
 		d.t.Fatalf("%v: %v", err, d.Texts())
 	}
 	d.Frame()
+	d.Advance(240 * time.Millisecond)
 }
 func (d *testDesktop) power()      { d.click(d.face.Peek().action) }
 func (d *testDesktop) trayToggle() { d.trayItem.Click(d.trayItem, nil) }
@@ -536,13 +544,13 @@ func TestHelperErrorNeverReachesSharedLogs(t *testing.T) {
 }
 
 func TestBrokenDesktopSettings(t *testing.T) {
-	for _, broken := range []string{"", `{"login-mode":"qr","appearance":42}`} {
+	for _, broken := range []string{"", `{"login-mode":"browser","appearance":42}`} {
 		current := filepath.Join(t.TempDir(), "desktop.json")
 		if err := os.WriteFile(current, []byte(broken), 0600); err != nil {
 			t.Fatal(err)
 		}
 		p, warning := readPreferences(current)
-		if warning == nil || p.Login != "browser" || p.Mode != controller.ModeManual || p.Appearance != "system" {
+		if warning == nil || p.Login != "qr" || p.Mode != controller.ModeSystemProxy || p.Appearance != "system" {
 			t.Fatalf("expected defaults and a warning, got %+v, %v", p, warning)
 		}
 		if data, err := os.ReadFile(current); err != nil || string(data) != broken {
@@ -572,11 +580,27 @@ func TestBrokenDesktopSettings(t *testing.T) {
 func TestMissingDesktopSettings(t *testing.T) {
 	current := filepath.Join(t.TempDir(), "desktop.json")
 	p, err := readPreferences(current)
-	if err != nil || p.Login != "browser" || p.Mode != controller.ModeManual || p.Appearance != "system" {
+	if err != nil || p.Login != "qr" || p.Mode != controller.ModeSystemProxy || p.Appearance != "system" {
 		t.Fatal("expected defaults", p, err)
 	}
 	if _, err := os.Stat(current); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("startup should not create settings", err)
+	}
+}
+
+func TestDesktopLoginPreference(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "desktop.json")
+	for data, want := range map[string]string{
+		`{}`:                       "qr",
+		`{"login-mode":"unknown"}`: "qr",
+		`{"login-mode":"browser"}`: "browser",
+	} {
+		if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if p, err := readPreferences(path); err != nil || p.Login != want {
+			t.Errorf("%s: got %q, %v, want %q", data, p.Login, err, want)
+		}
 	}
 }
 
@@ -655,13 +679,18 @@ func TestProxyClipboardAndFixedStatus(t *testing.T) {
 func TestDesktopSheets(t *testing.T) {
 	d, session, _ := fakeWindow(t)
 	d.click("设置")
-	if !d.HasText("未连接") || !d.HasText(manualMode) {
+	if !d.HasText("未连接") || !d.HasText(systemProxyMode) {
 		t.Fatal("missing home backdrop or mode value", d.Texts())
 	}
 	d.ClickAt(native.Point{X: 176, Y: titleHeight + 164})
 	d.Frame()
 	if d.page.Peek() != "网络模式" || session.State().Status != controller.Disconnected {
 		t.Fatal("sheet did not intercept switch click")
+	}
+	d.Key(0, native.KeyEscape)
+	d.Frame()
+	if d.page.Peek() != "设置" {
+		t.Fatal("escape skipped settings")
 	}
 	d.Key(0, native.KeyEscape)
 	d.Frame()

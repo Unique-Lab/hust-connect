@@ -29,7 +29,7 @@ func (ui *sessionWindow) editable() bool {
 
 func (w *sessionWindow) preferredNetworkMode() controller.Mode {
 	if w.prefs.Mode == "" {
-		return controller.ModeManual
+		return controller.ModeSystemProxy
 	}
 	return w.prefs.Mode
 }
@@ -55,7 +55,21 @@ func networkModeLabel(mode controller.Mode) string {
 	}
 }
 
-func (w *sessionWindow) closeSettings() { w.page.Set("") }
+func (w *sessionWindow) closeSettings() {
+	w.fromSettings = false
+	w.page.Set("")
+}
+
+func (w *sessionWindow) back() {
+	if w.fromSettings {
+		w.fromSettings = false
+		w.page.Set("设置")
+		return
+	}
+	w.closeSettings()
+}
+
+var sheetMotion = ui.Animate(&ui.Transition{Animation: ui.Animation{Duration: 210 * time.Millisecond}})
 
 type sheetColors struct {
 	paper, ink, dim, alert, top, bottom, low, rim, recess s.Color
@@ -83,7 +97,7 @@ func (c sheetColors) key(selected func() bool) s.Attr {
 	down := s.Of(s.Y(1), s.Background(c.recess),
 		s.Shadow(s.BoxShadow{Inset: true, Y: 2, Blur: 4, Color: c.low}, s.BoxShadow{Y: 1, Color: c.rim}))
 	return s.Of(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(11), s.Height(47), s.Padding(0, 15),
-		s.Radius(11), s.BorderWidth(1), s.BorderColor(c.low),
+		s.Disabled(s.Opacity(.56)), s.Radius(11), s.BorderWidth(1), s.BorderColor(c.low),
 		s.Dynamic(func() s.Attr {
 			if selected != nil && selected() {
 				return down
@@ -111,6 +125,7 @@ func (w *sessionWindow) sheet(page string, dark bool) {
 	height := 274
 	switch page {
 	case "网络模式":
+		height += 44
 		if !w.editable() {
 			height += 30
 		}
@@ -125,13 +140,14 @@ func (w *sessionWindow) sheet(page string, dark bool) {
 	}
 	ui.Overlay(func() {
 		ui.Column().Modal().Style(
-			at(0, 0, homeWidth, windowHeight), s.Background(s.Hex("#0c0d1059")),
+			at(0, 0, homeWidth, windowHeight), sheetMotion, s.Enter(s.Opacity(0)), s.Exit(s.Opacity(0)), s.Background(s.Hex("#0c0d1059")),
 			s.Font(bodyFamily), s.FontSize(14), s.TextColor(c.ink),
 		).Children(func() {
-			ui.Shortcut(0, ui.KeyEscape, w.closeSettings)
+			ui.Shortcut(0, ui.KeyEscape, w.back)
 			ui.Shortcut(ui.Cmd, ui.KeyQ, w.quit)
 			ui.Box().Style(s.Width(s.Fill), s.Grow(1)).OnClick(w.closeSettings)
 			ui.Column().Role(ui.RoleDialog).Label(title).Style(
+				sheetMotion, s.Enter(s.Y(float32(height))), s.Exit(s.Y(float32(height))),
 				s.Width(s.Fill), s.Height(height), s.Background(c.paper), s.Radius(21, 21, 0, 0),
 				s.Padding(21, 24, 26), s.Gap(12), s.When(page == "设置", s.Padding(14, 24, 15), s.Gap(9)),
 				s.Shadow(s.BoxShadow{Y: -8, Blur: 30, Color: s.Hex("#00000022")}, s.BoxShadow{Inset: true, Y: 1, Blur: 1, Color: c.rim}),
@@ -156,6 +172,9 @@ func (w *sessionWindow) sheet(page string, dark bool) {
 
 func (w *sessionWindow) sheetHeading(title string, c sheetColors) {
 	ui.Row().Style(s.Align(s.Center), s.Height(32)).Children(func() {
+		if w.fromSettings {
+			ui.ButtonBase().Label("返回设置").Style(c.key(nil), s.Height(32), s.Padding(0, 8), s.MarginRight(10)).OnClick(w.back).Children(func() { ui.Text("‹ 返回") })
+		}
 		ui.Text(title).Style(s.FontSize(17), titleFont)
 		ui.Spacer()
 		if title == "连接记录" {
@@ -229,11 +248,12 @@ func (w *sessionWindow) modes(state controller.Snapshot, c sheetColors) {
 	if locked {
 		ui.Text("断开后可更改模式。")
 	}
+	ui.Text("推荐系统代理，浏览器等应用可直接使用。\n手动代理需在应用内填写地址和端口。").Style(s.TextColor(c.dim), s.FontSize(13))
 	icons := map[controller.Mode]string{controller.ModeManual: "manual", controller.ModeSystemProxy: "system", controller.ModeTUN: "tun"}
 	for _, mode := range desktopModes() {
 		selected := mode == w.networkMode(state)
 		ui.ButtonBase().Label(networkModeLabel(mode)).Checked(selected).Disabled(locked).Style(
-			c.key(func() bool { return selected }), s.When(!selected && locked, s.Opacity(.58)),
+			c.key(func() bool { return selected }),
 		).OnClick(func() {
 			if !w.editable() {
 				return
@@ -241,7 +261,7 @@ func (w *sessionWindow) modes(state controller.Snapshot, c sheetColors) {
 			p := w.prefs
 			p.Mode = mode
 			if w.save(p) {
-				w.closeSettings()
+				w.back()
 				w.render()
 			}
 		}).Children(func() {
@@ -268,7 +288,7 @@ func (w *sessionWindow) settings(c sheetColors) {
 		method = "扫码"
 	}
 	link := func(icon, name, value string) {
-		ui.ButtonBase().Label(name).Style(c.key(nil)).OnClick(func() { w.page.Set(name) }).Children(func() {
+		ui.ButtonBase().Label(name).Style(c.key(nil)).OnClick(func() { w.fromSettings = true; w.page.Set(name) }).Children(func() {
 			ui.Icon(glyph(icon)).Style(s.Width(18), s.Height(18))
 			ui.Text(name)
 			ui.Spacer()
@@ -302,9 +322,7 @@ func (w *sessionWindow) settings(c sheetColors) {
 }
 
 func (c sheetColors) primary(name string, action func()) ui.Element {
-	return ui.ButtonBase().Label(name).Style(s.Height(44), centered, s.Radius(10),
-		s.Background(c.ink), s.TextColor(c.paper), s.Hover(s.Opacity(.88)), s.Disabled(s.Opacity(.5)),
-	).OnClick(action).Children(func() { ui.Text(name) })
+	return ui.ButtonBase().Label(name).Style(c.key(nil), s.Height(44), centered, titleFont).OnClick(action).Children(func() { ui.Text(name) })
 }
 
 func (w *sessionWindow) login(c sheetColors) {
@@ -327,7 +345,7 @@ func (w *sessionWindow) login(c sheetColors) {
 		p.Login = method.Peek()
 		p.Browser = strings.TrimSpace(path.Peek())
 		if w.save(p) {
-			w.closeSettings()
+			w.back()
 		}
 	}).Disabled(locked)
 }
@@ -368,10 +386,38 @@ func (w *sessionWindow) showLogs() {
 }
 
 func (w *sessionWindow) qrView() {
-	ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), centered, s.Gap(12)).Children(func() {
-		ui.Text("请使用企业微信扫码登录")
-		ui.Image(func() ui.ImageSource { return w.qr.Get() }).Style(s.Width(240), s.Height(240))
-		ui.Button("取消登录").OnClick(w.stop)
+	c := panelColors(w.dark.Peek())
+	retry := func(method string) {
+		if w.stopping || w.quitting {
+			return
+		}
+		start := func() { w.startWith(method) }
+		if w.editable() {
+			start()
+		} else {
+			w.stopThen(start)
+		}
+	}
+	cancel := func() {
+		w.qrExpired.Set(false)
+		if !w.editable() {
+			w.stop()
+		}
+	}
+	ui.Shortcut(0, ui.KeyEscape, cancel)
+	ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), centered, s.Gap(9)).Children(func() {
+		ui.Show(w.qrExpired.Get, func() {
+			ui.Text("二维码已失效，请重新获取").Style(titleFont)
+		}, func() {
+			ui.Text("请使用企业微信扫码登录").Style(titleFont)
+			ui.Image(func() ui.ImageSource { return w.qr.Get() }).Label("企业微信登录二维码").Style(s.Width(216), s.Height(216))
+			ui.Text("等待扫码或手机确认…").Style(s.TextColor(c.dim))
+		})
+		ui.Row().Style(s.Gap(10)).Children(func() {
+			c.primary("重新获取", func() { retry("qr") })
+			c.primary("用浏览器登录", func() { retry("browser") })
+		})
+		c.primary("取消登录", cancel)
 	})
 }
 
@@ -392,7 +438,8 @@ func (w *sessionWindow) showQR(ctx context.Context, qr image.Image) (func(), err
 	})
 	return func() {
 		w.dispatch(func() {
-			if w.qr.Peek() == bitmap {
+			if bitmap != nil && w.qr.Peek() == bitmap {
+				w.qrExpired.Set(ctx.Err() == context.DeadlineExceeded && !w.stopping && !w.quitting)
 				w.qr.Set(nil)
 			}
 		})

@@ -5,6 +5,7 @@
 package io.github.uniquelab.hustconnect;
 
 import android.Manifest;
+import android.animation.ObjectAnimator;
 import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.app.AlertDialog;
@@ -19,19 +20,19 @@ import android.content.ServiceConnection;
 import android.content.pm.PackageManager;
 import android.content.res.ColorStateList;
 import android.content.res.Configuration;
-import android.view.Window;
+import android.graphics.drawable.LayerDrawable;
 import android.net.VpnService;
 import android.os.Build;
 import android.os.Bundle;
-import android.os.Handler;
 import android.os.IBinder;
-import android.os.Looper;
 import android.os.SystemClock;
 import android.text.format.DateUtils;
 import android.provider.Settings;
 import android.view.Gravity;
+import android.view.HapticFeedbackConstants;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.Window;
 import android.widget.Button;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
@@ -51,7 +52,7 @@ import mobile.Mobile;
 public final class MainActivity extends Activity {
     private static final int REQUEST_VPN = 2;
 
-    private final Handler main = new Handler(Looper.getMainLooper());
+    private final Runnable refresh = this::render;
     private ConnectionService service;
     private boolean bound;
     private boolean visible;
@@ -65,6 +66,8 @@ public final class MainActivity extends Activity {
     private Button clearSession;
     private TextView sessionHint;
     private TextView status;
+    private LayerDrawable lamp;
+    private ObjectAnimator pulse;
     private TextView detail;
     private View power;
     private ImageView thumb;
@@ -78,6 +81,7 @@ public final class MainActivity extends Activity {
         @Override
         public void onServiceConnected(ComponentName name, IBinder binder) {
             service = ((ConnectionService.LocalBinder) binder).service();
+            if (visible) service.observe(refresh);
             render();
         }
 
@@ -105,21 +109,30 @@ public final class MainActivity extends Activity {
     protected void onCreate(Bundle state) {
         super.onCreate(state);
         requestingVPN = state != null && state.getBoolean("requestingVPN");
+        if (state != null) permissionMessage = state.getString("permissionMessage", "");
         root = new FrameLayout(this);
         root.setFitsSystemWindows(true);
         root.setBackgroundResource(R.drawable.shell);
 
         home = (ScrollView) getLayoutInflater().inflate(R.layout.connection_home, root, false);
         status = home.findViewById(R.id.connection_status);
+        lamp = (LayerDrawable) status.getCompoundDrawablesRelative()[0].mutate();
+        pulse = ObjectAnimator.ofInt(lamp, "alpha", 255, 126);
+        pulse.setDuration(1400);
+        pulse.setRepeatCount(ObjectAnimator.INFINITE);
+        pulse.setRepeatMode(ObjectAnimator.REVERSE);
         detail = home.findViewById(R.id.connection_detail);
         power = home.findViewById(R.id.power);
         thumb = home.findViewById(R.id.thumb);
         power.addOnLayoutChangeListener((v, l, t, r, b, oldL, oldT, oldR, oldB) -> {
-            if (r - l != oldR - oldL) {
+            if (r - l != oldR - oldL || b - t != oldB - oldT) {
                 positionThumb(false);
             }
         });
-        power.setOnClickListener(view -> toggleConnection());
+        power.setOnClickListener(view -> {
+            view.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
+            toggleConnection();
+        });
         detail.setOnClickListener(view -> {
             if (!issue.isEmpty()) {
                 new AlertDialog.Builder(this).setMessage(issue).setPositiveButton(R.string.close, null).show();
@@ -148,7 +161,15 @@ public final class MainActivity extends Activity {
     }
 
     private void positionThumb(boolean animate) {
-        float target = thumbPosition * power.getWidth() * (42f / 306f);
+        if (thumb.getWidth() == 0) return;
+        // Track end centers are (116, 46) and (202, 46) in the 306×92 artwork.
+        float scale = Math.min(power.getWidth() / 306f, power.getHeight() / 92f);
+        float target = (6 + thumbPosition * 43) * scale;
+        float thumbScale = 82 * scale / thumb.getWidth();
+        thumb.setScaleX(thumbScale);
+        thumb.setScaleY(thumbScale);
+        // The lower bevel puts the visible center 5 px below center in the 3x asset.
+        thumb.setTranslationY(-5f / 3f * scale);
         thumb.animate().cancel();
         if (animate && power.isLaidOut()) {
             thumb.animate().translationX(target).setDuration(180).start();
@@ -168,12 +189,15 @@ public final class MainActivity extends Activity {
         dialog.setTitle(title);
         TextView heading = dialog.findViewById(R.id.panel_title);
         heading.setText(title);
+        if (Build.VERSION.SDK_INT >= 28) heading.setAccessibilityHeading(true);
         dialog.findViewById(R.id.panel_close).setOnClickListener(v -> dialog.dismiss());
         Window window = dialog.getWindow();
         window.setBackgroundDrawableResource(R.drawable.sheet);
         window.setDimAmount(0.48f);
+        window.setGravity(Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+        window.setWindowAnimations(R.style.SheetMotion);
         int width = getResources().getDisplayMetrics().widthPixels;
-        window.setLayout(Math.min(width - dp(32), dp(420)), ViewGroup.LayoutParams.WRAP_CONTENT);
+        window.setLayout(Math.min(width, dp(460)), ViewGroup.LayoutParams.WRAP_CONTENT);
         dialog.setCanceledOnTouchOutside(true);
         return dialog;
     }
@@ -237,8 +261,8 @@ public final class MainActivity extends Activity {
                 recreate();
             }
         });
-        summaryRow(summary, R.drawable.ic_gateway, "网关", Mobile.gatewayHost());
-        summaryRow(summary, R.drawable.ic_session, "登录方式", "统一身份认证");
+        summaryRow(summary, R.drawable.ic_gateway, getString(R.string.gateway), Mobile.gatewayHost());
+        summaryRow(summary, R.drawable.ic_session, getString(R.string.login_method), getString(R.string.sign_in_heading));
         render();
     }
 
@@ -310,16 +334,16 @@ public final class MainActivity extends Activity {
         try {
             startActivity(intent);
         } catch (ActivityNotFoundException ignored) {
-            new AlertDialog.Builder(this).setMessage("此设备不支持该设置。")
-                    .setPositiveButton("确定", null).show();
+            new AlertDialog.Builder(this).setMessage(getString(R.string.unsupported_setting))
+                    .setPositiveButton(getString(android.R.string.ok), null).show();
         }
     }
 
     private void confirmClearSession() {
         new AlertDialog.Builder(this)
-                .setMessage("清除此设备保存的登录信息？")
-                .setNegativeButton("取消", null)
-                .setPositiveButton("清除", (dialog, button) -> {
+                .setMessage(getString(R.string.clear_confirm))
+                .setNegativeButton(getString(android.R.string.cancel), null)
+                .setPositiveButton(getString(R.string.clear), (dialog, button) -> {
                     if (service != null) {
                         service.forget();
                         closeDialogs();
@@ -346,13 +370,16 @@ public final class MainActivity extends Activity {
     protected void onStart() {
         super.onStart();
         visible = true;
-        main.post(refresh);
+        if (service != null) service.observe(refresh);
+        render();
     }
 
     @Override
     protected void onStop() {
         visible = false;
-        main.removeCallbacks(refresh);
+        pulse.cancel();
+        lamp.setAlpha(255);
+        if (service != null) service.removeObserver(refresh);
         // Keep the CAS page alive while the user scans its QR code in another app.
         super.onStop();
     }
@@ -400,16 +427,6 @@ public final class MainActivity extends Activity {
         }
     }
 
-    private final Runnable refresh = new Runnable() {
-        @Override
-        public void run() {
-            render();
-            if (visible) {
-                main.postDelayed(this, 500);
-            }
-        }
-    };
-
     private void toggleConnection() {
         if (service == null) {
             return;
@@ -417,7 +434,7 @@ public final class MainActivity extends Activity {
         if (service.wantsConnection()) {
             service.disconnect();
             render();
-        } else if (!requestingVPN && !service.busy() && service.view().status().equals("disconnected")) {
+        } else if (!requestingVPN && !service.busy() && service.view().status() == ConnectionPlan.State.DISCONNECTED) {
             permissionMessage = "";
             Intent consent = VpnService.prepare(this);
             if (consent == null) {
@@ -434,6 +451,7 @@ public final class MainActivity extends Activity {
     protected void onSaveInstanceState(Bundle state) {
         super.onSaveInstanceState(state);
         state.putBoolean("requestingVPN", requestingVPN);
+        state.putString("permissionMessage", permissionMessage);
         state.putBoolean("settings", settingsDialog != null);
     }
 
@@ -445,7 +463,7 @@ public final class MainActivity extends Activity {
             if (result == RESULT_OK) {
                 startVPN();
             } else {
-                permissionMessage = "未获得 VPN 权限。";
+                permissionMessage = getString(R.string.permission_denied);
                 render();
             }
         }
@@ -469,9 +487,9 @@ public final class MainActivity extends Activity {
     private void render() {
         Client client = service == null ? null : service.client();
         ConnectionService.View view = service == null ? null : service.view();
-        String state = view == null ? "" : view.status();
-        boolean connected = state.equals("connected");
-        boolean disconnected = state.equals("disconnected");
+        ConnectionPlan.State state = view == null ? ConnectionPlan.State.STARTING : view.status();
+        boolean connected = state == ConnectionPlan.State.CONNECTED;
+        boolean disconnected = state == ConnectionPlan.State.DISCONNECTED;
 
         LoginRequest request = view == null ? null : view.login();
         if (login != null && (request == null || request.attemptID() != login.attemptID())) {
@@ -485,20 +503,12 @@ public final class MainActivity extends Activity {
         }
         updateBackCallback();
 
-        String heading = switch (state) {
-            case "connected" -> "已连接";
-            case "connecting" -> "连接中…";
-            case "disconnecting" -> "断开中…";
-            case "disconnected" -> "未连接";
-            case "waiting-network" -> "等待网络…";
-            case "reconnecting" -> "重连中…";
-            default -> "启动中…";
-        };
+        String heading = getString(ConnectionService.label(state));
         if (!heading.contentEquals(status.getText())) {
             status.setText(heading);
         }
         String actionMessage = service == null ? "" : service.message();
-        boolean connectionError = actionMessage.isEmpty() && disconnected;
+        boolean connectionError = disconnected && (actionMessage.isEmpty() || !permissionMessage.isEmpty());
         if (connectionError) {
             actionMessage = permissionMessage.isEmpty() ? view.error() : permissionMessage;
         }
@@ -517,11 +527,11 @@ public final class MainActivity extends Activity {
 
         boolean wanted = service != null && service.wantsConnection();
         String action = switch (state) {
-            case "connected" -> "断开连接";
-            case "disconnecting" -> "断开中…";
-            default -> wanted ? "取消" : getString(R.string.connect);
+            case CONNECTED -> getString(R.string.disconnect);
+            case DISCONNECTING -> heading;
+            default -> wanted ? getString(android.R.string.cancel) : getString(R.string.connect);
         };
-        boolean enabled = service != null && !requestingVPN && !state.equals("disconnecting")
+        boolean enabled = service != null && !requestingVPN && state != ConnectionPlan.State.DISCONNECTING
                 && (wanted || (disconnected && !service.busy()));
         if (!action.contentEquals(power.getContentDescription())) {
             power.setContentDescription(action);
@@ -532,8 +542,18 @@ public final class MainActivity extends Activity {
             thumbPosition = position;
             positionThumb(true);
         }
-        int lamp = connected ? R.color.vpn_success : position == 0 ? R.color.vpn_accent : R.color.vpn_idle;
-        status.setCompoundDrawableTintList(ColorStateList.valueOf(getColor(lamp)));
+        int color = getColor(connectionError && !issue.isEmpty() ? R.color.vpn_error
+                : connected ? R.color.vpn_success : position == 0 ? R.color.vpn_accent : R.color.vpn_idle);
+        lamp.findDrawableByLayerId(R.id.glow).setTint(color);
+        lamp.findDrawableByLayerId(R.id.lens).setTint(color);
+        boolean breathing = visible && login == null && (state == ConnectionPlan.State.CONNECTING
+                || state == ConnectionPlan.State.RECONNECTING);
+        if (breathing && !pulse.isStarted()) {
+            pulse.start();
+        } else if (!breathing && pulse.isStarted()) {
+            pulse.cancel();
+            lamp.setAlpha(255);
+        }
         if (clearSession != null) {
             boolean canClear = service != null && disconnected && !service.busy();
             clearSession.setEnabled(canClear);

@@ -20,6 +20,12 @@
                 android:fontFamily="@font/connect_regular" android:textColor="@color/vpn_muted" />
         </LinearLayout>
         <ImageButton
+            android:id="@+id/login_refresh"
+            android:layout_width="48dp" android:layout_height="48dp"
+            android:layout_marginEnd="8dp"
+            android:background="@drawable/panel_key" android:src="@drawable/ic_refresh"
+            android:contentDescription="@string/sign_in_refresh" />
+        <ImageButton
             android:id="@+id/login_close"
             android:layout_width="48dp" android:layout_height="48dp"
             android:background="@drawable/panel_key" android:src="@drawable/ic_close"
