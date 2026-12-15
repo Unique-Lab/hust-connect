@@ -13,6 +13,8 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/Unique-Lab/hust-connect/internal/core/atrust"
 )
 
 func TestDialUsesOneDomainRuleAcrossAddresses(t *testing.T) {
@@ -20,7 +22,7 @@ func TestDialUsesOneDomainRuleAcrossAddresses(t *testing.T) {
 	rules := DomainResources{"a.example": {
 		{policyRule: policyRule{Protocol: "tcp", PortMin: 80, PortMax: 80, AppID: "http"}, Addresses: ips[:1]},
 		{policyRule: policyRule{Protocol: "tcp", PortMin: 443, PortMax: 443, AppID: "l3", EnableTCPPrefL3: true}},
-		{policyRule: policyRule{Protocol: "tcp", PortMin: 443, PortMax: 443, AppID: "https", NodeGroupID: "chosen"}, Addresses: ips},
+		{policyRule: policyRule{Protocol: "tcp", PortMin: 443, PortMax: 443, AppID: "https", NodeGroupID: "chosen"}, AddrPretend: true, Addresses: ips},
 	}}
 	stack := &capturingStack{failFirst: true}
 	dialer := newRouter(stack, nil, rules, nil)
@@ -28,7 +30,8 @@ func TestDialUsesOneDomainRuleAcrossAddresses(t *testing.T) {
 	if _, err := dialer.dialContext(context.Background(), "tcp", "A.EXAMPLE.:443"); err != nil {
 		t.Fatal(err)
 	}
-	if len(stack.routes) != 2 || stack.routes[0] != stack.routes[1] || stack.routes[0].AppID != "https" || stack.routes[0].Host != "a.example" ||
+	want := atrust.TCPRoute{AppID: "https", NodeGroupID: "chosen", Host: "a.example", AddrPretend: true}
+	if len(stack.routes) != 2 || stack.routes[0] != want || stack.routes[1] != want ||
 		stack.ips[0] != ips[0] || stack.ips[1] != ips[1] {
 		t.Fatalf("VPN dials %v, routes %+v", stack.ips, stack.routes)
 	}
@@ -59,7 +62,7 @@ func TestMatchedVPNDomainCannotDialDirect(t *testing.T) {
 }
 
 type capturingStack struct {
-	routes        []Route
+	routes        []atrust.TCPRoute
 	ips           []netip.Addr
 	lastTransport routeKind
 	failFirst     bool
@@ -111,7 +114,17 @@ func TestRouteDispatch(t *testing.T) {
 	}
 	const host = "service.example"
 	index := buildIPIndex(ipRules)
-	domains := DomainResources{host: exact, ".example": suffix, "other.internal": exact}
+	domains := DomainResources{
+		host: exact, ".example": suffix, "other.internal": exact,
+		"fallback.internal": {{policyRule: policyRule{AppID: "fallback-domain", Protocol: "tcp", PortMin: 80, PortMax: 80}, Addresses: []netip.Addr{netip.MustParseAddr("198.51.100.4")}}},
+		"ordered.internal": {
+			{policyRule: policyRule{AppID: "ordered-first", Protocol: "tcp", PortMin: 443, PortMax: 443}, Addresses: []netip.Addr{ip}},
+			{policyRule: policyRule{AppID: "ordered-second", Protocol: "tcp", PortMin: 443, PortMax: 443}, Addresses: []netip.Addr{ip}},
+		},
+	}
+	resolver := &net.Resolver{PreferGo: true, Dial: func(context.Context, string, string) (net.Conn, error) {
+		return testDNSAnswers(ip), nil
+	}}
 	cases := []struct {
 		name, host, network string
 		port                int
@@ -128,6 +141,8 @@ func TestRouteDispatch(t *testing.T) {
 		{"domain TCP L3 only", "other.internal", "tcp", 443, routeL3, "exact-l3"},
 		{"domain UDP keeps specificity", host, "udp4", 443, routeL3, "exact-l3"},
 		{"domain IPv6 rejected", host, "tcp", 9443, routeReject, ""},
+		{"unmatched domain falls back to IP", "fallback.internal", "tcp", 443, routeTCP, "non-l3-first"},
+		{"same-host rules keep gateway order", "ordered.internal", "tcp", 443, routeTCP, "ordered-first"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -135,7 +150,7 @@ func TestRouteDispatch(t *testing.T) {
 			router := newRouterWithUnderlay(stack, nil, domains, index, func(context.Context, string, string) (net.Conn, error) {
 				stack.lastTransport = routeDirect
 				return nil, nil
-			}, nil)
+			}, resolver)
 			defer router.Close()
 			address := net.JoinHostPort(tc.host, strconv.Itoa(tc.port))
 			_, err := router.dialContext(context.Background(), tc.network, address)

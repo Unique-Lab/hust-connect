@@ -119,7 +119,7 @@ func TestDNSBlockedPublicQueries(t *testing.T) {
 			started := make(chan struct{}, maxDNSPerConn)
 			go func() {
 				defer close(done)
-				dns.serveFallback(ctx, network, server, func(ctx context.Context) (net.Conn, error) {
+				dns.serveConn(ctx, network, server, func(ctx context.Context) (net.Conn, error) {
 					started <- struct{}{}
 					<-ctx.Done()
 					return nil, ctx.Err()
@@ -170,6 +170,67 @@ func TestDNSBlockedPublicQueries(t *testing.T) {
 			}
 			if len(dns.slots)+len(dns.tcpSlots) != 0 {
 				t.Fatalf("leaked %d slots", len(dns.slots)+len(dns.tcpSlots))
+			}
+		})
+	}
+}
+
+func TestDNSServeConnTCPHalfClose(t *testing.T) {
+	const campus = "campus.example"
+	unexpectedDial := func(context.Context) (net.Conn, error) {
+		t.Error("campus lookup forwarded")
+		return nil, errors.New("unexpected upstream dial")
+	}
+	for name, forward := range map[string]forwardDNS{"local": nil, "fallback": unexpectedDial} {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			dns := newTUNDNS(netip.Prefix{}, func(context.Context, string) ([]netip.Addr, bool, error) {
+				return []netip.Addr{netip.MustParseAddr("192.0.2.1")}, false, nil
+			})
+			dns.isCampusHost = func(host string) bool { return host == campus }
+			ln, err := net.Listen("tcp4", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer ln.Close()
+			client, err := net.DialTimeout("tcp4", ln.Addr().String(), time.Second)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer client.Close()
+			server, err := ln.Accept()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer server.Close()
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				dns.serveConn(ctx, "tcp", server, forward)
+			}()
+			_ = client.SetDeadline(time.Now().Add(2 * time.Second))
+			if err := writeDNS(client, pressureQuery(t, campus+"."), false); err != nil {
+				t.Fatal(err)
+			}
+			if err := client.(*net.TCPConn).CloseWrite(); err != nil {
+				t.Fatal(err)
+			}
+			packet, err := readDNS(client, make([]byte, 512), false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var reply dnsmessage.Message
+			if err := reply.Unpack(packet); err != nil || reply.RCode != dnsmessage.RCodeSuccess || len(reply.Answers) != 1 {
+				t.Fatalf("response %+v, error %v", reply, err)
+			}
+			select {
+			case <-done:
+			case <-ctx.Done():
+				t.Fatal("serveConn did not drain after half-close")
+			}
+			if len(dns.slots)+len(dns.tcpSlots) != 0 {
+				t.Fatal("leaked DNS slots")
 			}
 		})
 	}

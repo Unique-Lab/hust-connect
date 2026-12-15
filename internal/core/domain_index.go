@@ -5,10 +5,7 @@
 
 package core
 
-import (
-	"slices"
-	"strings"
-)
+import "iter"
 
 type DomainIndex struct {
 	bySuffix map[string][]*DomainResource
@@ -25,24 +22,18 @@ func newDomainIndex(resources DomainResources) DomainIndex {
 	return index
 }
 
-// Match returns rules from longest to shortest matching suffix. Keys with a
+// Match yields rules from longest to shortest matching suffix. Keys with a
 // leading dot are wildcard suffixes and keep their position before plain keys.
-func (i DomainIndex) Match(host string) []*DomainResource {
-	var rules []*DomainResource
-	for pos := max(0, len(host)-i.maxWidth); pos < len(host); pos++ {
-		if pos == 0 || host[pos] == '.' || host[pos-1] == '.' {
-			matched := i.bySuffix[host[pos:]]
-			if len(rules) == 0 {
-				// Borrow the first match without exposing spare capacity to append.
-				rules = slices.Clip(matched)
-			} else {
-				rules = append(rules, matched...)
+func (i DomainIndex) Match(host string) iter.Seq[*DomainResource] {
+	return func(yield func(*DomainResource) bool) {
+		for pos := max(0, len(host)-i.maxWidth); pos < len(host); pos++ {
+			if pos == 0 || host[pos] == '.' || host[pos-1] == '.' {
+				for _, rule := range i.bySuffix[host[pos:]] {
+					if !yield(rule) {
+						return
+					}
+				}
 			}
 		}
 	}
-	return rules
-}
-
-func NormalizeHostname(host string) string {
-	return strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
 }

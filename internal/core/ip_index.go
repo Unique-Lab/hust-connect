@@ -20,8 +20,8 @@ type indexedResource struct {
 	order  int
 }
 
-// IPIndex is a balanced interval tree stored in address order. Each
-// subslice's midpoint holds the maximum end address in that subtree.
+// IPIndex uses one-based Fenwick blocks over start-sorted intervals.
+// Entry j-1 holds the maximum end in [j-lowbit(j), j).
 type IPIndex []indexedResource
 
 // TUNPrefixes covers the destinations of TCP and UDP resources. Port and
@@ -67,45 +67,38 @@ func (i IPIndex) TUNPrefixes() []netip.Prefix {
 func buildIPIndex(indexed IPIndex) IPIndex {
 	for j := range indexed {
 		indexed[j].order = j
+		indexed[j].maxEnd = indexed[j].end
 	}
 	sort.SliceStable(indexed, func(i, j int) bool { return indexed[i].start < indexed[j].start })
-	indexed.build()
+	for j := 1; j <= len(indexed); j++ {
+		if parent := j + (j & -j); parent <= len(indexed) {
+			indexed[parent-1].maxEnd = max(indexed[parent-1].maxEnd, indexed[j-1].maxEnd)
+		}
+	}
 	return indexed
 }
 
-func (i IPIndex) build() uint32 {
-	if len(i) == 0 {
-		return 0
-	}
-	mid := len(i) / 2
-	i[mid].maxEnd = max(i[mid].end, i[:mid].build(), i[mid+1:].build())
-	return i[mid].maxEnd
-}
-
 func (i IPIndex) match(destination netip.Addr, s selector) (policyRule, bool) {
-	if destination.Is4() {
-		i.search(binary.BigEndian.Uint32(destination.AsSlice()), &s)
+	if !destination.Is4() {
+		return policyRule{}, false
+	}
+	ip := binary.BigEndian.Uint32(destination.AsSlice())
+	j := sort.Search(len(i), func(k int) bool { return i[k].start > ip })
+	for j > 0 {
+		r := &i[j-1]
+		if r.maxEnd < ip {
+			j &= j - 1 // Skip the entire block.
+			continue
+		}
+		if r.end >= ip {
+			s.consider(&r.policyRule, r.order, r.order, uint64(r.end)-uint64(r.start)+1)
+		}
+		j--
 	}
 	if s.best == nil {
 		return policyRule{}, false
 	}
 	return *s.best, true
-}
-
-func (i IPIndex) search(ip uint32, s *selector) {
-	if len(i) == 0 || i[0].start > ip {
-		return
-	}
-	mid := len(i) / 2
-	r := &i[mid]
-	if r.maxEnd < ip {
-		return
-	}
-	i[:mid].search(ip, s)
-	if r.start <= ip && ip <= r.end {
-		s.consider(&r.policyRule, r.order, r.order, uint64(r.end)-uint64(r.start)+1)
-	}
-	i[mid+1:].search(ip, s)
 }
 
 // MatchTunnel preserves gateway order among rules for the same tunnel type.

@@ -11,7 +11,13 @@ func TestNormalizePolicyDomainPreservesWildcardBoundary(t *testing.T) {
 	if got := normalizePolicyDomain("*.example.com"); got != ".example.com" {
 		t.Fatalf("wildcard domain = %q", got)
 	}
+	if got := normalizePolicyDomain("  *.Example.COM.  "); got != ".example.com" {
+		t.Fatalf("normalized wildcard domain = %q", got)
+	}
 	if got := normalizePolicyDomain("api.*.example.com"); got != "" {
 		t.Fatalf("unsupported wildcard domain = %q, want empty", got)
+	}
+	if got := normalizePolicyDomain("example.com.."); got != "" {
+		t.Fatalf("multiple trailing dots = %q, want empty", got)
 	}
 }

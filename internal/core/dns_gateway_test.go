@@ -12,16 +12,19 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/Unique-Lab/hust-connect/internal/core/atrust"
+	"github.com/Unique-Lab/hust-connect/internal/tun"
 )
 
 type dnsTestStack struct {
 	mu          sync.Mutex
-	routes      []Route
+	routes      []atrust.TCPRoute
 	noRecords   bool
 	unreachable string
 }
 
-func (s *dnsTestStack) dial(ctx context.Context, ip netip.Addr, port int, route Route) (net.Conn, error) {
+func (s *dnsTestStack) dial(ctx context.Context, ip netip.Addr, port int, route atrust.TCPRoute) (net.Conn, error) {
 	s.mu.Lock()
 	s.routes = append(s.routes, route)
 	s.mu.Unlock()
@@ -103,9 +106,9 @@ func TestSplitDNSSelection(t *testing.T) {
 			}))
 			defer router.Close()
 			router.system = &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, _, _ string) (net.Conn, error) {
-				return system.dial(ctx, netip.MustParseAddr("192.0.2.1"), 53, Route{policyRule: policyRule{AppID: "192.0.2.1"}})
+				return system.dial(ctx, netip.MustParseAddr("192.0.2.1"), 53, atrust.TCPRoute{AppID: "192.0.2.1"})
 			}}
-			ips, route, err := router.resolve(context.Background(), NormalizeHostname(tc.host), "tcp", 80)
+			ips, route, err := router.resolve(context.Background(), tun.NormalizeHostname(tc.host), "tcp", 80)
 			if err != nil || len(ips) == 0 || ips[0] != netip.MustParseAddr(tc.wantIP) ||
 				(tc.app == "" && route != nil) || (tc.app != "" && (route == nil || route.AppID != tc.app)) {
 				t.Fatalf("result = %v, %+v, %v", ips, route, err)
@@ -140,7 +143,7 @@ func TestCampusDNSFailoverToAuthorizedTCP(t *testing.T) {
 	stack.mu.Lock()
 	defer stack.mu.Unlock()
 	if len(stack.routes) < 2 || stack.routes[0].AppID != "202.114.0.131" ||
-		!slices.ContainsFunc(stack.routes[1:], func(route Route) bool { return route.AppID == "202.114.0.242" }) {
+		!slices.ContainsFunc(stack.routes[1:], func(route atrust.TCPRoute) bool { return route.AppID == "202.114.0.242" }) {
 		t.Fatalf("DNS dials = %+v", stack.routes)
 	}
 }
@@ -164,6 +167,23 @@ func TestCampusDNSFailureDoesNotFallBack(t *testing.T) {
 				t.Fatalf("result = %v, %+v, %v", ips, route, err)
 			}
 		})
+	}
+}
+
+func TestLookupTUNHostRejectsMultipleTrailingDots(t *testing.T) {
+	stack, system := &dnsTestStack{}, &dnsTestStack{}
+	router := newRouter(stack, nil, nil, buildIPIndex(nil))
+	defer router.Close()
+	router.system = &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return system.dial(ctx, netip.MustParseAddr("192.0.2.1"), 53, atrust.TCPRoute{AppID: "192.0.2.1"})
+	}}
+	if ips, _, err := router.LookupTUNHost(context.Background(), "example.com.."); err == nil || len(ips) != 0 {
+		t.Fatalf("result = %v, %v; want error", ips, err)
+	}
+	system.mu.Lock()
+	defer system.mu.Unlock()
+	if len(system.routes) != 0 {
+		t.Fatalf("system DNS used = %+v", system.routes)
 	}
 }
 

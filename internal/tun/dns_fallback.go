@@ -10,7 +10,6 @@ import (
 	"encoding/binary"
 	"io"
 	"net"
-	"strings"
 	"sync"
 	"time"
 
@@ -115,12 +114,20 @@ func (dns *tunDNS) admit(active *int, campus, udp bool) bool {
 	return true
 }
 
-func (dns *tunDNS) serveFallback(ctx context.Context, network string, conn net.Conn, forward forwardDNS) {
+// A nil forward serves the TUN's own DNS socket; fallback resolvers pass
+// their upstream dialer and keep nonblocking admission with campus reserves.
+func (dns *tunDNS) serveConn(ctx context.Context, network string, conn net.Conn, forward forwardDNS) {
 	const idle = 30 * time.Second
 	ctx, cancel := context.WithCancel(ctx)
 	var workers sync.WaitGroup
 	var writes sync.Mutex
 	var active int
+	var pending chan struct{}
+	if forward == nil {
+		// Leave at least half of the shared query budget for other clients
+		// when a single TCP peer pipelines requests without reading replies.
+		pending = make(chan struct{}, dnsPerConnection)
+	}
 	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	defer func() {
 		cancel()
@@ -149,12 +156,16 @@ func (dns *tunDNS) serveFallback(ctx context.Context, network string, conn net.C
 		packet, err := readDNS(conn, buf, udp)
 		if err != nil {
 			if !udp && err == io.EOF {
-				// TCP peers may finish sending before reading their replies.
+				// TCP peers may half-close before reading pending replies.
 				workers.Wait()
 			}
 			return
 		}
-		reply := dnsReply(packet)
+		if forward == nil {
+			dns.start(ctx, &workers, packet, pending, send)
+			continue
+		}
+		reply, host := dnsReply(packet)
 		if reply == nil {
 			if !udp {
 				return
@@ -165,7 +176,6 @@ func (dns *tunDNS) serveFallback(ctx context.Context, network string, conn net.C
 			send(packDNS(reply, udp))
 			continue
 		}
-		host := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(reply.Questions[0].Name.String())), ".")
 		campus := dns.isCampusHost(host)
 		if !dns.admit(&active, campus, udp) {
 			reply.RCode = dnsmessage.RCodeServerFailure
@@ -188,7 +198,7 @@ func (dns *tunDNS) serveFallback(ctx context.Context, network string, conn net.C
 				dns.mu.Unlock()
 			}()
 			if campus {
-				send(dns.answer(ctx, reply, udp))
+				send(dns.answer(ctx, reply, host, udp))
 				return
 			}
 			data := exchangeDNS(ctx, forward, wire, udp)

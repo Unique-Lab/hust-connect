@@ -104,7 +104,7 @@ func TestDNSPressureBlockedTCP(t *testing.T) {
 	for range 2 {
 		client, server := net.Pipe()
 		defer client.Close()
-		workers.Go(func() { dns.serveTCP(ctx, server) })
+		workers.Go(func() { dns.serveConn(ctx, "tcp", server, nil) })
 		frame := append(binary.BigEndian.AppendUint16(nil, uint16(len(query))), query...)
 		// The peer pipelines requests but never reads responses.
 		if err := client.SetWriteDeadline(time.Now().Add(200 * time.Millisecond)); err != nil {
