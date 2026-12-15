@@ -7,14 +7,14 @@ package tun
 import (
 	"context"
 	"encoding/binary"
-	"errors"
 	"net"
 	"net/netip"
-	"strings"
 	"sync"
 	"time"
 
 	"golang.org/x/net/dns/dnsmessage"
+
+	"github.com/Unique-Lab/hust-connect/internal/dnsutil"
 )
 
 const (
@@ -106,18 +106,9 @@ func dnsReply(packet []byte) (*dnsmessage.Message, string) {
 		reply.RCode = dnsmessage.RCodeNotImplemented
 	default:
 		reply.Questions = query.Questions
-		host = NormalizeHostname(query.Questions[0].Name.String())
+		host = dnsutil.NormalizeHostname(query.Questions[0].Name.String())
 	}
 	return reply, host
-}
-
-// A trailing dot marks an absolute name; two or more are malformed.
-func NormalizeHostname(host string) string {
-	host = strings.TrimSpace(host)
-	if strings.HasSuffix(host, "..") {
-		return ""
-	}
-	return strings.TrimSuffix(strings.ToLower(host), ".")
 }
 
 func (dns *tunDNS) answer(ctx context.Context, reply *dnsmessage.Message, host string, udp bool) []byte {
@@ -162,43 +153,6 @@ func packDNS(reply *dnsmessage.Message, udp bool) []byte {
 	return data
 }
 
-// DNSNegative preserves the wire result lost by net.DNSError.IsNotFound.
-type DNSNegative struct {
-	Code dnsmessage.RCode
-	Err  error
-}
-
-func (e *DNSNegative) Error() string { return e.Err.Error() }
-func (e *DNSNegative) Unwrap() error { return e.Err }
-
-// Only return a negative answer when every attempted transport and server
-// agrees. A timeout, authorization failure or conflicting reply is inconclusive.
-func lookupRCode(err error) dnsmessage.RCode {
-	if joined, ok := err.(interface{ Unwrap() []error }); ok {
-		errs := joined.Unwrap()
-		if len(errs) == 0 {
-			return dnsmessage.RCodeServerFailure
-		}
-		code := lookupRCode(errs[0])
-		for _, child := range errs[1:] {
-			if lookupRCode(child) != code {
-				return dnsmessage.RCodeServerFailure
-			}
-		}
-		return code
-	}
-	if negative, ok := err.(*DNSNegative); ok {
-		return negative.Code
-	}
-	if dnsErr, ok := err.(*net.DNSError); ok && dnsErr.IsNotFound && !dnsErr.IsTimeout && !dnsErr.IsTemporary {
-		return dnsmessage.RCodeNameError
-	}
-	if cause := errors.Unwrap(err); cause != nil {
-		return lookupRCode(cause)
-	}
-	return dnsmessage.RCodeServerFailure
-}
-
 func (dns *tunDNS) answerA(ctx context.Context, reply *dnsmessage.Message, question dnsmessage.Question, host string) {
 	// The resolver coalesces lookups, but each waiter holds a DNS slot.
 	// Bound duplicates across both transports without caching failures.
@@ -222,7 +176,7 @@ func (dns *tunDNS) answerA(ctx context.Context, reply *dnsmessage.Message, quest
 	defer cancel()
 	ips, domainResource, err := dns.lookup(queryCtx, host)
 	if err != nil {
-		reply.RCode = lookupRCode(err)
+		reply.RCode = dnsutil.LookupRCode(err)
 		return
 	}
 
@@ -297,11 +251,4 @@ func (dns *tunDNS) serveUDP(ctx context.Context, conn net.PacketConn) {
 			}
 		})
 	}
-}
-
-// IsNegativeAnswer reports a conclusive NXDOMAIN or NODATA response across
-// every attempted server and transport.
-func IsNegativeAnswer(err error) bool {
-	code := lookupRCode(err)
-	return code == dnsmessage.RCodeNameError || code == dnsmessage.RCodeSuccess
 }

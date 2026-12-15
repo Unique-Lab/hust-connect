@@ -18,7 +18,7 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/Unique-Lab/hust-connect/internal/core/authchallenge"
+	"github.com/Unique-Lab/hust-connect/internal/authchallenge"
 	"github.com/Unique-Lab/hust-connect/internal/hustauth/caslogin"
 	"github.com/boombuler/barcode/qr"
 )

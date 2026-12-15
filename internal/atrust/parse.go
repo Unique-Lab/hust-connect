@@ -10,7 +10,7 @@ import (
 	"strings"
 	"sync/atomic"
 
-	"github.com/Unique-Lab/hust-connect/internal/core/log"
+	"github.com/Unique-Lab/hust-connect/internal/log"
 )
 
 type ClientResource struct {

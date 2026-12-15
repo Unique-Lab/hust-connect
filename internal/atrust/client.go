@@ -22,9 +22,9 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/Unique-Lab/hust-connect/internal/core/atrust/auth"
-	"github.com/Unique-Lab/hust-connect/internal/core/authchallenge"
-	"github.com/Unique-Lab/hust-connect/internal/core/log"
+	"github.com/Unique-Lab/hust-connect/internal/atrust/auth"
+	"github.com/Unique-Lab/hust-connect/internal/authchallenge"
+	"github.com/Unique-Lab/hust-connect/internal/log"
 )
 
 type ControlOptions struct {

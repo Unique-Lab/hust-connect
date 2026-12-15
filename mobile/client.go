@@ -13,10 +13,10 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Unique-Lab/hust-connect/internal/atrust"
+	"github.com/Unique-Lab/hust-connect/internal/atrust/auth"
 	"github.com/Unique-Lab/hust-connect/internal/controller"
-	"github.com/Unique-Lab/hust-connect/internal/core/atrust"
-	"github.com/Unique-Lab/hust-connect/internal/core/atrust/auth"
-	"github.com/Unique-Lab/hust-connect/internal/core/log"
+	"github.com/Unique-Lab/hust-connect/internal/log"
 )
 
 // FormatLog formats a local Android event without enabling private core logs.

@@ -17,7 +17,7 @@ import (
 	"net/url"
 	"strings"
 
-	"github.com/Unique-Lab/hust-connect/internal/core/log"
+	"github.com/Unique-Lab/hust-connect/internal/log"
 )
 
 func (s *Session) ServerVersionInfo() ([]byte, error) {

@@ -19,8 +19,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/Unique-Lab/hust-connect/internal/core/atrust/auth"
-	"github.com/Unique-Lab/hust-connect/internal/core/log"
+	"github.com/Unique-Lab/hust-connect/internal/atrust/auth"
+	"github.com/Unique-Lab/hust-connect/internal/log"
 )
 
 type tcpTunnelConn struct {

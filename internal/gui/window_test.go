@@ -15,9 +15,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Unique-Lab/hust-connect/internal/atrust"
 	"github.com/Unique-Lab/hust-connect/internal/controller"
 	"github.com/Unique-Lab/hust-connect/internal/core"
-	"github.com/Unique-Lab/hust-connect/internal/core/atrust"
 	"github.com/Unique-Lab/hust-connect/internal/hustauth"
 	"github.com/Unique-Lab/hust-connect/internal/platform"
 	"github.com/Unique-Lab/hust-connect/internal/systemproxy"

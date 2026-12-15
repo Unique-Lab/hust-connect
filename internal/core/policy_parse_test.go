@@ -13,8 +13,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Unique-Lab/hust-connect/internal/core/atrust"
-	"github.com/Unique-Lab/hust-connect/internal/core/log"
+	"github.com/Unique-Lab/hust-connect/internal/atrust"
+	"github.com/Unique-Lab/hust-connect/internal/log"
 )
 
 func TestParseResourceTracesRedactedPolicyProvenance(t *testing.T) {

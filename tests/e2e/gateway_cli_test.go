@@ -21,7 +21,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Unique-Lab/hust-connect/internal/core/atrust/auth"
+	"github.com/Unique-Lab/hust-connect/internal/atrust/auth"
 )
 
 func browserLab(t *testing.T) *lab {

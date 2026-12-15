@@ -14,9 +14,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Unique-Lab/hust-connect/internal/core/atrust"
-	"github.com/Unique-Lab/hust-connect/internal/core/log"
-	"github.com/Unique-Lab/hust-connect/internal/tun"
+	"github.com/Unique-Lab/hust-connect/internal/atrust"
+	"github.com/Unique-Lab/hust-connect/internal/dnsutil"
+	"github.com/Unique-Lab/hust-connect/internal/log"
 )
 
 type vpnDialer interface {
@@ -36,7 +36,7 @@ func (d *Router) dialContext(ctx context.Context, network, address string) (net.
 	if err == nil {
 		host = ""
 	} else {
-		host = tun.NormalizeHostname(host)
+		host = dnsutil.NormalizeHostname(host)
 		if host == "" {
 			return nil, errors.New("empty destination host")
 		}

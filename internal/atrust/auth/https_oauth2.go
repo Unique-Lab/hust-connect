@@ -9,8 +9,8 @@ import (
 	"fmt"
 	"net/http"
 
-	"github.com/Unique-Lab/hust-connect/internal/core/authchallenge"
-	"github.com/Unique-Lab/hust-connect/internal/core/log"
+	"github.com/Unique-Lab/hust-connect/internal/authchallenge"
+	"github.com/Unique-Lab/hust-connect/internal/log"
 )
 
 const httpsOauth2Path = "/passport/v1/auth/httpsOauth2"

@@ -14,8 +14,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/Unique-Lab/hust-connect/internal/core/log"
-	"github.com/Unique-Lab/hust-connect/internal/core/netstack"
+	"github.com/Unique-Lab/hust-connect/internal/log"
+	"github.com/Unique-Lab/hust-connect/internal/netstack"
 )
 
 type PacketDevice = netstack.PacketDevice

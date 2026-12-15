@@ -13,9 +13,9 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/Unique-Lab/hust-connect/internal/core/atrust"
-	"github.com/Unique-Lab/hust-connect/internal/core/log"
-	"github.com/Unique-Lab/hust-connect/internal/tun"
+	"github.com/Unique-Lab/hust-connect/internal/atrust"
+	"github.com/Unique-Lab/hust-connect/internal/dnsutil"
+	"github.com/Unique-Lab/hust-connect/internal/log"
 )
 
 // policySnapshot is built before the connection is published. The router and
@@ -263,7 +263,7 @@ func classifyResourceHost(host string) (start, end uint32, kind, reason string) 
 }
 
 func normalizePolicyDomain(domain string) string {
-	domain = tun.NormalizeHostname(domain)
+	domain = dnsutil.NormalizeHostname(domain)
 	if strings.HasPrefix(domain, "*.") {
 		domain = domain[1:]
 	}

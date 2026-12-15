@@ -14,7 +14,7 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/Unique-Lab/hust-connect/internal/core/atrust/auth"
+	"github.com/Unique-Lab/hust-connect/internal/atrust/auth"
 )
 
 // Both transports write a complete frame in one TLS write. Only the

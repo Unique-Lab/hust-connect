@@ -16,7 +16,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/Unique-Lab/hust-connect/internal/core/netstack"
+	"github.com/Unique-Lab/hust-connect/internal/netstack"
 )
 
 func TestPersistentDomainReservations(t *testing.T) {

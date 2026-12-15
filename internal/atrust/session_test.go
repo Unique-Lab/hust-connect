@@ -18,7 +18,7 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/Unique-Lab/hust-connect/internal/core/atrust/auth"
+	"github.com/Unique-Lab/hust-connect/internal/atrust/auth"
 )
 
 func TestSessionRefreshPublishesAndPersists(t *testing.T) {

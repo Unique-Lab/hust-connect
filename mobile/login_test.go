@@ -16,8 +16,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Unique-Lab/hust-connect/internal/authchallenge"
 	"github.com/Unique-Lab/hust-connect/internal/controller"
-	"github.com/Unique-Lab/hust-connect/internal/core/authchallenge"
 )
 
 func TestLoginHandoffRedeemsOnlyOnce(t *testing.T) {

@@ -10,7 +10,7 @@ import (
 	"fmt"
 	"os"
 
-	"github.com/Unique-Lab/hust-connect/internal/core/log"
+	"github.com/Unique-Lab/hust-connect/internal/log"
 	"github.com/Unique-Lab/hust-connect/internal/platform"
 )
 

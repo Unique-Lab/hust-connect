@@ -14,8 +14,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/Unique-Lab/hust-connect/internal/core/atrust"
-	"github.com/Unique-Lab/hust-connect/internal/tun"
+	"github.com/Unique-Lab/hust-connect/internal/atrust"
+	"github.com/Unique-Lab/hust-connect/internal/dnsutil"
 	"golang.org/x/net/dns/dnsmessage"
 )
 
@@ -133,7 +133,7 @@ func gatewayLookup(dial func(context.Context, string) (net.Conn, error)) lookupI
 			if rc != dnsmessage.RCodeNameError && rc != dnsmessage.RCodeSuccess {
 				rc = dnsmessage.RCodeServerFailure
 			}
-			err = &tun.DNSNegative{Code: rc, Err: err}
+			err = &dnsutil.DNSNegative{Code: rc, Err: err}
 		}
 		return ips, err
 	}

@@ -30,7 +30,7 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
 
-	"github.com/Unique-Lab/hust-connect/internal/core/atrust/auth"
+	"github.com/Unique-Lab/hust-connect/internal/atrust/auth"
 )
 
 func (m *conntrackMgr) getOrCreate(epoch uint64, key packetMeta, appID string) *conntrack {

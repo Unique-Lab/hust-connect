@@ -11,7 +11,7 @@ import (
 	"net/netip"
 	"strings"
 
-	"github.com/Unique-Lab/hust-connect/internal/core/netstack"
+	"github.com/Unique-Lab/hust-connect/internal/netstack"
 	"github.com/Unique-Lab/hust-connect/internal/tun"
 )
 

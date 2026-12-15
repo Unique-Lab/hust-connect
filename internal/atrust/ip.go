@@ -17,8 +17,8 @@ import (
 	"slices"
 	"time"
 
-	"github.com/Unique-Lab/hust-connect/internal/core/atrust/auth"
-	"github.com/Unique-Lab/hust-connect/internal/core/log"
+	"github.com/Unique-Lab/hust-connect/internal/atrust/auth"
+	"github.com/Unique-Lab/hust-connect/internal/log"
 )
 
 func readL3SessionReply(reader io.Reader, ipv4Only bool) (net.IP, error) {

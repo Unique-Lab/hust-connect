@@ -13,7 +13,7 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/Unique-Lab/hust-connect/internal/core/authchallenge"
+	"github.com/Unique-Lab/hust-connect/internal/authchallenge"
 )
 
 func TestInteractiveOAuthUsesExternalLoginChallenge(t *testing.T) {
