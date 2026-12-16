@@ -24,6 +24,7 @@ import (
 )
 
 type Options struct {
+	IssuerCachePath  string
 	OnStage          func(atrust.SetupStage) error
 	Gateway          string
 	RootCAs          *x509.CertPool
@@ -103,6 +104,7 @@ func startControl(ctx context.Context, options Options, underlay atrust.Underlay
 		TunnelServerName: options.TunnelServerName,
 	}, atrust.SetupOptions{
 		OnStage:                  options.OnStage,
+		IssuerCachePath:          options.IssuerCachePath,
 		ServerAddress:            host,
 		ServerPort:               port,
 		LoginMethod:              options.LoginMethod,

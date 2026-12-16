@@ -19,6 +19,7 @@ import (
 )
 
 type handler struct {
+	checkNow          <-chan struct{}
 	mode              string
 	timeout           time.Duration
 	output            io.Writer
@@ -52,6 +53,11 @@ func NewHandler(mode string, timeout time.Duration, output io.Writer) (authchall
 // to dismiss its image when that challenge ends.
 func NewDesktopHandler(mode string, timeout time.Duration, browserExecutable string, presentQR func(context.Context, image.Image) (func(), error)) (authchallenge.Handler, error) {
 	return newHandler(&handler{mode: mode, timeout: timeout, browserExecutable: browserExecutable, showQR: presentQR})
+}
+
+// NewQRHandler allows the foreground app to request an early status check.
+func NewQRHandler(checkNow <-chan struct{}, presentQR func(context.Context, image.Image) (func(), error)) (authchallenge.Handler, error) {
+	return newHandler(&handler{mode: "qr", checkNow: checkNow, showQR: presentQR})
 }
 
 func newHandler(h *handler) (authchallenge.Handler, error) {

@@ -11,12 +11,27 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 )
 
 // ErrBrowserUnavailable indicates that the selected browser could not be located.
-var ErrBrowserUnavailable = errors.New("Chrome or Chromium was not found")
+var ErrBrowserUnavailable = errors.New("Edge, Chrome or Chromium was not found")
 
-func resolveBrowserExecutable(path string) (string, error) {
+// ErrBrowserUnsupported indicates a browser outside the supported login flow.
+var ErrBrowserUnsupported = errors.New("unsupported browser; use Edge, Chrome or Chromium")
+
+// ResolveBrowserExecutable validates a selected browser or detects one for an empty path.
+func ResolveBrowserExecutable(path string) (string, error) {
+	if path == "" {
+		name, exe := DetectBrowser()
+		if exe != "" {
+			return exe, nil
+		}
+		if name != "" {
+			return "", ErrBrowserUnsupported
+		}
+		return "", ErrBrowserUnavailable
+	}
 	if !filepath.IsAbs(path) {
 		return "", fmt.Errorf("%w: browser executable must be an absolute path", ErrBrowserUnavailable)
 	}
@@ -24,35 +39,83 @@ func resolveBrowserExecutable(path string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("%w: check that the selected browser executable exists and can be run", ErrBrowserUnavailable)
 	}
-	return path, nil
+	switch strings.TrimSuffix(strings.ToLower(filepath.Base(path)), ".exe") {
+	case "chrome", "google chrome", "google-chrome", "google-chrome-stable", "chromium", "chromium-browser",
+		"msedge", "microsoft edge", "microsoft-edge", "microsoft-edge-stable":
+		return path, nil
+	default:
+		return "", ErrBrowserUnsupported
+	}
 }
 
 func findOAuth2Browser() string {
-	for _, candidate := range browserCandidates() {
-		if path, err := exec.LookPath(candidate); err == nil && filepath.IsAbs(path) {
-			return path
-		}
-	}
-	return ""
+	_, path := DetectBrowser()
+	return path
 }
 
-func browserCandidates() []string {
+// DetectBrowser returns the preferred browser name and its executable.
+// Firefox and Safari can be identified but cannot run the CDP login flow.
+func DetectBrowser() (name, path string) {
+	for _, browser := range browserCandidates() {
+		for _, candidate := range browser.paths {
+			exe, err := exec.LookPath(candidate)
+			if err != nil || !filepath.IsAbs(exe) {
+				continue
+			}
+			if browser.name == "Firefox" || browser.name == "Safari" {
+				return browser.name, ""
+			}
+			return browser.name, exe
+		}
+	}
+	return "", ""
+}
+
+type browserCandidate struct {
+	name  string
+	paths []string
+}
+
+func browserCandidates() []browserCandidate {
 	switch runtime.GOOS {
 	case "darwin":
-		return []string{
-			"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-			"/Applications/Chromium.app/Contents/MacOS/Chromium",
+		apps := func(bundle, exe string) []string {
+			rel := filepath.Join("Applications", bundle+".app", "Contents", "MacOS", exe)
+			paths := []string{"/" + rel}
+			if home, err := os.UserHomeDir(); err == nil {
+				paths = append(paths, filepath.Join(home, rel))
+			}
+			return paths
+		}
+		return []browserCandidate{
+			{"Edge", apps("Microsoft Edge", "Microsoft Edge")},
+			{"Chrome", apps("Google Chrome", "Google Chrome")},
+			{"Chromium", apps("Chromium", "Chromium")},
+			{"Firefox", apps("Firefox", "firefox")},
+			{"Safari", apps("Safari", "Safari")},
 		}
 	case "windows":
-		var candidates []string
-		for _, env := range []string{"ProgramW6432", "ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"} {
-			if dir := os.Getenv(env); filepath.IsAbs(dir) {
-				candidates = append(candidates, filepath.Join(dir, "Google", "Chrome", "Application", "chrome.exe"),
-					filepath.Join(dir, "Chromium", "Application", "chrome.exe"))
+		installed := func(rel string) []string {
+			var paths []string
+			for _, env := range []string{"ProgramW6432", "ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"} {
+				if dir := os.Getenv(env); filepath.IsAbs(dir) {
+					paths = append(paths, filepath.Join(dir, rel))
+				}
 			}
+			return append(paths, filepath.Base(rel))
 		}
-		return append(candidates, "chrome.exe")
+		return []browserCandidate{
+			{"Edge", installed("Microsoft/Edge/Application/msedge.exe")},
+			{"Chrome", installed("Google/Chrome/Application/chrome.exe")},
+			{"Chromium", installed("Chromium/Application/chrome.exe")},
+			{"Firefox", installed("Mozilla Firefox/firefox.exe")},
+		}
 	default:
-		return []string{"google-chrome", "google-chrome-stable", "chromium", "chromium-browser"}
+		return []browserCandidate{
+			{"Edge", []string{"microsoft-edge", "microsoft-edge-stable", "msedge"}},
+			{"Chrome", []string{"google-chrome", "google-chrome-stable"}},
+			{"Chromium", []string{"chromium", "chromium-browser"}},
+			{"Firefox", []string{"firefox", "firefox-esr"}},
+		}
 	}
 }

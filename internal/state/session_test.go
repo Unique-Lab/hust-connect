@@ -37,7 +37,7 @@ func TestSessionSaverRespectsExternalChanges(t *testing.T) {
 	if err := save([]byte("B")); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Remove(path); err != nil {
+	if err := ClearSession(t.Context(), path); err != nil {
 		t.Fatal(err)
 	}
 	if err := save([]byte("refreshed")); err != nil {

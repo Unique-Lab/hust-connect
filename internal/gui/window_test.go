@@ -5,6 +5,7 @@
 package gui
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"image"
@@ -20,6 +21,7 @@ import (
 	"github.com/Unique-Lab/hust-connect/internal/core"
 	"github.com/Unique-Lab/hust-connect/internal/hustauth"
 	"github.com/Unique-Lab/hust-connect/internal/platform"
+	"github.com/Unique-Lab/hust-connect/internal/state"
 	"github.com/Unique-Lab/hust-connect/internal/systemproxy"
 	"github.com/egoist/mygo"
 	native "github.com/egoist/mygo/ui"
@@ -31,14 +33,14 @@ func TestConnectionIssueShowsStageWithoutErrorDetails(t *testing.T) {
 		err  error
 		want string
 	}{
-		{errors.Join(atrust.ErrInvalidClientData, sensitive), "Rename client-data.json"},
-		{&atrust.SetupError{Stage: atrust.SetupGateway, Err: sensitive}, "gateway configuration"},
-		{&atrust.SetupError{Stage: atrust.SetupSignIn, Err: sensitive}, "Campus sign-in failed"},
-		{&atrust.SetupError{Stage: atrust.SetupResources, Err: sensitive}, "campus resource settings"},
-		{&atrust.SetupError{Stage: atrust.SetupTunnel, Err: sensitive}, "address assignment"},
-		{&atrust.SetupError{Stage: atrust.SetupTunnel, Err: &atrust.NodeProbeError{}}, "usable tunnel node address"},
-		{errors.Join(hustauth.ErrBrowserStart, sensitive), "temporary sign-in browser"},
-		{errors.Join(controller.ErrSystemProxyApply, sensitive), "enable the system proxy"},
+		{errors.Join(atrust.ErrInvalidClientData, sensitive), "清除登录信息"},
+		{&atrust.SetupError{Stage: atrust.SetupGateway, Err: sensitive}, "网关配置"},
+		{&atrust.SetupError{Stage: atrust.SetupSignIn, Err: sensitive}, "校园网登录失败"},
+		{&atrust.SetupError{Stage: atrust.SetupResources, Err: sensitive}, "校内资源配置"},
+		{&atrust.SetupError{Stage: atrust.SetupTunnel, Err: sensitive}, "分配地址"},
+		{&atrust.SetupError{Stage: atrust.SetupTunnel, Err: &atrust.NodeProbeError{}}, "可用的隧道节点"},
+		{errors.Join(hustauth.ErrBrowserStart, sensitive), "启动浏览器"},
+		{errors.Join(controller.ErrSystemProxyApply, sensitive), "检查系统代理设置"},
 	}
 	for _, tc := range cases {
 		if got := connectionIssue(tc.err); !strings.Contains(got, tc.want) || strings.Contains(got, sensitive.Error()) {
@@ -54,7 +56,7 @@ func TestSessionWindow(t *testing.T) {
 		waitFor(t, events, func() bool { return ui.face.Peek().action == action })
 	}
 	stop := func() {
-		waitForAction("Disconnecting…")
+		waitForAction("断开中…")
 		if !ui.face.Peek().disabled {
 			t.Fatal("session controls enabled during cleanup")
 		}
@@ -74,18 +76,21 @@ func TestSessionWindow(t *testing.T) {
 		session.stopRelease <- struct{}{}
 	}
 
-	waitForAction("Connect")
+	waitForAction("连接")
 	ui.power()
-	waitForAction("Cancel")
+	waitForAction("取消连接")
 	session.publish(controller.Snapshot{Status: controller.Connecting, Diagnostics: controller.Diagnostics{Stage: "probe"}})
 	waitFor(t, events, func() bool { return ui.face.Peek().detail == "正在选择节点" })
 	ui.power()
 	stop()
-	waitForAction("Connect")
+	waitForAction("连接")
 
 	ui.power()
 	session.publish(controller.Snapshot{Status: controller.Connected, Mode: controller.ModeManual})
-	waitForAction("Disconnect")
+	waitForAction("断开连接")
+	if ui.face.Peek().travel != 86 {
+		t.Fatal("thumb must travel between the two track end centers")
+	}
 	if ui.face.Peek().status != "已连接" {
 		t.Fatalf("connected session text = %q", ui.face.Peek().detail)
 	}
@@ -93,12 +98,12 @@ func TestSessionWindow(t *testing.T) {
 	ui.click("知道了")
 	ui.power()
 	stop()
-	waitForAction("Connect")
+	waitForAction("连接")
 
 	ui.power()
 	failure := controller.Snapshot{Status: controller.Disconnected, Err: errors.New("private OAuth response")}
 	session.publish(failure)
-	waitForAction("Connect")
+	waitForAction("连接")
 	if ui.issue == "" || strings.Contains(ui.issue+strings.Join(ui.logs, "\n"), "private OAuth response") {
 		t.Fatal("connection error was missing or displayed raw authentication data")
 	}
@@ -107,15 +112,15 @@ func TestSessionWindow(t *testing.T) {
 		t.Fatal("previous connection error carried to the next attempt")
 	}
 	session.publish(controller.Snapshot{Status: controller.Connected})
-	waitForAction("Disconnect")
+	waitForAction("断开连接")
 	session.publish(failure)
-	waitForAction("Connect")
+	waitForAction("连接")
 	if ui.face.Peek().status != "连接失败" || ui.issue == "" {
 		t.Fatal("session loss did not return the window to a retryable state")
 	}
 
 	ui.power()
-	ui.closeWindow()
+	ui.quit()
 	if ui.exited {
 		t.Fatal("quit ran before controller cleanup")
 	}
@@ -127,7 +132,7 @@ func TestTunnelServerNamePassedToController(t *testing.T) {
 	ui, session, _ := fakeWindow(t)
 	ui.tunnelServerName = "vpn.example.test"
 	ui.click("设置")
-	if !ui.HasText("已启用验证") {
+	if ui.HasText("隧道 TLS") || ui.HasText("了解详情") {
 		t.Fatal(ui.Texts())
 	}
 	ui.closeSettings()
@@ -155,6 +160,7 @@ func TestReferenceWindowLayoutAndPowerTarget(t *testing.T) {
 	if session.State().Status != controller.Connecting {
 		t.Fatal("power target missed")
 	}
+	ui.trayItem = nil // No system tray available.
 	ui.ClickAt(native.Point{X: 318, Y: 34})
 	if !ui.quitting || !ui.stopping {
 		t.Fatal("close skipped session cleanup")
@@ -163,17 +169,22 @@ func TestReferenceWindowLayoutAndPowerTarget(t *testing.T) {
 
 func TestNetworkMode(t *testing.T) {
 	ui, session, events := fakeWindow(t)
-	if ui.face.Peek().mode != manualMode {
+	if ui.face.Peek().mode != systemProxyMode {
 		t.Fatal(ui.face.Peek().mode)
 	}
 
+	ui.click("网络模式")
+	ui.click(manualMode)
+	if ui.preferredNetworkMode() != controller.ModeManual {
+		t.Fatal("manual mode not saved")
+	}
 	ui.click("网络模式")
 	ui.click(systemProxyMode)
 	if ui.face.Peek().mode != systemProxyMode || ui.preferredNetworkMode() != controller.ModeSystemProxy {
 		t.Fatal("mode not saved")
 	}
 	ui.click("设置")
-	ui.click("网络模式")
+	ui.click("登录设置")
 	if ui.preferredNetworkMode() != controller.ModeSystemProxy {
 		t.Fatal("missing selected mode")
 	}
@@ -189,8 +200,8 @@ func TestNetworkMode(t *testing.T) {
 	}
 	ui.closeSettings()
 	session.publish(controller.Snapshot{Status: controller.Disconnected, Err: systemproxy.ErrUnavailable})
-	waitFor(t, events, func() bool { return ui.face.Peek().action == "Connect" })
-	if ui.face.Peek().mode != systemProxyMode || !strings.Contains(ui.issue, "Manual proxy in Settings") {
+	waitFor(t, events, func() bool { return ui.face.Peek().action == "连接" })
+	if ui.face.Peek().mode != systemProxyMode || !strings.Contains(ui.issue, "改用手动代理") {
 		t.Fatal("system proxy failure did not preserve the selected mode and explain how to change it")
 	}
 }
@@ -234,47 +245,91 @@ func TestStartupProxyRecovery(t *testing.T) {
 	}
 	close(finish)
 	waitFor(t, events, func() bool { return !ui.face.Peek().disabled })
-	if !strings.Contains(ui.issue, "Check your desktop proxy settings") ||
+	if !strings.Contains(ui.issue, "检查系统代理设置") ||
 		strings.Contains(ui.issue+strings.Join(ui.logs, "\n"), "private proxy settings") {
 		t.Fatal("startup recovery did not report an actionable, sanitized error")
 	}
 }
 
-func TestWindowShowsEffectiveProxyModeAndSanitizedWarning(t *testing.T) {
+func TestWindowSystemProxyFailure(t *testing.T) {
 	ui, session, events := fakeWindow(t)
-	fallback := controller.Snapshot{
-		Status: controller.Connected, Mode: controller.ModeSystemProxy, EffectiveMode: controller.ModeManual,
-		ProxyIssue: errors.Join(controller.ErrSystemProxyApply, errors.New("private proxy settings")),
-	}
-	session.publish(fallback)
-	waitFor(t, events, func() bool { return strings.Contains(ui.issue, "Local proxy is available") })
-	if ui.face.Peek().status != "已连接" || ui.face.Peek().mode != manualMode || !strings.Contains(ui.face.Peek().detail, "系统代理设置失败") ||
-		strings.Contains(ui.issue+strings.Join(ui.logs, "\n"), "private proxy settings") {
-		t.Fatalf("unexpected fallback UI: %s %s %s %s", ui.face.Peek().status, ui.face.Peek().mode, ui.face.Peek().detail, ui.issue)
-	}
-	warning := ui.issue
-	fallback.Health.DNSFailed = true
-	session.publish(fallback)
-	waitFor(t, events, func() bool { return strings.Contains(ui.issue, "VPN DNS") })
-	fallback.Health.DNSFailed = false
-	session.publish(fallback)
-	waitFor(t, events, func() bool { return ui.issue == warning })
-	ui.click("网络模式")
-	if b, ok := ui.AccessNamed(manualMode); !ok || !b.Disabled {
-		t.Fatal("manual mode not locked")
-	}
-	ui.closeSettings()
-	ui.click(ui.face.Peek().detail + "  ›")
-
-	for _, want := range []string{controller.DefaultHTTPAddr, controller.DefaultSOCKSAddr, "已切换到手动代理"} {
-		if !ui.HasText(want) {
-			t.Fatal(ui.Texts())
+	ui.power()
+	for _, cause := range []error{controller.ErrSystemProxyPrepare, controller.ErrSystemProxyApply} {
+		session.publish(controller.Snapshot{Status: controller.Disconnected, Mode: controller.ModeSystemProxy, Err: errors.Join(cause, errors.New("private proxy settings"))})
+		waitFor(t, events, func() bool { return ui.face.Peek().detail == "系统代理设置失败" })
+		f := ui.face.Peek()
+		if f.status != "未连接" || f.mode != systemProxyMode || f.travel != 0 || strings.Contains(ui.issue, "Local proxy is available") || strings.Contains(strings.Join(ui.logs, "\n"), "private proxy settings") {
+			t.Fatalf("unexpected failure: %+v", f)
 		}
+		ui.click(f.detail + "  ›")
+		ui.click("重新连接")
 	}
-	session.publish(controller.Snapshot{Status: controller.Disconnected, Mode: controller.ModeSystemProxy})
-	waitFor(t, events, func() bool { return ui.issue == "" })
-	if ui.page.Peek() != "" {
-		t.Fatal("stale read-only settings remained open after disconnect")
+}
+
+func TestQRRetryPending(t *testing.T) {
+	for button, pending := range map[string]string{"重新获取": "正在重新获取…", "用浏览器登录": "正在切换登录方式…"} {
+		t.Run(button, func(t *testing.T) {
+			ui, session, events := fakeWindow(t)
+			ui.power()
+			dismiss, err := ui.showQR(ui.ctx, image.NewGray(image.Rect(0, 0, 200, 200)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			waitFor(t, events, func() bool { return ui.qr.Peek() != nil })
+			ui.click(button)
+			for _, name := range []string{"重新获取", "用浏览器登录", "取消登录"} {
+				if b, ok := ui.AccessNamed(name); !ok || !b.Disabled {
+					t.Fatalf("%s enabled or missing", name)
+				}
+			}
+			dismiss()
+			waitFor(t, events, func() bool { return ui.qr.Peek() == nil })
+			ui.Frame()
+			if !ui.HasText(pending) {
+				t.Fatal(ui.Texts())
+			}
+			select {
+			case <-session.stopStarted:
+			case <-time.After(3 * time.Second):
+				t.Fatal("retry did not stop current session")
+			}
+			session.stopRelease <- struct{}{}
+			waitFor(t, events, func() bool { return !ui.stopping })
+			ui.Frame()
+			if starts, stops := session.calls(); starts != 2 || stops != 1 || !ui.HasText(pending) {
+				t.Fatal(starts, stops, ui.Texts())
+			}
+			if button == "重新获取" {
+				if _, err := ui.showQR(ui.ctx, image.NewGray(image.Rect(0, 0, 200, 200))); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				session.publish(controller.Snapshot{Status: controller.Connecting, Diagnostics: controller.Diagnostics{Stage: "sign-in"}})
+			}
+			waitFor(t, events, func() bool { return ui.qrPending.Peek() == "" })
+			ui.Frame()
+			if ui.HasText(pending) {
+				t.Fatal(ui.Texts())
+			}
+		})
+	}
+}
+
+func TestExpiredQRRetryFailure(t *testing.T) {
+	ui, session, events := fakeWindow(t)
+	ui.qrExpired.Set(true)
+	ui.click("重新获取")
+	if !ui.HasText("正在重新获取…") {
+		t.Fatal(ui.Texts())
+	}
+	if b, ok := ui.AccessNamed("用浏览器登录"); !ok || !b.Disabled {
+		t.Fatal("login switch enabled during refresh")
+	}
+	session.publish(controller.Snapshot{Status: controller.Disconnected, Err: context.DeadlineExceeded})
+	waitFor(t, events, func() bool { return ui.face.Peek().detail == "连接超时" })
+	ui.Frame()
+	if ui.HasText("正在重新获取…") || !ui.HasText("连接失败") {
+		t.Fatal(ui.Texts())
 	}
 }
 
@@ -282,7 +337,7 @@ func TestQuitReportsProxyRestoreFailure(t *testing.T) {
 	ui, session, events := fakeWindow(t)
 	session.stopErr = systemproxy.ErrConflict
 	ui.power()
-	ui.closeWindow()
+	ui.quit()
 	select {
 	case <-session.stopStarted:
 	case <-time.After(3 * time.Second):
@@ -290,26 +345,29 @@ func TestQuitReportsProxyRestoreFailure(t *testing.T) {
 	}
 	session.stopRelease <- struct{}{}
 	waitFor(t, events, func() bool { return !ui.stopping })
-	if ui.exited || ui.quitting || !strings.Contains(ui.issue, "Check your desktop proxy settings") {
+	if ui.exited || ui.quitting || !strings.Contains(ui.issue, "检查系统代理设置") {
 		t.Fatal("quit hid the proxy restore failure")
 	}
 }
 
-func TestCloseToTrayRequiresOptIn(t *testing.T) {
+func TestCloseDefaultsToTray(t *testing.T) {
 	ui, session, events := fakeWindow(t)
 
-	ui.power()
-	session.publish(controller.Snapshot{Status: controller.Connected})
-	waitFor(t, events, func() bool { return ui.trayItem.Label == "Disconnect" })
-	for _, item := range ui.tray.Items() {
-		if item.Label == "Keep in tray" {
-			item.Click(item, nil)
-		}
+	items := ui.tray.Items()
+	if len(items) != 4 || items[0].Label != "显示主窗口" || items[1].Label != "连接" || items[3].Label != "退出" {
+		t.Fatal(items)
 	}
-	ui.show()
+	idle := ui.face.Peek()
+	ui.power()
+	session.publish(controller.Snapshot{Status: controller.Connected, Mode: controller.ModeSystemProxy})
+	waitFor(t, events, func() bool { return ui.trayItem.Label == "断开连接" })
+	connected := ui.face.Peek()
+	if connected.trayTip() != "HUST Connect · 已连接 · 系统代理" || bytes.Equal(trayIcon(idle.lamp), trayIcon(connected.lamp)) {
+		t.Fatal(connected.trayTip())
+	}
 	ui.closeWindow()
 	if !ui.hidden || ui.quitting || ui.stopping || session.State().Status != controller.Connected {
-		t.Fatal("closing after tray opt-in stopped the session")
+		t.Fatal("closing with tray stopped the session")
 	}
 }
 
@@ -324,6 +382,10 @@ func TestQRDialog(t *testing.T) {
 	}
 
 	waitFor(t, events, func() bool { return ui.qr.Peek() != nil })
+	ui.Frame()
+	if !ui.HasText("等待扫描二维码或在手机上确认…") {
+		t.Fatal(ui.Texts())
+	}
 	ui.click("取消登录")
 	select {
 	case <-session.stopStarted:
@@ -333,7 +395,7 @@ func TestQRDialog(t *testing.T) {
 	cancel()
 	dismiss()
 	session.stopRelease <- struct{}{}
-	waitFor(t, events, func() bool { return ui.qr.Peek() == nil && ui.face.Peek().action == "Connect" })
+	waitFor(t, events, func() bool { return ui.qr.Peek() == nil && ui.face.Peek().action == "连接" })
 }
 
 type testDesktop struct {
@@ -351,6 +413,7 @@ func (d *testDesktop) click(label string) {
 		d.t.Fatalf("%v: %v", err, d.Texts())
 	}
 	d.Frame()
+	d.Advance(240 * time.Millisecond)
 }
 func (d *testDesktop) power()      { d.click(d.face.Peek().action) }
 func (d *testDesktop) trayToggle() { d.trayItem.Click(d.trayItem, nil) }
@@ -536,13 +599,13 @@ func TestHelperErrorNeverReachesSharedLogs(t *testing.T) {
 }
 
 func TestBrokenDesktopSettings(t *testing.T) {
-	for _, broken := range []string{"", `{"login-mode":"qr","appearance":42}`} {
+	for _, broken := range []string{"", `{"login-mode":"browser","appearance":42}`} {
 		current := filepath.Join(t.TempDir(), "desktop.json")
 		if err := os.WriteFile(current, []byte(broken), 0600); err != nil {
 			t.Fatal(err)
 		}
 		p, warning := readPreferences(current)
-		if warning == nil || p.Login != "browser" || p.Mode != controller.ModeManual || p.Appearance != "system" {
+		if warning == nil || p.Login != "qr" || p.Mode != controller.ModeSystemProxy || p.Appearance != "system" {
 			t.Fatalf("expected defaults and a warning, got %+v, %v", p, warning)
 		}
 		if data, err := os.ReadFile(current); err != nil || string(data) != broken {
@@ -572,7 +635,7 @@ func TestBrokenDesktopSettings(t *testing.T) {
 func TestMissingDesktopSettings(t *testing.T) {
 	current := filepath.Join(t.TempDir(), "desktop.json")
 	p, err := readPreferences(current)
-	if err != nil || p.Login != "browser" || p.Mode != controller.ModeManual || p.Appearance != "system" {
+	if err != nil || p.Login != "qr" || p.Mode != controller.ModeSystemProxy || p.Appearance != "system" {
 		t.Fatal("expected defaults", p, err)
 	}
 	if _, err := os.Stat(current); !errors.Is(err, os.ErrNotExist) {
@@ -580,11 +643,27 @@ func TestMissingDesktopSettings(t *testing.T) {
 	}
 }
 
+func TestDesktopLoginPreference(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "desktop.json")
+	for data, want := range map[string]string{
+		`{}`:                       "qr",
+		`{"login-mode":"unknown"}`: "qr",
+		`{"login-mode":"browser"}`: "browser",
+	} {
+		if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if p, err := readPreferences(path); err != nil || p.Login != want {
+			t.Errorf("%s: got %q, %v, want %q", data, p.Login, err, want)
+		}
+	}
+}
+
 func TestConnectedHealthRecovery(t *testing.T) {
 	ui, session, events := fakeWindow(t)
 	session.publish(controller.Snapshot{Status: controller.Connected, Health: controller.Health{HealthSnapshot: core.HealthSnapshot{UnavailableGroups: 1, DNSFailed: true, GatewayCheckFailed: true}}})
-	waitFor(t, events, func() bool { return strings.Contains(ui.issue, "VPN DNS") })
-	if !strings.Contains(ui.issue, "gateway identity check failed") || !strings.Contains(ui.issue, "groups (1)") || ui.face.Peek().status != "已连接" {
+	waitFor(t, events, func() bool { return strings.Contains(ui.issue, "VPN 域名解析") })
+	if !strings.Contains(ui.issue, "网关身份验证失败") || !strings.Contains(ui.issue, "1 个资源组") || ui.face.Peek().status != "已连接" {
 		t.Fatalf("health lost session state: %s, %s", ui.issue, ui.face.Peek().detail)
 	}
 	session.publish(controller.Snapshot{Status: controller.Connected, Health: controller.Health{HealthSnapshot: core.HealthSnapshot{Refreshes: 1}}})
@@ -606,10 +685,16 @@ func TestAppearanceAndLoginPreferences(t *testing.T) {
 		}
 	}
 	ui.click("登录设置")
-	ui.click("企业微信扫码")
-	ui.click("浏览器路径")
-	path := filepath.Join(t.TempDir(), "browser")
-	ui.Type(path)
+	ui.click("高级设置")
+	path := filepath.Join(t.TempDir(), "chrome.exe")
+	if err := os.WriteFile(path, []byte("fixture"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	ui.chooseBrowser = func() ([]string, error) { return []string{path}, nil }
+	ui.click("选择")
+	ui.click("保存")
+	ui.click("登录设置")
+	ui.click("二维码")
 	ui.click("保存")
 	saved, err := readPreferences(ui.prefs.path)
 	if err != nil || saved.Login != "qr" || saved.Browser != path {
@@ -655,13 +740,18 @@ func TestProxyClipboardAndFixedStatus(t *testing.T) {
 func TestDesktopSheets(t *testing.T) {
 	d, session, _ := fakeWindow(t)
 	d.click("设置")
-	if !d.HasText("未连接") || !d.HasText(manualMode) {
+	if !d.HasText("未连接") || !d.HasText(systemProxyMode) {
 		t.Fatal("missing home backdrop or mode value", d.Texts())
 	}
-	d.ClickAt(native.Point{X: 176, Y: titleHeight + 164})
+	d.click("登录设置")
 	d.Frame()
-	if d.page.Peek() != "网络模式" || session.State().Status != controller.Disconnected {
+	if d.page.Peek() != "登录设置" || session.State().Status != controller.Disconnected {
 		t.Fatal("sheet did not intercept switch click")
+	}
+	d.Key(0, native.KeyEscape)
+	d.Frame()
+	if d.page.Peek() != "设置" {
+		t.Fatal("escape skipped settings")
 	}
 	d.Key(0, native.KeyEscape)
 	d.Frame()
@@ -674,16 +764,189 @@ func TestDesktopSheets(t *testing.T) {
 	d.log("Desktop ready, build " + rev)
 	d.log("example event")
 	d.Frame()
-	if !d.HasText("Desktop ready, build "+rev[:8]) || d.HasText(rev) {
+	if !d.HasText("桌面版已启动，版本 "+rev[:8]) || d.HasText(rev) {
 		t.Fatal("expected short revision in log panel", d.Texts())
 	}
-	d.click("复制日志")
+	d.click("复制")
 	if d.Clipboard() != strings.Join(d.logs, "\n") || !d.HasText("example event") || !d.HasText("已复制") {
 		t.Fatal("log display or copy did not update", d.Texts())
+	}
+	d.click("清除")
+	if len(d.logs) != 0 || !d.HasText("暂无连接记录") {
+		t.Fatal(d.Texts())
+	}
+	d.log("new event")
+	d.Frame()
+	if !d.HasText("new event") || d.HasText("example event") {
+		t.Fatal(d.Texts())
 	}
 	d.ClickAt(native.Point{X: 176, Y: 110})
 	d.Frame()
 	if d.page.Peek() != "" {
 		t.Fatal("backdrop did not dismiss sheet")
+	}
+}
+
+func TestLoginOptionsAndClearConfirmation(t *testing.T) {
+	w, session, _ := fakeWindow(t)
+	root := t.TempDir()
+	for _, key := range []string{"XDG_STATE_HOME", "LOCALAPPDATA", "HOME"} {
+		t.Setenv(key, root)
+	}
+	path, err := state.DefaultPath()
+	if err != nil || !strings.HasPrefix(path, root+string(os.PathSeparator)) {
+		t.Fatal("non-test session path")
+	}
+	if err := state.Save(path, []byte("fixture")); err != nil {
+		t.Fatal(err)
+	}
+	w.click("设置")
+	w.click("登录设置")
+	w.click("二维码")
+	if _, ok := w.AccessNamed("浏览器路径"); ok {
+		t.Fatal("browser controls in QR mode")
+	}
+	w.click("保存")
+	w.click("清除登录信息")
+	w.click("取消")
+	if _, err := os.Stat(path); err != nil {
+		t.Fatal(err)
+	}
+	w.click("清除登录信息")
+	w.click("清除")
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) || !w.HasText("已清除登录信息") {
+		t.Fatal(err, w.Texts())
+	}
+	if w.prefs.Login != "qr" {
+		t.Fatal("lost unsaved change")
+	}
+	session.publish(controller.Snapshot{Status: controller.Connected})
+	w.render()
+	w.click("设置")
+	if b, ok := w.AccessNamed("清除登录信息"); !ok || !b.Disabled || !w.HasText("请先断开") {
+		t.Fatal(w.Texts())
+	}
+}
+
+func TestBrowserValidationAndSaveFailure(t *testing.T) {
+	w, _, _ := fakeWindow(t)
+	w.click("设置")
+	w.click("登录设置")
+	w.click("高级设置")
+	w.click("浏览器路径")
+	w.Type("bad")
+	w.click("保存")
+	if !w.HasText("请选择可运行的浏览器程序") {
+		t.Fatal(w.Texts())
+	}
+	w.click("二维码")
+	w.prefs.path = ""
+	w.click("保存")
+	if w.page.Peek() != "登录设置" || !w.HasText("无法保存设置") {
+		t.Fatal(w.Texts())
+	}
+}
+
+func TestPowerDrag(t *testing.T) {
+	w, s, _ := fakeWindow(t)
+	w.Frame()
+	left := native.Point{X: 139, Y: titleHeight + 164}
+	right := native.Point{X: 225, Y: left.Y}
+	w.Drag(left, native.Point{X: left.X + 24, Y: left.Y})
+	w.Advance(220 * time.Millisecond)
+	if starts, _ := s.calls(); starts != 0 {
+		t.Fatal("short drag connected")
+	}
+	w.Drag(left, right)
+	w.Advance(220 * time.Millisecond)
+	if starts, stops := s.calls(); starts != 1 || stops != 0 {
+		t.Fatalf("drag started %d stopped %d", starts, stops)
+	}
+	s.publish(controller.Snapshot{Status: controller.Connected})
+	w.render()
+	w.Frame()
+	w.Drag(right, left)
+	if !w.stopping {
+		t.Fatal("drag did not disconnect")
+	}
+}
+
+func TestTrayNotifications(t *testing.T) {
+	w, s, _ := fakeWindow(t)
+	var messages []string
+	w.background = func() bool { return w.hidden }
+	w.notify = func(message string) { messages = append(messages, message) }
+	w.closeWindow()
+	w.show()
+	w.closeWindow()
+	if len(messages) != 1 {
+		t.Fatal(messages)
+	}
+	publish := func(status controller.Status, err error) {
+		s.publish(controller.Snapshot{Status: status, Err: err})
+		w.render()
+		w.render()
+	}
+	publish(controller.Connecting, nil)
+	publish(controller.Disconnected, context.DeadlineExceeded)
+	publish(controller.Connected, nil)
+	publish(controller.Disconnected, nil)
+	if len(messages) != 3 || !strings.Contains(messages[1], "连接失败") || !strings.Contains(messages[2], "意外断开") {
+		t.Fatal(messages)
+	}
+	publish(controller.Connected, nil)
+	publish(controller.Disconnecting, nil)
+	publish(controller.Disconnected, nil)
+	w.show()
+	publish(controller.Connecting, nil)
+	publish(controller.Disconnected, context.DeadlineExceeded)
+	if len(messages) != 3 {
+		t.Fatal(messages)
+	}
+}
+
+func TestLoginSheetFitsContent(t *testing.T) {
+	w, _, _ := fakeWindow(t)
+	w.click("设置")
+	w.click("登录设置")
+	heading := func() float32 {
+		t.Helper()
+		r, ok := w.Find("返回设置")
+		if !ok {
+			t.Fatal(w.Texts())
+		}
+		return r.Y
+	}
+	collapsed := heading()
+	w.click("高级设置")
+	if heading() >= collapsed {
+		t.Fatal("browser options did not expand the sheet")
+	}
+	w.Resize(305, 192)
+	w.Frame()
+	y := heading()
+	w.Scroll(native.Point{X: 148, Y: 155}, 0, 220)
+	w.Frame()
+	if r, ok := w.Find("保存"); !ok || r.Y < y || r.Y+r.H > 192 || heading() != y {
+		t.Fatal("save out of reach", r)
+	}
+}
+
+func TestUnsupportedBrowserShowsError(t *testing.T) {
+	w, _, _ := fakeWindow(t)
+	w.click("设置")
+	w.click("登录设置")
+	w.click("高级设置")
+	for _, name := range []string{"firefox.exe", "Safari.exe", "unknown-browser.exe"} {
+		path := filepath.Join(t.TempDir(), name)
+		if err := os.WriteFile(path, []byte("fixture"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		w.chooseBrowser = func() ([]string, error) { return []string{path}, nil }
+		w.click("选择")
+		w.click("保存")
+		if w.page.Peek() != "登录设置" || !w.HasText("不支持此浏览器") || !w.HasText("Edge") {
+			t.Fatal(w.Texts())
+		}
 	}
 }

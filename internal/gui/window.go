@@ -61,6 +61,14 @@ type sessionWindow struct {
 	qr                         *native.Signal[*native.Bitmap]
 	logText                    *native.Signal[string]
 	trayItem                   *mygo.MenuItem
+	tray                       *mygo.Tray
+	saveError                  *native.Signal[string]
+	browserLogin               bool
+	notify                     func(string)
+	background                 func() bool
+	trayHintShown              bool
+	chooseBrowser              func() ([]string, error)
+	qrPending                  *native.Signal[string]
 	issue                      string
 	logs                       []string
 	last                       controller.Status
@@ -71,19 +79,24 @@ type sessionWindow struct {
 	recovering                 bool
 	stopping                   bool
 	quitting                   bool
-	closeToTray                bool
+	fromSettings               bool
+	qrExpired                  *native.Signal[bool]
 	tunnelServerName           string
 }
 
 // Run owns the desktop session, including cleanup after an OS quit.
 func Run(session sessionController, tunnelServerName string) error {
+	mygo.App.SetName(appTitle)
+	if !mygo.App.RequestSingleInstanceLock() {
+		return nil
+	}
+
 	prefs, prefsErr := loadPreferences()
 	if err := registerFonts(); err != nil {
 		return err
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	var recovered <-chan struct{}
-	mygo.App.SetName(appTitle)
 	mygo.App.WhenReady(func() {
 		// QR dismissal can run during Stop. Post it without waiting on the
 		// UI thread, which may itself be waiting for session cleanup.
@@ -92,7 +105,7 @@ func Run(session sessionController, tunnelServerName string) error {
 		w.prefs = prefs
 		w.tunnelServerName = tunnelServerName
 		if prefsErr != nil {
-			w.showIssue("Desktop settings could not be loaded. Using defaults. Check your network mode and login settings.")
+			w.showIssue("无法加载设置，已使用默认值，请检查网络模式和登录设置")
 		}
 		if tunnelServerName == "" {
 			w.logAt(log.Warn, "Tunnel TLS verification disabled")
@@ -100,6 +113,13 @@ func Run(session sessionController, tunnelServerName string) error {
 			w.log("Tunnel TLS verification required")
 		}
 		win = w.open()
+		mygo.App.OnSecondInstance(func(_ []string, _ string) {
+			if win.IsMinimized() {
+				win.Restore()
+			}
+			win.Show()
+			win.Focus()
+		})
 		recovered = w.recoverSystemProxy(systemproxy.RecoverOnStartup)
 		go w.watch()
 	})
@@ -127,11 +147,14 @@ func stopOnExit(session sessionController) error {
 func newSessionWindow(ctx context.Context, session sessionController, dispatch func(func())) *sessionWindow {
 	w := &sessionWindow{
 		controller: session, ctx: ctx,
-		face:    native.NewSignal(face{}),
-		page:    native.NewSignal(""),
-		dark:    native.NewSignal(false),
-		qr:      native.NewSignal[*native.Bitmap](nil),
-		logText: native.NewSignal(""),
+		face:      native.NewSignal(face{}),
+		page:      native.NewSignal(""),
+		saveError: native.NewSignal(""),
+		dark:      native.NewSignal(false),
+		qrExpired: native.NewSignal(false),
+		qrPending: native.NewSignal(""),
+		qr:        native.NewSignal[*native.Bitmap](nil),
+		logText:   native.NewSignal(""),
 	}
 	w.dispatch = func(update func()) {
 		dispatch(func() {
@@ -160,8 +183,29 @@ func (w *sessionWindow) open() *mygo.Window {
 		Content: native.View(w.view),
 	})
 	win.OnReadyToShow(win.Show)
+	w.chooseBrowser = func() ([]string, error) {
+		return mygo.Dialog.Open(mygo.OpenDialogOptions{Parent: win, Title: "选择浏览器程序", ButtonLabel: "选择", TreatPackagesAsDirectories: true})
+	}
+	w.background = func() bool { return !win.IsVisible() || win.IsMinimized() }
+	w.notify = func(body string) {
+		if !mygo.NotificationsSupported() {
+			return
+		}
+		n := mygo.NewNotification(mygo.NotificationOptions{Title: appTitle, Body: body, Silent: true})
+		n.OnClick(w.show)
+		if err := n.Show(); err != nil {
+			w.logAt(log.Warn, "无法发送桌面通知")
+		}
+	}
 	w.minimize = win.Minimize
-	w.show, w.hide, w.exit = win.Show, win.Hide, mygo.App.Quit
+	w.show = func() {
+		if win.IsMinimized() {
+			win.Restore()
+		}
+		win.Show()
+		win.Focus()
+	}
+	w.hide, w.exit = win.Hide, mygo.App.Quit
 	win.OnClose(func(e *mygo.CloseEvent) {
 		if !w.quitting || w.stopping {
 			e.PreventDefault()
@@ -171,13 +215,15 @@ func (w *sessionWindow) open() *mygo.Window {
 	mygo.App.OnBeforeQuit(w.beforeQuit)
 	icon := resource("icons/app.png")
 	_ = win.SetIcon(icon)
-	tray, err := mygo.NewTray(mygo.TrayOptions{Icon: icon, ToolTip: appTitle})
+	f := w.face.Peek()
+	tray, err := mygo.NewTray(mygo.TrayOptions{Icon: trayIcon(f.lamp), ToolTip: f.trayTip()})
 	if err != nil {
 		w.logAt(log.Warn, "System tray unavailable")
 		return win
 	}
+	w.tray = tray
 	tray.SetMenu(w.trayMenu())
-	tray.OnClick(win.Show)
+	tray.OnClick(w.show)
 	mygo.App.OnWillQuit(func(*mygo.QuitEvent) { tray.Destroy() })
 	return win
 }
@@ -204,7 +250,7 @@ func (w *sessionWindow) trayMenu() *mygo.Menu {
 		return &mygo.MenuItem{Label: label, Click: func(*mygo.MenuItem, *mygo.Window) { fn() }}
 	}
 	w.trayItem = item(w.face.Peek().action, w.toggle)
-	return mygo.NewMenu([]*mygo.MenuItem{item("Show", w.show), w.trayItem, item("Keep in tray", w.keepInTray), mygo.Separator(), item("Quit", w.quit)})
+	return mygo.NewMenu([]*mygo.MenuItem{item("显示主窗口", w.show), w.trayItem, mygo.Separator(), item("退出", w.quit)})
 }
 
 func buildRevision() string {
@@ -255,7 +301,7 @@ func (ui *sessionWindow) recoverSystemProxy(recoverProxy func(context.Context) e
 			} else {
 				message := systemProxyIssue(err)
 				if message == "" {
-					message = "Could not restore the system proxy. Check your desktop proxy settings."
+					message = "无法恢复系统代理，请检查系统代理设置"
 				}
 				ui.showIssue(message)
 			}
@@ -270,20 +316,22 @@ func (ui *sessionWindow) toggle() {
 	}
 	switch ui.controller.State().Status {
 	case controller.Disconnected:
-		ui.start()
+		ui.startWith(ui.prefs.Login)
 	case controller.Connecting, controller.Connected:
 		ui.stop()
 	}
 }
 
-func (ui *sessionWindow) start() {
-	ui.page.Set("")
+func (ui *sessionWindow) startWith(method string) {
+	ui.browserLogin = method == "browser"
+	ui.qrExpired.Set(false)
+	ui.closeSettings()
 	stateFile, err := state.DefaultPath()
 	if err != nil {
-		ui.showIssue("Could not find the local session directory.")
+		ui.showIssue("找不到本机登录信息目录")
 		return
 	}
-	handler, err := hustauth.NewDesktopHandler(ui.prefs.Login, 0, ui.prefs.Browser, ui.showQR)
+	handler, err := hustauth.NewDesktopHandler(method, 0, ui.prefs.Browser, ui.showQR)
 	if err != nil {
 		ui.showIssue(connectionIssue(err))
 		return
@@ -292,7 +340,7 @@ func (ui *sessionWindow) start() {
 	err = ui.controller.Start(ui.ctx, controller.Options{
 		Gateway: controller.DefaultGateway, SOCKSAddr: controller.DefaultSOCKSAddr, HTTPAddr: controller.DefaultHTTPAddr,
 		StateFile: stateFile, LoginMethod: caslogin.LoginMethod(""), ChallengeHandler: handler,
-		Mode: ui.preferredNetworkMode(), TunnelServerName: ui.tunnelServerName,
+		Mode: ui.preferredNetworkMode(), RequireSystemProxy: true, TunnelServerName: ui.tunnelServerName,
 	})
 	if err != nil {
 		ui.showIssue(connectionIssue(err))
@@ -301,7 +349,9 @@ func (ui *sessionWindow) start() {
 	ui.render()
 }
 
-func (ui *sessionWindow) stop() {
+func (ui *sessionWindow) stop() { ui.stopThen(nil) }
+
+func (ui *sessionWindow) stopThen(after func()) {
 	if ui.stopping {
 		return
 	}
@@ -320,6 +370,8 @@ func (ui *sessionWindow) stop() {
 			if err != nil {
 				ui.showIssue(connectionIssue(err))
 				ui.show()
+			} else if after != nil && ui.editable() {
+				after()
 			}
 		})
 	}()
@@ -339,17 +391,13 @@ func (ui *sessionWindow) quit() {
 	ui.stop()
 }
 
-func (ui *sessionWindow) keepInTray() {
-	if !ui.quitting {
-		// A tray action confirms that the user can reach the menu on this desktop.
-		ui.closeToTray = true
-		ui.hide()
-	}
-}
-
 func (ui *sessionWindow) closeWindow() {
-	if ui.closeToTray && !ui.quitting {
+	if ui.trayItem != nil && !ui.quitting {
 		ui.hide()
+		if !ui.trayHintShown && ui.notify != nil {
+			ui.trayHintShown = true
+			ui.notify("HUST Connect 已在后台运行，可从托盘打开或退出")
+		}
 		return
 	}
 	ui.quit()
@@ -360,15 +408,27 @@ func (ui *sessionWindow) render() {
 	mode := ui.networkMode(state)
 	if ui.stopping {
 		state.Status = controller.Disconnecting
+	} else if pending := ui.qrPending.Peek(); pending != "" {
+		// A cached session can skip sign-in and go straight to resources.
+		waiting := false
+		switch state.Diagnostics.Stage {
+		case "", "prepare", "listen", "gateway":
+			waiting = true
+		case "sign-in":
+			waiting = pending == "qr"
+		}
+		if state.Status != controller.Connecting || !waiting {
+			ui.qrPending.Set("")
+		}
 	}
-	action, logStatus := "Connect", "Disconnected"
+	action, logStatus := "连接", "Disconnected"
 	switch state.Status {
 	case controller.Connecting:
-		action, logStatus = "Cancel", "Connecting"
+		action, logStatus = "取消连接", "Connecting"
 	case controller.Connected:
-		action, logStatus = "Disconnect", "Connected"
+		action, logStatus = "断开连接", "Connected"
 	case controller.Disconnecting:
-		action, logStatus = "Disconnecting…", "Disconnecting"
+		action, logStatus = "断开中…", "Disconnecting"
 	}
 	disabled := ui.recovering || state.Status == controller.Disconnecting
 	if ui.trayItem != nil {
@@ -381,24 +441,38 @@ func (ui *sessionWindow) render() {
 		}
 	}
 	if ui.last != state.Status {
+		if state.Status == controller.Disconnected && !ui.quitting && ui.notify != nil && ui.background() {
+			switch ui.last {
+			case controller.Connected:
+				ui.notify("连接已意外断开，点击查看详情")
+			case controller.Connecting:
+				if state.Err != nil {
+					ui.notify("连接失败，点击查看详情")
+				}
+			}
+		}
 		// Read-only settings reflect a snapshot. Dismiss it on transition
-		// so a fallback or disconnect cannot leave obsolete ports on screen.
+		// so a mode change or disconnect cannot leave obsolete ports on screen.
 		if ui.page.Peek() != "连接记录" {
-			ui.page.Set("")
+			ui.closeSettings()
 		}
 		ui.log(logStatus + " (" + string(mode) + ")")
 	}
 	switch {
 	case state.Status == controller.Connected:
-		warning := state.Health.Warning()
+		warning := healthMessage(state.Health)
 		if state.Health.Refreshes > ui.lastHealth.Refreshes {
 			ui.log("Session refreshed")
 		}
 		if warning == "" && ui.lastHealth.Warning() != "" {
 			ui.log("Network checks recovered")
 		}
-		ui.setIssue(strings.TrimSpace(controller.ProxyWarning(state.ProxyIssue) + " " + warning))
+		ui.setIssue(strings.TrimSpace(systemProxyIssue(state.ProxyIssue) + "\n" + warning))
 	case state.Status == controller.Disconnected && state.Err != nil:
+		var probe *atrust.NodeProbeError
+		if ui.last != state.Status && errors.As(state.Err, &probe) {
+			ui.logAt(log.Warn, probe.Error())
+		}
 		ui.setIssue(connectionIssue(state.Err))
 	case ui.last == controller.Connected:
 		ui.setIssue("")
@@ -408,13 +482,39 @@ func (ui *sessionWindow) render() {
 	ui.lastHealth = state.Health
 }
 
+func healthMessage(h controller.Health) string {
+	var lines []string
+	if h.GatewayCheckFailed {
+		lines = append(lines, "网关身份验证失败，请断开并联系管理员")
+	}
+	if h.ProxyChanged {
+		lines = append(lines, "系统代理已更改或不可用，请检查后重新连接")
+	}
+	if h.UnavailableGroups > 0 {
+		lines = append(lines, fmt.Sprintf("正在重新连接 %d 个资源组", h.UnavailableGroups))
+	}
+	if h.DNSFailed {
+		lines = append(lines, "VPN 域名解析失败")
+	}
+	if h.RefreshFailed {
+		lines = append(lines, "登录信息刷新失败，正在重试")
+	}
+	if h.DomainFull {
+		lines = append(lines, "TUN 地址已用完，可改用手动代理")
+	}
+	if h.DomainWriteFailed {
+		lines = append(lines, "无法保存 TUN 地址，请检查磁盘空间")
+	}
+	return strings.Join(lines, "\n")
+}
+
 func connectionIssue(err error) string {
 	if message := systemProxyIssue(err); message != "" {
 		return message
 	}
 	var closeErr *core.TUNCloseError
 	if errors.As(err, &closeErr) {
-		return "TUN cleanup failed. Check network routes and DNS settings."
+		return "TUN 清理未完成，请检查网络路由和 DNS 设置"
 	}
 	var listen *net.OpError
 	var dns *net.DNSError
@@ -423,75 +523,77 @@ func connectionIssue(err error) string {
 	var path *os.PathError
 	switch {
 	case errors.Is(err, platform.ErrTUNAuthorizationCanceled):
-		return "TUN authorization canceled. Reconnect to approve access."
+		return "已取消 TUN 授权，请重新连接并允许访问"
 	case errors.Is(err, platform.ErrTUNRouteConflict):
-		return "TUN routes conflict. Disconnect the other VPN or use Manual proxy."
+		return "TUN 路由冲突，请断开其他 VPN 或使用手动代理"
 	case errors.Is(err, platform.ErrTUNHelperMissing), errors.Is(err, platform.ErrTUNHelperProtocol):
-		return "Install the TUN helper from the same release, then reconnect."
+		return "请安装与当前版本配套的 TUN 辅助程序后重新连接"
 	case errors.Is(err, platform.ErrTUNDNS):
-		return "TUN DNS unavailable. Check systemd-resolved and reconnect."
+		return "TUN 无法解析域名，请检查 systemd-resolved 后重新连接"
 	case errors.Is(err, platform.ErrTUNUplink):
-		return "Network changed or unavailable. Reconnect to use the current network."
+		return "网络已切换或不可用，请检查网络后重新连接"
 	case errors.Is(err, platform.ErrTUNPolicy):
-		return "TUN cannot use this route policy. Choose Manual proxy."
+		return "当前路由策略不支持 TUN，请选择手动代理"
 	case errors.Is(err, atrust.ErrInvalidClientData):
-		return "Saved session is invalid. Rename client-data.json and reconnect to sign in again."
+		return "登录信息已失效，请在设置中清除登录信息后重新连接"
 	case errors.As(err, &path) && errors.Is(err, os.ErrPermission):
-		return "Permission denied. Check access to the session directory and browser executable."
+		return "权限不足，请检查登录信息目录和浏览器程序的访问权限"
 	case errors.Is(err, platform.ErrDesktopTUN):
-		return "Linux TUN failed. Run hust-connect --check-tun and check authorization, routes and DNS."
+		return "无法启用 TUN，请检查授权、路由和 DNS 设置"
+	case errors.Is(err, hustauth.ErrBrowserUnsupported):
+		return "不支持此浏览器，请选择 Edge、Chrome 或 Chromium，或改用二维码"
 	case errors.Is(err, hustauth.ErrBrowserUnavailable):
-		return "Browser unavailable. Set its executable path or choose QR code in Settings."
+		return "未找到浏览器，请在登录设置中选择浏览器程序或改用二维码"
 	case errors.Is(err, hustauth.ErrBrowserStart):
-		return "Could not start the temporary sign-in browser. Try QR code in Settings."
+		return "无法启动浏览器，请在登录设置中改用二维码"
 	case errors.As(err, &probe):
-		return probe.Error()
+		return "未找到可用的隧道节点，请检查网络后重试"
 	case errors.As(err, &listen) && listen.Op == "listen":
-		return "Could not open the local proxy ports. Close other proxy clients and retry."
+		return "无法使用本地代理端口，请关闭其他代理软件后重试"
 	case errors.As(err, &path):
-		return "Could not access a local file. Check the browser path and session directory."
+		return "无法访问本地文件，请检查浏览器路径和登录信息目录"
 	case info.Certificate:
-		return "Could not verify the VPN server certificate. Check your network and system clock."
+		return "无法验证 VPN 服务器证书，请检查网络和系统时间"
 	}
 	timedOut := info.Timeout
 	if info.Stage != "" {
 		switch info.Stage {
 		case atrust.SetupGateway:
-			return "Could not read the VPN gateway configuration. Check your network and retry."
+			return "无法读取网关配置，请检查网络后重试"
 		case atrust.SetupSignIn:
 			if timedOut {
-				return "Campus sign-in timed out. Try again or switch sign-in methods in Settings."
+				return "登录超时，请重试或在登录设置中切换登录方式"
 			}
-			return "Campus sign-in failed. Try again or switch sign-in methods in Settings."
+			return "校园网登录失败，请重试或在登录设置中切换登录方式"
 		case atrust.SetupResources:
-			return "Signed in, but could not load your campus resource settings."
+			return "登录成功，但无法加载校内资源配置，请稍后重试"
 		case atrust.SetupTunnel:
-			return "A VPN node passed the probe, but tunnel setup or address assignment failed."
+			return "节点可用，但建立隧道或分配地址失败，请重新连接"
 		}
 	}
 	if errors.As(err, &dns) {
-		return "Could not resolve a server address. Check your DNS and retry."
+		return "无法解析服务器地址，请检查 DNS 设置后重试"
 	}
 	if timedOut {
-		return "The connection timed out. Check your network and retry."
+		return "连接超时，请检查网络后重试"
 	}
-	return "Connection ended with an error. Check your network and sign-in, then retry."
+	return "连接中断，请检查网络和登录状态后重试"
 }
 
 func systemProxyIssue(err error) string {
 	switch {
 	case errors.Is(err, systemproxy.ErrRecoveryBlocked):
-		return "Could not safely recover the previous system proxy before sign-in. Check your desktop proxy settings."
+		return "登录前无法安全恢复原系统代理，请检查系统代理设置"
 	case errors.Is(err, controller.ErrSystemProxyRestore):
-		return "Could not restore the previous system proxy. Check your desktop proxy settings."
+		return "无法恢复原系统代理，请检查系统代理设置"
 	case errors.Is(err, controller.ErrSystemProxyApply), errors.Is(err, controller.ErrSystemProxyPrepare):
-		return controller.ProxyWarning(err)
+		return "请检查系统代理设置\n可在网络模式中选择手动代理"
 	case errors.Is(err, systemproxy.ErrActive):
-		return "Another HUST Connect session is using the system proxy. Disconnect it and retry."
+		return "其他 HUST Connect 会话正在使用系统代理，请先断开"
 	case errors.Is(err, systemproxy.ErrConflict):
-		return "System proxy settings changed outside HUST Connect. Check your desktop proxy settings and retry."
+		return "系统代理已被其他程序更改，请检查系统代理设置后重试"
 	case errors.Is(err, systemproxy.ErrUnavailable):
-		return "Could not access the system proxy. Check your desktop proxy settings or choose Manual proxy in Settings."
+		return "无法访问系统代理，请检查系统代理设置或改用手动代理"
 	default:
 		return ""
 	}
@@ -524,14 +626,17 @@ func (ui *sessionWindow) updateFace(state controller.Snapshot, f face) {
 	case controller.Connecting:
 		status = "连接中"
 		detail = map[string]string{"gateway": "正在联系网关", "sign-in": "正在登录", "resources": "正在加载资源", "probe": "正在选择节点", "tunnel": "正在建立隧道", "system-proxy": "正在设置系统代理"}[state.Diagnostics.Stage]
+		if ui.browserLogin && state.Diagnostics.Stage == "sign-in" {
+			detail = "请在浏览器中完成登录"
+		}
 		if detail == "" {
 			detail = "正在准备连接"
 		}
-		travel, lamp = 42, 0xffb83a
+		travel, lamp = 43, 0xffb83a
 	case controller.Disconnecting:
-		status, travel, lamp = "断开中", 42, 0xffb83a
+		status, travel, lamp = "断开中", 43, 0xffb83a
 	case controller.Connected:
-		status, travel, lamp = "已连接", 84, 0x95e161
+		status, travel, lamp = "已连接", 86, 0x95e161
 		elapsed := int(state.Diagnostics.Online().Seconds())
 		detail = fmt.Sprintf("%02d:%02d:%02d", elapsed/3600, elapsed/60%60, elapsed%60)
 		if ui.networkMode(state) == controller.ModeManual {
@@ -540,15 +645,12 @@ func (ui *sessionWindow) updateFace(state controller.Snapshot, f face) {
 		if ui.issue != "" {
 			lamp = 0xffb83a
 			detail, interactive = "查看连接警告", true
-			if state.ProxyIssue != nil {
-				detail = "系统代理设置失败"
-			}
 		}
 	default:
 		if ui.recovering {
 			status = "检查代理中"
 		} else if ui.issue != "" {
-			status, detail, interactive, lamp = "连接失败", "查看错误详情", true, 0xff5429
+			status, detail, interactive, lamp = "连接失败", "查看错误详情", true, 0xe44038
 			if state.Err == nil {
 				status = "未连接"
 			}
@@ -564,13 +666,35 @@ func (ui *sessionWindow) updateFace(state controller.Snapshot, f face) {
 			case "cleanup":
 				detail = "清理未完成"
 			}
-			if errors.Is(state.Err, context.DeadlineExceeded) {
+			switch {
+			case errors.Is(state.Err, hustauth.ErrBrowserUnsupported):
+				detail = "不支持此浏览器"
+			case errors.Is(state.Err, hustauth.ErrBrowserUnavailable):
+				detail = "未找到可用浏览器"
+			case errors.Is(state.Err, hustauth.ErrBrowserStart):
+				detail = "无法启动浏览器"
+			case errors.Is(state.Err, controller.ErrSystemProxyRestore):
+				status, detail = "未连接", "清理未完成"
+			case errors.Is(state.Err, controller.ErrSystemProxyApply), errors.Is(state.Err, controller.ErrSystemProxyPrepare):
+				status, detail = "未连接", "系统代理设置失败"
+			case errors.Is(state.Err, context.DeadlineExceeded):
 				detail = "连接超时"
 			}
 		}
 	}
 	f.issue = ui.issue
 	f.status, f.detail, f.interactive, f.lamp, f.travel = status, detail, interactive, lamp, travel
+	if ui.tray != nil {
+		prev := ui.face.Peek()
+		if prev.lamp != f.lamp {
+			if err := ui.tray.SetIcon(trayIcon(f.lamp), false); err != nil {
+				ui.logAt(log.Warn, "Could not update tray icon")
+			}
+		}
+		if prev.trayTip() != f.trayTip() {
+			ui.tray.SetToolTip(f.trayTip())
+		}
+	}
 	ui.face.Set(f)
 }
 

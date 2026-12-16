@@ -26,13 +26,17 @@ func (w *sessionWindow) titleBar(dark bool) {
 			ui.Text(appTitle).Style(s.FontSize(16), titleFont, s.LetterSpacing(-.5))
 		})
 		control := func(label, icon string, hover s.Attr, tap func()) {
-			ui.ButtonBase().Label(label).Style(s.Width(34), s.Height(34), centered, s.Radius(9), hover).OnClick(tap).Children(func() {
+			ui.ButtonBase().Label(label).Tooltip(label).Style(s.Width(34), s.Height(34), centered, s.Radius(9), hover).OnClick(tap).Children(func() {
 				ui.Icon(glyph(icon)).Style(s.Width(18), s.Height(18))
 			})
 		}
-		control("Minimize window", "mini", s.Hover(s.Background(line)), func() { w.minimize() })
+		control("最小化", "mini", s.Hover(s.Background(line)), func() { w.minimize() })
 		ui.Box().Style(s.Width(1))
-		control("Close window", "x", s.Hover(s.Background(s.Hex("#d44d29")), s.TextColor(s.Hex("#ffffff"))), w.closeWindow)
+		closeLabel := "退出"
+		if w.trayItem != nil {
+			closeLabel = "关闭到后台"
+		}
+		control(closeLabel, "x", s.Hover(s.Background(s.Hex("#d44d29")), s.TextColor(s.Hex("#ffffff"))), w.closeWindow)
 		ui.Box().Style(at(17, titleHeight-1, homeWidth-34, 1), s.Background(line))
 		ui.Box().Style(at(17, titleHeight, homeWidth-34, 1), s.Background(rim))
 	})

@@ -150,3 +150,24 @@ func readSessionOwner(ctx context.Context, f *os.File) (string, error) {
 	}
 	return owner, nil
 }
+
+// ClearSession serializes removal with session refreshes. Leave the lock
+// inode in place so existing writers can observe that the session is gone.
+func ClearSession(ctx context.Context, path string) error {
+	f, _, err := openSessionLock(ctx, path+".session.lock")
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return errors.New("invalid session file")
+	}
+	return os.Remove(path)
+}

@@ -3,7 +3,20 @@
     <LinearLayout style="@style/Panel">
         <include layout="@layout/panel_heading" />
 
-        <TextView style="@style/Caption" android:text="@string/appearance" />
+        <Button android:id="@+id/clear_session" style="@style/PanelAction"
+            android:background="@drawable/well"
+            android:drawableStart="@drawable/ic_clear"
+            android:textColor="@color/vpn_error" android:text="@string/clear_session" />
+        <TextView android:id="@+id/clear_session_hint" style="@style/Caption"
+            android:layout_gravity="center_horizontal" android:visibility="gone"
+            android:text="@string/clear_session_hint" />
+
+        <Button android:id="@+id/notification_settings" style="@style/PanelAction"
+            android:layout_marginTop="10dp" android:background="@drawable/well"
+            android:drawableStart="@drawable/ic_bell" android:drawableEnd="@drawable/ic_next"
+            android:text="@string/notification_settings" />
+
+        <TextView style="@style/Caption" android:layout_marginTop="18dp" android:text="@string/appearance" />
         <RadioGroup android:id="@+id/appearance"
             android:layout_width="match_parent" android:layout_height="wrap_content"
             android:orientation="horizontal" android:padding="4dp"
@@ -12,29 +25,5 @@
             <RadioButton android:id="@+id/dark" style="@style/Segment" android:text="@string/dark" />
             <RadioButton android:id="@+id/system" style="@style/Segment" android:text="@string/system" />
         </RadioGroup>
-
-        <TextView style="@style/Caption" android:layout_marginTop="22dp" android:text="@string/system_settings" />
-        <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
-            android:orientation="vertical" android:background="@drawable/well">
-            <Button android:id="@+id/system_vpn_settings" style="@style/PanelAction"
-                android:drawableStart="@drawable/ic_network" android:drawableEnd="@drawable/ic_next"
-                android:text="@string/system_vpn_settings" />
-            <View style="@style/Rule" />
-            <Button android:id="@+id/notification_settings" style="@style/PanelAction"
-                android:drawableStart="@drawable/ic_bell" android:drawableEnd="@drawable/ic_next"
-                android:text="@string/notification_settings" />
-        </LinearLayout>
-
-        <TextView style="@style/Caption" android:layout_marginTop="22dp" android:text="@string/account" />
-        <LinearLayout android:id="@+id/settings_summary"
-            android:layout_width="match_parent" android:layout_height="wrap_content"
-            android:orientation="vertical" android:paddingVertical="6dp"
-            android:paddingHorizontal="14dp" android:background="@drawable/well" />
-        <Button android:id="@+id/clear_session" style="@style/PanelAction"
-            android:layout_marginTop="12dp" android:gravity="center"
-            android:textColor="@color/vpn_error" android:text="@string/clear_session" />
-        <TextView android:id="@+id/clear_session_hint" style="@style/Caption"
-            android:layout_gravity="center_horizontal" android:visibility="gone"
-            android:text="@string/clear_session_hint" />
     </LinearLayout>
 </ScrollView>

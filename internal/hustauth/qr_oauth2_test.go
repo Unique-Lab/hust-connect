@@ -95,10 +95,7 @@ func TestHUSTQRCallbackHandoff(t *testing.T) {
 	if err := session.start(ctx); err != nil {
 		t.Fatal(err)
 	}
-	ticks := make(chan time.Time, 2)
-	ticks <- time.Now()
-	ticks <- time.Now()
-	got, err := session.waitForQR(ctx, ticks, "mock-uuid")
+	got, err := session.waitForQR(ctx, time.Millisecond, "mock-uuid")
 	if err != nil || got != callback || requests != 5 {
 		t.Fatalf("callback = %q, error = %v, requests = %d", got, err, requests)
 	}
@@ -171,7 +168,7 @@ func TestHUSTQRWaitTimeout(t *testing.T) {
 	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
 	defer cancel()
 	session := hustQRSession{}
-	callback, err := session.waitForQR(ctx, nil, "mock-uuid")
+	callback, err := session.waitForQR(ctx, time.Hour, "mock-uuid")
 	if callback != "" || !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("timed out QR returned %q, %v", callback, err)
 	}
@@ -199,5 +196,27 @@ func TestQRBypassesLocalProxy(t *testing.T) {
 		default:
 			t.Fatalf("no CAS dial: %v", err)
 		}
+	}
+}
+
+func TestQRForegroundCheckDoesNotWaitForTicker(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	check := make(chan struct{}, 1)
+	check <- struct{}{}
+	login, _ := url.Parse(hustCASEndpoint + "/login")
+	const callback = hustVPNCallback + "?code=synthetic"
+	session := hustQRSession{
+		login: login, callback: hustVPNCallback, checkNow: check,
+		client: &http.Client{Transport: qrRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if req.URL.Path != "/cas/checkQRCodeScan" {
+				t.Fatalf("unexpected request path %s", req.URL.Path)
+			}
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"redirect_url":"` + callback + `"}`))}, nil
+		})},
+	}
+	got, err := session.waitForQR(ctx, time.Hour, "mock-uuid")
+	if err != nil || got != callback {
+		t.Fatalf("foreground check failed: %v", err)
 	}
 }

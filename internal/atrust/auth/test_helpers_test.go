@@ -19,9 +19,9 @@ func newTLSTestSession(server *httptest.Server) *Session {
 func newTLSTestSessionContext(ctx context.Context, server *httptest.Server) *Session {
 	roots := x509.NewCertPool()
 	roots.AddCert(server.Certificate())
-	return NewSessionContext(ctx, strings.TrimPrefix(server.URL, "https://"), roots, nil)
+	return NewSessionContext(ctx, strings.TrimPrefix(server.URL, "https://"), roots, nil, "")
 }
 
 func newDefaultTestSession(server string) *Session {
-	return NewSessionContext(context.Background(), server, nil, nil)
+	return NewSessionContext(context.Background(), server, nil, nil, "")
 }

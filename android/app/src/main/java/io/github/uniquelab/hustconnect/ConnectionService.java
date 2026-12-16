@@ -17,6 +17,7 @@ import android.net.NetworkCapabilities;
 import android.net.NetworkRequest;
 import android.net.VpnService;
 import android.os.Binder;
+import android.os.Build;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
@@ -37,6 +38,7 @@ import java.util.Objects;
 import java.util.TreeSet;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.function.Consumer;
 
 import mobile.Client;
 import mobile.ClientSnapshot;
@@ -50,30 +52,22 @@ public final class ConnectionService extends VpnService {
     private static final String CHANNEL = "connection";
     private static final int NOTIFICATION_ID = 1;
     private static final int LOG_LIMIT = 80;
-    private static final long[] RETRY_DELAYS_MS = {1000, 2000, 5000};
+    private final ConnectionPlan plan = new ConnectionPlan();
 
     private final Handler main = new Handler(Looper.getMainLooper());
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private final LocalBinder binder = new LocalBinder();
     private final ArrayDeque<LogEvent> events = new ArrayDeque<>();
     private Client client;
+    private LoginImage loginImage;
+    private long imageAttempt;
     private ConnectivityManager connectivity;
     private Network availableNetwork;
     private Uplink uplink;
     private boolean watchingNetwork;
     private boolean foreground;
-    private boolean wanted;
-    private boolean busy;
     private boolean destroyed;
-    private boolean startPending;
-    private boolean resetConnection;
-    private boolean recovering;
-    private int retries;
-    private long startAt;
-    private long startedAttemptID;
-    // Written on the main thread and checked by queued starts and Go callbacks.
-    private volatile long generation;
-    private String message = "";
+    private int message;
     private String notificationStatus;
 
     final class LocalBinder extends Binder {
@@ -81,8 +75,21 @@ public final class ConnectionService extends VpnService {
     }
 
     private record Uplink(Network network, String dns, String localPrefixes) {}
-    private long connectedAt;
-    record View(String status, String error, LoginRequest login, long connectedAt) {}
+    record View(ConnectionPlan.State status, int error, LoginRequest login, long connectedAt) {}
+
+    private View current = new View(ConnectionPlan.State.DISCONNECTED, 0, null, 0);
+    private final java.util.Set<Runnable> listeners = new java.util.HashSet<>();
+
+    void observe(Runnable listener) {
+        if (!listeners.add(listener)) return;
+        LoginRequest login = current.login();
+        if (login != null) {
+            client.checkLogin(login.attemptID());
+            wake();
+        }
+    }
+    void removeObserver(Runnable listener) { listeners.remove(listener); }
+    private void notifyViews() { listeners.forEach(Runnable::run); }
 
     private final ConnectivityManager.NetworkCallback networks = new ConnectivityManager.NetworkCallback() {
         @Override
@@ -154,14 +161,21 @@ public final class ConnectionService extends VpnService {
     private VPNPlatform platform(Network network, long owner) {
         return new VPNPlatform() {
             @Override
+            public void loginAuthorized() {
+                main.post(() -> {
+                    if (owner == plan.generation) wake();
+                });
+            }
+
+            @Override
             public boolean protectSocket(int fd) {
-                if (owner != generation || !protect(fd)) {
+                if (owner != plan.generation || !protect(fd)) {
                     return false;
                 }
                 // The duplicate shares the socket; Java closes only the duplicate.
                 try (ParcelFileDescriptor socket = ParcelFileDescriptor.fromFd(fd)) {
                     network.bindSocket(socket.getFileDescriptor());
-                    return owner == generation;
+                    return owner == plan.generation;
                 } catch (IOException | RuntimeException failure) {
                     return false;
                 }
@@ -169,7 +183,7 @@ public final class ConnectionService extends VpnService {
 
             @Override
             public int establishTUN(String address, String dns, String routes, int mtu) throws IOException {
-                if (owner != generation) {
+                if (owner != plan.generation) {
                     throw new IOException("The selected VPN network changed.");
                 }
                 Builder builder = new Builder()
@@ -186,7 +200,7 @@ public final class ConnectionService extends VpnService {
                     if (tun == null) {
                         throw new IOException("VPN permission was revoked");
                     }
-                    if (owner != generation) {
+                    if (owner != plan.generation) {
                         throw new IOException("The selected VPN network changed.");
                     }
                     return tun.detachFd();
@@ -209,15 +223,19 @@ public final class ConnectionService extends VpnService {
     @Override
     public void onCreate() {
         super.onCreate();
+        if (Build.VERSION.SDK_INT >= 29) {
+            loginImage = new LoginImage(this);
+            worker.execute(this::removeLoginImage);
+        }
         String traceTag = "HustConnectRoute";
         Mobile.setRouteLogger(Log.isLoggable(traceTag, Log.DEBUG)
                 ? line -> Log.d(traceTag, line)
                 : null);
         client = Mobile.newClient(new File(getNoBackupFilesDir(), "client-data.json").getPath());
         connectivity = getSystemService(ConnectivityManager.class);
-        logEvent("就绪");
+        logEvent(getString(R.string.ready));
         getSystemService(NotificationManager.class).createNotificationChannel(
-                new NotificationChannel(CHANNEL, "连接状态", NotificationManager.IMPORTANCE_LOW));
+                new NotificationChannel(CHANNEL, getString(R.string.connection_channel), NotificationManager.IMPORTANCE_LOW));
     }
 
     @Override
@@ -231,39 +249,34 @@ public final class ConnectionService extends VpnService {
         if (CONNECT.equals(action)) {
             if (prepare(this) != null) {
                 disconnect();
-                message = "请先允许 VPN 权限。";
-                logEvent(message, true);
+                message = R.string.permission_needed;
+                logEvent(getString(message), true);
+                notifyViews();
                 if (!foreground) {
                     stopSelf(startId);
                 }
                 return START_NOT_STICKY;
             }
             if (!foreground) {
-                notificationStatus = "连接中";
+                notificationStatus = getString(R.string.connecting);
                 try {
                     startForeground(NOTIFICATION_ID, notification(notificationStatus));
                     foreground = true;
                     watchNetwork();
                     logEvent(notificationStatus);
                 } catch (RuntimeException failure) {
-                    message = "无法启动 VPN 服务。";
-                    logEvent(message, true);
+                    message = R.string.service_failed;
+                    logEvent(getString(message), true);
                     foreground = false;
+                    notifyViews();
                     stopForeground(STOP_FOREGROUND_REMOVE);
                     stopSelf(startId);
                     return START_NOT_STICKY;
                 }
             }
-            if (!wanted && !busy && client.snapshot().status().equals("disconnected")) {
-                generation++;
-                wanted = true;
-                startPending = true;
-                resetConnection = false;
-                recovering = false;
-                retries = 0;
-                startAt = 0;
-                startedAttemptID = 0;
-                message = "";
+            if (!plan.wanted && !plan.busy && client.snapshot().status().equals("disconnected")) {
+                plan.connect(SystemClock.elapsedRealtime());
+                message = 0;
             }
             wake();
         } else if (DISCONNECT.equals(action) && foreground) {
@@ -275,14 +288,19 @@ public final class ConnectionService extends VpnService {
     }
 
     Client client() { return client; }
-    boolean busy() { return busy; }
-    boolean wantsConnection() { return wanted; }
-    String message() { return message; }
+    boolean busy() { return plan.busy; }
+    boolean wantsConnection() { return plan.wanted; }
+    int message() { return message; }
 
     record LogEvent(LocalTime time, String message, boolean warning, String raw) {}
 
     Iterable<LogEvent> logEvents() { return events; }
     LogEvent latestEvent() { return events.peekLast(); }
+
+    void clearLogs() {
+        events.clear();
+        notifyViews();
+    }
 
     String connectionLog() {
         return events.stream().map(LogEvent::raw).collect(java.util.stream.Collectors.joining("\n"));
@@ -302,73 +320,108 @@ public final class ConnectionService extends VpnService {
         events.addLast(new LogEvent(LocalTime.now(), event, warning, Mobile.formatLog(event, warning)));
     }
 
-    private static String connectionError(String errorCode) {
+    private int connectionError(String errorCode) {
         return switch (errorCode) {
-            case "" -> "";
-            case "login-canceled" -> "已取消登录。";
-            case "login-timeout" -> "登录超时，请重新连接。";
-            case "login-origin" -> "网关返回的登录地址不受支持。";
-            case "login-response" -> "未收到有效的登录授权。";
-            case "session-expired" -> "登录已过期，请重新连接。";
-            case "vpn-interface" -> "无法创建 VPN 接口。";
-            case "vpn-underlay" -> "当前网络不可用。";
-            case "gateway-certificate" -> "无法验证网关证书。";
-            case "gateway" -> "无法连接网关。";
-            case "sign-in" -> "网关登录失败。";
-            case "resources" -> "无法加载校园网访问规则。";
-            case "tunnel" -> "无法建立校园网连接。";
-            default -> "连接异常中断。";
+            case "" -> 0;
+            case "login-canceled" -> R.string.error_login_canceled;
+            case "login-timeout" -> R.string.error_login_timeout;
+            case "login-origin" -> R.string.error_login_origin;
+            case "login-response" -> R.string.error_login_response;
+            case "session-expired" -> R.string.error_session_expired;
+            case "vpn-interface" -> R.string.error_vpn_interface;
+            case "vpn-underlay" -> R.string.error_vpn_underlay;
+            case "gateway-certificate" -> R.string.error_gateway_certificate;
+            case "gateway" -> R.string.error_gateway;
+            case "sign-in" -> R.string.error_sign_in;
+            case "resources" -> R.string.error_resources;
+            case "tunnel" -> R.string.error_tunnel;
+            default -> R.string.error_connection;
         };
     }
 
-    View view() {
-        return view(client.snapshot());
-    }
+    View view() { return current; }
 
     private View view(ClientSnapshot snapshot) {
-        String state = status(snapshot.status());
-        if (!state.equals("connected")) {
-            connectedAt = 0;
-        } else if (connectedAt == 0) {
-            connectedAt = SystemClock.elapsedRealtime();
+        ConnectionPlan.State state = plan.status(snapshot.status(), uplink != null);
+        // Anchor once per connection so elapsedRealtime includes device sleep.
+        long start = 0;
+        if (state == ConnectionPlan.State.CONNECTED) {
+            start = current.status() == state ? current.connectedAt()
+                    : SystemClock.elapsedRealtime() - snapshot.onlineMillis();
         }
         return new View(state, connectionError(snapshot.errorCode()),
-                state.equals("connecting") ? snapshot.pendingLogin() : null, connectedAt);
+                state == ConnectionPlan.State.CONNECTING ? snapshot.pendingLogin() : null, start);
     }
 
-    private String status(String state) {
-        if (wanted && uplink == null) {
-            return "waiting-network";
+    static int label(ConnectionPlan.State state) {
+        return switch (state) {
+            case STARTING -> R.string.starting;
+            case CONNECTED -> R.string.connected;
+            case DISCONNECTED -> R.string.disconnected;
+            case CONNECTING -> R.string.connecting;
+            case DISCONNECTING -> R.string.disconnecting;
+            case WAITING_NETWORK -> R.string.waiting_network;
+            case RECONNECTING -> R.string.reconnecting;
+        };
+    }
+
+    private static boolean ready(LoginRequest request, long id) {
+        return request != null && request.attemptID() == id && "ready".equals(request.qrState());
+    }
+
+    void saveLoginImage(long id, Consumer<Boolean> done) {
+        if (destroyed || loginImage == null || !ready(current.login(), id)) {
+            done.accept(false);
+            return;
         }
-        if (wanted && (resetConnection || (recovering && startPending))) {
-            return "reconnecting";
+        imageAttempt = id;
+        worker.execute(() -> {
+            LoginRequest request = client.snapshot().pendingLogin();
+            boolean saved = ready(request, id) && loginImage.save(request.codePNG());
+            main.post(() -> {
+                if (destroyed || imageAttempt != id) return;
+                if (!saved || !ready(client.snapshot().pendingLogin(), id)) {
+                    clearLoginImage(id);
+                    done.accept(false);
+                    return;
+                }
+                done.accept(true);
+            });
+        });
+    }
+
+    void clearLoginImage(long id) {
+        if (imageAttempt == 0 || imageAttempt != id) return;
+        imageAttempt = 0;
+        worker.execute(this::removeLoginImage);
+    }
+
+    private void removeLoginImage() {
+        if (!loginImage.clear()) {
+            main.post(() -> {
+                logEvent(getString(R.string.qr_cleanup_failed), true);
+                notifyViews();
+            });
         }
-        if (!wanted && !state.equals("disconnected")) {
-            return "disconnecting";
-        }
-        if (wanted && state.equals("disconnected")) {
-            return "connecting";
-        }
-        return state;
     }
 
     void disconnect() {
-        generation++;
-        wanted = false;
-        startPending = false;
-        message = "";
+        clearLoginImage(imageAttempt);
+        plan.disconnect();
+        message = 0;
         wake();
     }
 
     void forget() {
-        if (busy || wanted || !client.snapshot().status().equals("disconnected")) {
+        if (plan.busy || plan.wanted || !client.snapshot().status().equals("disconnected")) {
             return;
         }
-        busy = true;
-        message = "";
+        plan.busy = true;
+        message = 0;
+        notifyViews();
         worker.execute(() -> {
             if (!client.clearSession()) {
-                finishAction("无法清除登录信息。", true);
+                finishAction(R.string.clear_failed);
                 return;
             }
             main.post(() -> {
@@ -381,7 +434,7 @@ public final class ConnectionService extends VpnService {
                     if (!destroyed) {
                         worker.execute(() -> {
                             cookies.flush();
-                            finishAction("已清除登录信息。", false);
+                            finishAction(R.string.cleared);
                         });
                     }
                 });
@@ -393,14 +446,9 @@ public final class ConnectionService extends VpnService {
         if (!watchingNetwork || destroyed || Objects.equals(uplink, replacement)) {
             return;
         }
-        generation++;
         uplink = replacement;
-        if (wanted) {
-            // The initial network is normal startup, not a recovery attempt.
-            resetConnection = startedAttemptID != 0 || busy;
-            recovering |= resetConnection;
-            startPending = true;
-            startAt = SystemClock.elapsedRealtime() + RETRY_DELAYS_MS[0];
+        plan.networkChanged(SystemClock.elapsedRealtime());
+        if (plan.wanted) {
             wake();
         }
     }
@@ -412,15 +460,13 @@ public final class ConnectionService extends VpnService {
         }
     }
 
-    private void finishAction(String result, boolean warning) {
+    private void finishAction(int result) {
         main.post(() -> {
             if (!destroyed) {
-                if (result != null) {
-                    message = result;
-                    logEvent(result, warning);
-                }
-                busy = false;
-                wake();
+                message = result;
+                logEvent(getString(result), result == R.string.clear_failed);
+                plan.busy = false;
+                notifyViews();
             }
         });
     }
@@ -430,15 +476,12 @@ public final class ConnectionService extends VpnService {
             if (destroyed) {
                 return;
             }
-            busy = false;
-            if (owner == generation) {
+            if (plan.finishStart(owner, attemptID)) {
                 if (attemptID == 0) {
-                    wanted = false;
-                    message = "无法启动 VPN。";
-                    logEvent(message, true);
+                    message = R.string.start_failed;
+                    logEvent(getString(message), true);
                 } else {
-                    startedAttemptID = attemptID;
-                    message = "";
+                    message = 0;
                 }
             }
             wake();
@@ -446,66 +489,31 @@ public final class ConnectionService extends VpnService {
     }
 
     private void updateConnection(ClientSnapshot snapshot) {
-        String state = snapshot.status();
-        boolean disconnected = state.equals("disconnected");
-        if (!wanted || resetConnection || uplink == null) {
-            if (!disconnected) {
-                if (!busy && !state.equals("disconnecting")) {
-                    busy = true;
-                    long owner = generation;
-                    worker.execute(() -> {
-                        boolean stopped = client.stop();
-                        main.post(() -> {
-                            if (!destroyed) {
-                                if (!stopped && owner == generation) {
-                                    message = "连接未完全清理。";
-                                    logEvent(message, true);
-                                }
-                                busy = false;
-                                wake();
-                            }
-                        });
-                    });
-                }
-                return;
-            }
-            if (!wanted || uplink == null || busy) {
-                return;
-            }
-            resetConnection = false;
-        }
-        if (busy) {
-            return;
-        }
-        if (state.equals("connected")) {
-            recovering = true;
-            retries = 0;
-        } else if (disconnected && startPending && SystemClock.elapsedRealtime() >= startAt) {
-            startPending = false;
-            busy = true;
-            Uplink selected = uplink;
-            long owner = generation;
+        ConnectionPlan.Action action = plan.next(snapshot.status(), uplink != null, snapshot.attemptID(),
+                snapshot.retryable(), SystemClock.elapsedRealtime());
+        long owner = plan.generation;
+        if (action == ConnectionPlan.Action.STOP) {
             worker.execute(() -> {
-                boolean started = owner == generation && client.startVPN(platform(selected.network(), owner),
+                boolean stopped = client.stop();
+                main.post(() -> {
+                    if (!destroyed) {
+                        if (!stopped && owner == plan.generation) {
+                            message = R.string.cleanup_failed;
+                            logEvent(getString(message), true);
+                        }
+                        plan.busy = false;
+                        wake();
+                    }
+                });
+            });
+        } else if (action == ConnectionPlan.Action.START) {
+            Uplink selected = uplink;
+            worker.execute(() -> {
+                boolean started = owner == plan.generation && client.startVPN(platform(selected.network(), owner),
                         selected.dns(), selected.localPrefixes());
                 finishStart(owner, started ? client.snapshot().attemptID() : 0);
             });
-        } else if (disconnected && !startPending) {
-            if (recovering && startedAttemptID != 0 && snapshot.attemptID() == startedAttemptID
-                    && retries < RETRY_DELAYS_MS.length && isRetryable(snapshot.errorCode())) {
-                startAt = SystemClock.elapsedRealtime() + RETRY_DELAYS_MS[retries++];
-                startPending = true;
-            } else {
-                wanted = false;
-            }
         }
-    }
-
-    private static boolean isRetryable(String code) {
-        return switch (code) {
-            case "gateway", "resources", "tunnel", "connection", "vpn-underlay" -> true;
-            default -> false;
-        };
     }
 
     private final Runnable updateForeground = new Runnable() {
@@ -516,29 +524,28 @@ public final class ConnectionService extends VpnService {
             }
             ClientSnapshot snapshot = client.snapshot();
             updateConnection(snapshot);
-            View view = view(snapshot);
-            String state = view.status();
-            if (state.equals("disconnected") && !busy) {
-                logEvent("未连接");
-                logEvent(view.error(), true);
+            current = view(snapshot);
+            if (imageAttempt != 0 && !ready(current.login(), imageAttempt)) clearLoginImage(imageAttempt);
+            ConnectionPlan.State state = current.status();
+            if (state == ConnectionPlan.State.DISCONNECTED && !plan.busy) {
+                logEvent(getString(R.string.disconnected));
+                if (current.error() != 0) {
+                    logEvent(getString(current.error()), current.error() != R.string.error_login_canceled);
+                }
+                notifyViews();
                 foreground = false;
                 unwatchNetwork();
                 stopForeground(STOP_FOREGROUND_REMOVE);
                 stopSelf();
                 return;
             }
-            String text = switch (state) {
-                case "connected" -> "已连接";
-                case "disconnecting" -> "断开中";
-                case "waiting-network" -> "等待网络";
-                case "reconnecting" -> "重连中";
-                default -> view.login() == null ? "连接中" : "请先登录";
-            };
+            String text = getString(current.login() == null ? label(state) : R.string.login_required);
             if (!text.equals(notificationStatus)) {
                 notificationStatus = text;
                 logEvent(text);
                 getSystemService(NotificationManager.class).notify(NOTIFICATION_ID, notification(text));
             }
+            notifyViews();
             main.postDelayed(this, 500);
         }
     };
@@ -556,7 +563,7 @@ public final class ConnectionService extends VpnService {
                 .setContentIntent(open)
                 .setOngoing(true)
                 .addAction(new Notification.Action.Builder(android.R.drawable.ic_menu_close_clear_cancel,
-                        "断开连接", stop).build())
+                        getString(R.string.disconnect), stop).build())
                 .build();
     }
 
@@ -565,8 +572,9 @@ public final class ConnectionService extends VpnService {
         main.post(() -> {
             if (!destroyed) {
                 disconnect();
-                message = "VPN 权限已撤销。";
-                logEvent(message, true);
+                message = R.string.permission_revoked;
+                logEvent(getString(message), true);
+                notifyViews();
             }
         });
     }
@@ -574,9 +582,11 @@ public final class ConnectionService extends VpnService {
     @Override
     public void onDestroy() {
         destroyed = true;
-        generation++;
+        listeners.clear();
+        plan.disconnect();
         unwatchNetwork();
         main.removeCallbacksAndMessages(null);
+        clearLoginImage(imageAttempt);
         worker.execute(client::stop);
         worker.shutdown();
         super.onDestroy();

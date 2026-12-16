@@ -29,6 +29,8 @@ type testVPNPlatform struct {
 	onEstablish          func()
 }
 
+func (p *testVPNPlatform) LoginAuthorized() {}
+
 func (p *testVPNPlatform) EstablishTUN(address, dns, routes string, mtu int32) (int32, error) {
 	p.address, p.dns, p.routes, p.mtu = address, dns, routes, mtu
 	if p.onEstablish != nil {

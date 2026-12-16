@@ -15,7 +15,7 @@
             android:text="@string/brand" android:textSize="21sp" android:fontFamily="@font/connect_semibold"
             android:textColor="@color/vpn_text" />
 
-        <Space android:layout_width="1dp" android:layout_height="40dp" android:layout_weight="1" />
+        <Space android:layout_width="1dp" android:layout_height="12dp" android:layout_weight="1" />
 
         <FrameLayout android:layout_width="match_parent" android:layout_height="wrap_content">
             <ImageView android:layout_width="18dp" android:layout_height="18dp"
@@ -38,14 +38,18 @@
             android:id="@+id/connection_detail"
             android:layout_width="match_parent" android:layout_height="wrap_content"
             android:layout_marginTop="6dp" android:gravity="center_horizontal"
-            android:fontFeatureSettings="tnum" android:lines="2" android:ellipsize="end" android:textSize="15sp"
+            android:minLines="2" android:minHeight="48dp" android:ellipsize="end" android:textSize="14sp"
             android:textColor="@color/vpn_muted" android:accessibilityLiveRegion="polite" />
 
         <FrameLayout
             android:id="@+id/power"
             android:layout_width="match_parent" android:layout_height="100dp"
-            android:layout_marginTop="10dp" android:background="@drawable/panel_track"
+            android:layout_marginTop="10dp"
             android:focusable="true" android:contentDescription="@string/connect">
+            <ImageView
+                android:layout_width="match_parent" android:layout_height="match_parent"
+                android:src="@drawable/panel_track" android:scaleType="fitCenter"
+                android:importantForAccessibility="no" />
             <ImageView
                 android:id="@+id/thumb"
                 android:layout_width="89dp" android:layout_height="87dp"
@@ -53,39 +57,35 @@
                 android:importantForAccessibility="no" />
         </FrameLayout>
 
-        <Space android:layout_width="1dp" android:layout_height="42dp" android:layout_weight="1.35" />
+        <Space android:layout_width="1dp" android:layout_height="14dp" android:layout_weight="1.35" />
 
-        <LinearLayout
-            android:id="@+id/network_mode"
-            android:layout_width="match_parent" android:layout_height="62dp"
-            android:paddingHorizontal="18dp" android:orientation="horizontal"
-            android:background="@drawable/panel_mode" android:gravity="center_vertical"
-            android:foreground="?android:attr/selectableItemBackground" android:focusable="true">
-            <TextView android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1"
-                android:drawableStart="@drawable/ic_network" android:drawablePadding="10dp"
-                android:drawableTint="@color/vpn_text" android:gravity="center_vertical"
-                android:text="@string/mode" android:textColor="@color/vpn_muted" android:textSize="16sp" />
-            <TextView android:layout_width="wrap_content" android:layout_height="wrap_content"
-                android:drawableEnd="@drawable/ic_next" android:drawablePadding="4dp"
-                android:drawableTint="@color/vpn_text" android:gravity="center_vertical"
-                android:text="@string/tun" android:textColor="@color/vpn_text" android:textSize="16sp" />
-        </LinearLayout>
+        <TextView
+            android:id="@+id/system_vpn"
+            android:layout_width="match_parent" android:layout_height="wrap_content" android:minHeight="62dp"
+            android:paddingHorizontal="18dp" android:gravity="start|center_vertical"
+            android:background="@drawable/panel_mode" android:foreground="?android:attr/selectableItemBackground"
+            android:drawableStart="@drawable/ic_network" android:drawableEnd="@drawable/ic_next"
+            android:drawablePadding="10dp" android:drawableTint="@color/vpn_text"
+            android:text="@string/system_vpn" android:textColor="@color/vpn_text" android:textSize="14sp"
+            android:focusable="true" />
 
-        <FrameLayout android:layout_width="match_parent" android:layout_height="52dp"
+        <LinearLayout android:orientation="horizontal" android:gravity="center_vertical"
+            android:layout_width="match_parent" android:layout_height="52dp"
             android:layout_marginTop="18dp">
-            <ImageButton android:id="@+id/logs" android:layout_gravity="start"
+            <ImageButton android:id="@+id/logs"
                 android:layout_width="52dp" android:layout_height="52dp"
                 android:background="@drawable/panel_key" android:src="@drawable/ic_logs"
                 android:foreground="?android:attr/selectableItemBackgroundBorderless"
-                android:tint="@color/vpn_text" android:contentDescription="@string/logs" />
-            <ImageView android:layout_width="118dp" android:layout_height="24dp"
-                android:layout_gravity="center" android:src="@drawable/panel_vents"
+                android:tint="@color/vpn_text" android:tooltipText="@string/logs" android:contentDescription="@string/logs" />
+            <ImageView android:layout_width="0dp" android:layout_weight="1" android:layout_height="24dp"
+                android:layout_marginHorizontal="10dp" android:scaleType="centerInside"
+                android:src="@drawable/panel_vents"
                 android:importantForAccessibility="no" />
-            <ImageButton android:id="@+id/settings" android:layout_gravity="end"
+            <ImageButton android:id="@+id/settings"
                 android:layout_width="52dp" android:layout_height="52dp"
                 android:background="@drawable/panel_key" android:src="@drawable/ic_settings"
                 android:foreground="?android:attr/selectableItemBackgroundBorderless"
-                android:tint="@color/vpn_text" android:contentDescription="@string/settings" />
-        </FrameLayout>
+                android:tint="@color/vpn_text" android:tooltipText="@string/settings" android:contentDescription="@string/settings" />
+        </LinearLayout>
     </LinearLayout>
 </ScrollView>

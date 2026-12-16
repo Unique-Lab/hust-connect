@@ -38,18 +38,19 @@ const (
 type Options struct {
 	// OnDiagnostics receives synchronous stage changes. Return promptly and
 	// do not wait for Stop here. Only publish signals readiness.
-	OnDiagnostics    func(Diagnostics)
-	progress         *progress
-	Mode             Mode
-	Gateway          string
-	TunnelServerName string
-	StateFile        string
-	SOCKSAddr        string
-	HTTPAddr         string
-	RootCAs          *x509.CertPool
-	LoginMethod      auth.LoginMethod
-	ChallengeHandler authchallenge.Handler
-	TUN              *TUNConfig
+	OnDiagnostics      func(Diagnostics)
+	progress           *progress
+	Mode               Mode
+	RequireSystemProxy bool // Abort system-proxy setup instead of keeping a manual proxy.
+	Gateway            string
+	TunnelServerName   string
+	StateFile          string
+	SOCKSAddr          string
+	HTTPAddr           string
+	RootCAs            *x509.CertPool
+	LoginMethod        auth.LoginMethod
+	ChallengeHandler   authchallenge.Handler
+	TUN                *TUNConfig
 }
 
 // TUNConfig supplies an underlay and opens the packet device once the
@@ -192,7 +193,7 @@ func runProxySession(ctx context.Context, opts Options, warning error, publish f
 			return err
 		}
 	}
-	return s.serve(ctx, lifetime, publish)
+	return s.serve(ctx, lifetime, opts.RequireSystemProxy, publish)
 }
 
 // proxySession owns every successfully acquired resource until close.
@@ -223,7 +224,7 @@ func (s *proxySession) prepare(ctx context.Context, opts Options, prepare func(c
 				return ctx.Err()
 			}
 			s.status.ProxyIssue = fmt.Errorf("%w: %w", ErrSystemProxyPrepare, err)
-			if errors.Is(err, systemproxy.ErrRecoveryBlocked) {
+			if opts.RequireSystemProxy || errors.Is(err, systemproxy.ErrRecoveryBlocked) {
 				return s.status.ProxyIssue
 			}
 			s.proxy = nil
@@ -234,7 +235,7 @@ func (s *proxySession) prepare(ctx context.Context, opts Options, prepare func(c
 	return nil
 }
 
-func (s *proxySession) serve(ctx, lifetime context.Context, publish func(Snapshot)) error {
+func (s *proxySession) serve(ctx, lifetime context.Context, requireSystemProxy bool, publish func(Snapshot)) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	s.workers.Go(func() { s.serveErr = s.listeners.Serve(lifetime, s.conn.DialContext); cancel() })
@@ -247,6 +248,9 @@ func (s *proxySession) serve(ctx, lifetime context.Context, publish func(Snapsho
 	})
 	if s.proxy != nil {
 		s.proxy = s.status.applyProxy(ctx, s.proxy, s.endpoint)
+		if requireSystemProxy && s.status.ProxyIssue != nil {
+			return s.status.ProxyIssue
+		}
 		if err := s.conn.Err(); err != nil {
 			return err
 		}
@@ -307,6 +311,7 @@ func connectionOptions(ctx context.Context, opts Options) (core.Options, error) 
 		OnStage:          func(stage atrust.SetupStage) error { return opts.progress.advance(ctx, string(stage)) },
 		Gateway:          opts.Gateway,
 		RootCAs:          opts.RootCAs,
+		IssuerCachePath:  opts.StateFile + ".issuer.der",
 		TunnelServerName: opts.TunnelServerName,
 		LoginMethod:      opts.LoginMethod,
 		ChallengeHandler: opts.ChallengeHandler,

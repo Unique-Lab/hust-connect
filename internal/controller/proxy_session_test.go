@@ -124,6 +124,45 @@ func TestSystemProxyApplyFailureKeepsLocalProxyServing(t *testing.T) {
 	}
 }
 
+func TestRequiredSystemProxyFailure(t *testing.T) {
+	for _, cause := range []error{ErrSystemProxyPrepare, ErrSystemProxyApply, ErrSystemProxyRestore} {
+		t.Run(cause.Error(), func(t *testing.T) {
+			socks, httpAddr := freeProxyAddresses(t)
+			opts := Options{Mode: ModeSystemProxy, RequireSystemProxy: true, SOCKSAddr: socks, HTTPAddr: httpAddr, StateFile: filepath.Join(t.TempDir(), "session")}
+			txn := &fakeProxyTransaction{applyErr: systemproxy.ErrConflict}
+			if cause == ErrSystemProxyRestore {
+				txn.rollbackErr = systemproxy.ErrConflict
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			err := runProxySession(ctx, opts, nil, func(Snapshot) { t.Error("published fallback"); cancel() }, func(context.Context) (proxyTransaction, error) {
+				if cause == ErrSystemProxyPrepare {
+					return nil, systemproxy.ErrUnavailable
+				}
+				return txn, nil
+			}, func(context.Context, core.Options) (proxyConnection, error) {
+				if cause == ErrSystemProxyPrepare {
+					t.Fatal("started login after prepare failure")
+				}
+				return &localTestConnection{}, nil
+			})
+			if !errors.Is(err, cause) {
+				t.Fatal(err)
+			}
+			if cause != ErrSystemProxyPrepare && !reflect.DeepEqual(txn.ops, []string{"apply", "rollback", "close"}) {
+				t.Fatal(txn.ops)
+			}
+			for _, addr := range []string{socks, httpAddr} {
+				l, err := net.Listen("tcp", addr)
+				if err != nil {
+					t.Fatal(err)
+				}
+				l.Close()
+			}
+		})
+	}
+}
+
 func TestSystemProxyRecoveryConflictBlocksBeforeLogin(t *testing.T) {
 	socksAddr, httpAddr := freeProxyAddresses(t)
 	err := runProxySession(t.Context(), Options{Mode: ModeSystemProxy, SOCKSAddr: socksAddr, HTTPAddr: httpAddr}, nil,

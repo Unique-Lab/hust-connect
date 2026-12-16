@@ -10,13 +10,26 @@ build_dir="$(mktemp -d)"
 trap 'rm -rf -- "$build_dir"' EXIT
 
 case "${1:-debug}" in
+    test) tasks=() ;;
     debug) tasks=(:app:assembleDebug) ;;
     release) tasks=(:app:assembleRelease) ;;
     all) tasks=(:app:assembleDebug :app:assembleRelease) ;;
     ci) tasks=(:app:assembleDebug :app:assembleRelease :app:lintRelease) ;;
-    *) echo "Usage: $0 [debug|release|all|ci]" >&2
+    *) echo "Usage: $0 [test|debug|release|all|ci]" >&2
        exit 2 ;;
 esac
+
+if [[ ${1:-debug} == ci || ${1:-debug} == test ]]; then
+    package=io/github/uniquelab/hustconnect
+    javac -d "$build_dir" "$repo/android/app/src/main/java/$package/ConnectionPlan.java" \
+        "$repo/android/app/src/test/java/$package/ConnectionPlanTest.java"
+    java -ea -cp "$build_dir" io.github.uniquelab.hustconnect.ConnectionPlanTest
+    if [[ ${1:-debug} == test ]]; then
+        cd "$repo/mobile"
+        go test -race -vet=all ./...
+        exit
+    fi
+fi
 
 cd "$repo/mobile"
 mobile_version="$(go list -m -f '{{.Version}}' golang.org/x/mobile)"

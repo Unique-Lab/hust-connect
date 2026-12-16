@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Unique-Lab/hust-connect/internal/atrust"
 	"github.com/Unique-Lab/hust-connect/internal/controller"
 	"github.com/Unique-Lab/hust-connect/internal/log"
 )
@@ -126,6 +127,16 @@ func statusName(status controller.Status) string {
 		return "disconnecting"
 	default:
 		return "disconnected"
+	}
+}
+
+// Retryable reports whether recovery may retry this failure after a connection loss.
+func (s *ClientSnapshot) Retryable() bool {
+	switch s.errorCode {
+	case string(atrust.SetupGateway), string(atrust.SetupResources), string(atrust.SetupTunnel), "connection", "vpn-underlay":
+		return true
+	default:
+		return false
 	}
 }
 

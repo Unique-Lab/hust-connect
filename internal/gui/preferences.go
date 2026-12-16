@@ -10,7 +10,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strings"
 
 	"github.com/Unique-Lab/hust-connect/internal/controller"
 	"github.com/Unique-Lab/hust-connect/internal/state"
@@ -26,7 +25,7 @@ type preferences struct {
 }
 
 func defaultPreferences(path string) preferences {
-	return preferences{path: path, Login: "browser", Mode: controller.ModeManual, Appearance: "system"}
+	return preferences{path: path, Login: "qr", Mode: controller.ModeSystemProxy, Appearance: "system"}
 }
 
 func loadPreferences() (preferences, error) {
@@ -52,11 +51,8 @@ func readPreferences(path string) (preferences, error) {
 		p.broken = data
 		return p, err
 	}
-	if p.Login != "qr" {
-		p.Login = "browser"
-	}
-	if !filepath.IsAbs(p.Browser) || strings.ContainsRune(p.Browser, 0) {
-		p.Browser = ""
+	if p.Login != "browser" {
+		p.Login = "qr"
 	}
 	if !slices.Contains(desktopModes(), p.Mode) {
 		p.Mode = controller.ModeManual
@@ -93,8 +89,7 @@ func (p *preferences) save() error {
 
 func (w *sessionWindow) save(p preferences) bool {
 	if err := p.save(); err != nil {
-		w.page.Set("")
-		w.showIssue("Could not save desktop settings.")
+		w.saveError.Set("无法保存设置，请检查文件权限")
 		return false
 	}
 	w.prefs = p

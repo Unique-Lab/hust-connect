@@ -198,6 +198,15 @@ func pendingLoginForTest(client *Client) *LoginRequest {
 
 func beginLogin(t *testing.T, client *Client, ctx context.Context, callback string) (*LoginRequest, <-chan loginResult) {
 	t.Helper()
+	request, result := beginQRLogin(t, client, ctx, callback)
+	if !client.SelectLogin(request.AttemptID(), false) {
+		t.Fatal("failed to open web login")
+	}
+	return pendingLoginForTest(client), result
+}
+
+func beginQRLogin(t *testing.T, client *Client, ctx context.Context, callback string) (*LoginRequest, <-chan loginResult) {
+	t.Helper()
 	result := make(chan loginResult, 1)
 	go func() {
 		response, err := client.handleLogin(authchallenge.ExternalLoginChallenge{
@@ -229,5 +238,68 @@ func TestMobileLogFormat(t *testing.T) {
 	stamp, body, _ := strings.Cut(strings.TrimPrefix(line, "INFO "), " [android] ")
 	if _, err := time.Parse("2006-01-02T15:04:05.000Z", stamp); err != nil || body != "one\\ntwo" {
 		t.Fatal(line)
+	}
+}
+
+func TestQRLoginRefreshAndWebFallback(t *testing.T) {
+	client := NewClient(t.TempDir() + "/state")
+	// The synthetic challenge has no authorization service, so QR must fail locally.
+	const callback = "https://vpn.test/callback"
+	first, result := beginQRLogin(t, client, t.Context(), callback)
+	if first.QRState() == "" || client.SubmitOAuthCallback(first.AttemptID(), callback+"?code=mock") {
+		t.Fatal("expected QR mode without web callback acceptance")
+	}
+	if !client.SelectLogin(first.AttemptID(), true) || client.CancelLogin(first.AttemptID()) {
+		t.Fatal("stale cancellation or failed refresh")
+	}
+	var refreshed int64
+	deadline := time.Now().Add(time.Second)
+	for {
+		next := pendingLoginForTest(client)
+		if next == nil || next.AttemptID() == first.AttemptID() {
+			t.Fatal("refresh did not replace the QR")
+		}
+		if next.QRState() == "failed" {
+			refreshed = next.AttemptID()
+			if !client.SelectLogin(next.AttemptID(), false) {
+				t.Fatal("could not switch to web")
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("QR failure did not reach UI")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	web := pendingLoginForTest(client)
+	if web.QRState() != "" || client.SelectLogin(refreshed, true) ||
+		client.submitCallback(refreshed, callback+"?code=mock", true) {
+		t.Fatal("stale QR affected web login")
+	}
+	if !client.CancelLogin(web.AttemptID()) || !errors.Is((<-result).err, errLoginCanceled) {
+		t.Fatal("wrong login active after fallback")
+	}
+}
+
+func TestForegroundCheckOnlyForCurrentReadyQR(t *testing.T) {
+	client := NewClient(t.TempDir() + "/state")
+	check := make(chan struct{}, 1)
+	client.pending = &loginAttempt{ctx: t.Context(), request: &LoginRequest{id: 4, qrState: "ready"}, checkNow: check}
+	client.CheckLogin(3)
+	if len(check) != 0 {
+		t.Fatal("stale page triggered a check")
+	}
+	client.CheckLogin(4)
+	client.CheckLogin(4)
+	if len(check) != 1 {
+		t.Fatal("expected one pending check")
+	}
+	<-check
+	for _, state := range []string{"loading", "failed", ""} {
+		client.pending.request.qrState = state
+		client.CheckLogin(4)
+		if len(check) != 0 {
+			t.Fatal("unexpected check for inactive QR")
+		}
 	}
 }

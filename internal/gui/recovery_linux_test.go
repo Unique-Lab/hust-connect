@@ -42,7 +42,7 @@ func TestWindowRechecksRecoveryOnButtonAndTray(t *testing.T) {
 		}
 		start()
 		waitFor(t, events, func() bool {
-			return session.State().Status == controller.Disconnected && strings.Contains(ui.issue, "recover the previous")
+			return session.State().Status == controller.Disconnected && strings.Contains(ui.issue, "恢复原系统代理")
 		})
 		if !errors.Is(session.State().Err, systemproxy.ErrRecoveryBlocked) {
 			t.Fatal(session.State().Err)
@@ -52,7 +52,10 @@ func TestWindowRechecksRecoveryOnButtonAndTray(t *testing.T) {
 		}
 		start()
 		waitFor(t, events, func() bool {
-			return session.State().Status == controller.Disconnected && strings.Contains(ui.issue, "local file")
+			return session.State().Status == controller.Disconnected && ui.face.Peek().detail == "系统代理设置失败"
 		})
+		if !errors.Is(session.State().Err, controller.ErrSystemProxyPrepare) || ui.face.Peek().status != "未连接" {
+			t.Fatal(session.State().Err, ui.face.Peek())
+		}
 	}
 }

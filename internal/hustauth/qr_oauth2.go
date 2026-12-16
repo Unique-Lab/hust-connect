@@ -47,6 +47,7 @@ func (h *handler) qrOAuth2(ctx context.Context, challenge authchallenge.External
 	transport.Proxy = nil
 	defer transport.CloseIdleConnections()
 	session := &hustQRSession{
+		checkNow: h.checkNow,
 		client: &http.Client{
 			Transport: transport,
 			Jar:       jar,
@@ -89,35 +90,39 @@ func (h *handler) presentAndWaitForQR(ctx context.Context, session *hustQRSessio
 		return "", err
 	}
 
-	ticker := time.NewTicker(3 * time.Second)
-	defer ticker.Stop()
-	return session.waitForQR(ctx, ticker.C, id)
+	return session.waitForQR(ctx, 3*time.Second, id)
 }
 
-func (s *hustQRSession) waitForQR(ctx context.Context, ticks <-chan time.Time, id string) (string, error) {
+func (s *hustQRSession) waitForQR(ctx context.Context, interval time.Duration, id string) (string, error) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return "", fmt.Errorf("HUST QR login ended: %w", ctx.Err())
-		case <-ticks:
-			redirect, err := s.poll(ctx, id)
-			if err != nil {
-				return "", err
-			}
-			switch redirect {
-			case "":
-				continue
-			case "http://one.hust.edu.cn/", "https://one.hust.edu.cn/", "http://one.hust.edu.cn", "https://one.hust.edu.cn":
-				// Without a service, CAS sets the login cookie and points to the portal.
-				// Resume the validated OAuth2 login once without visiting the portal.
-				redirect = s.login.String()
-			}
-			return s.follow(ctx, redirect)
+		case <-s.checkNow:
+			// Restart the interval so a scheduled tick won't immediately repeat the check.
+			ticker.Reset(interval)
+		case <-ticker.C:
 		}
+		redirect, err := s.poll(ctx, id)
+		if err != nil {
+			return "", err
+		}
+		switch redirect {
+		case "":
+			continue
+		case "http://one.hust.edu.cn/", "https://one.hust.edu.cn/", "http://one.hust.edu.cn", "https://one.hust.edu.cn":
+			// Without a service, CAS sets the login cookie and points to the portal.
+			// Resume the validated OAuth2 login once without visiting the portal.
+			redirect = s.login.String()
+		}
+		return s.follow(ctx, redirect)
 	}
 }
 
 type hustQRSession struct {
+	checkNow <-chan struct{}
 	client   *http.Client
 	login    *url.URL
 	callback string

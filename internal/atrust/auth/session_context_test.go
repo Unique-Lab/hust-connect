@@ -25,7 +25,7 @@ func (blockingRoundTripper) RoundTrip(req *http.Request) (*http.Response, error)
 
 func TestNewSessionContextCancelsRequest(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
-	session := NewSessionContext(ctx, "vpn.example", nil, nil)
+	session := NewSessionContext(ctx, "vpn.example", nil, nil, "")
 	session.client.Transport = blockingRoundTripper{}
 	done := make(chan error, 1)
 	go func() {

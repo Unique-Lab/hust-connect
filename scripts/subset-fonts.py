@@ -1,9 +1,10 @@
 # SPDX-FileCopyrightText: 2026 hc authors
 # SPDX-License-Identifier: AGPL-3.0-only
-"""Refresh checked-in fonts with fontTools (and brotli for WOFF2).
+"""Refresh checked-in fonts with fontTools, brotli and ttfautohint-py.
 
-Run from the repository root. Both platforms ship the same two faces.
+Run from the repository root. Both platforms share the body, title and clock fonts.
   python3 scripts/subset-fonts.py gui InterVariable.woff2 NotoSansSC_VF.ttf
+  python3 scripts/subset-fonts.py mono JetBrainsMonoNL-Regular.ttf
   python3 scripts/subset-fonts.py android /usr/share/fonts/opentype/noto
 """
 
@@ -56,7 +57,7 @@ def load_subset(path, weight, codes):
     return font
 
 
-def save_face(font, name):
+def save_face(font, name, *, hint=False):
     # The Latin subset's original coverage no longer describes the merged font.
     os2 = font["OS/2"]
     os2.recalcUnicodeRanges(font)
@@ -65,11 +66,21 @@ def save_face(font, name):
         os2.fsSelection &= ~(1 << 6)  # REGULAR
     path = FONTS / f"Connect-{name}.ttf"
     font.save(path)
+    if hint:
+        hint_font(path)
     (ANDROID / f"res/font/connect_{name.lower()}.ttf").write_bytes(path.read_bytes())
 
 
 def android_chars():
     return characters(p for p in ANDROID.rglob("*") if p.suffix in (".java", ".xml"))
+
+
+def hint_font(path):
+    from ttfautohint import ttfautohint
+
+    data = ttfautohint(in_buffer=path.read_bytes(), hinting_range_max=20,
+                       hinting_limit=20, epoch=0)
+    path.write_bytes(data)
 
 
 def desktop_fonts(inter, noto):
@@ -86,7 +97,24 @@ def desktop_fonts(inter, noto):
         for record in font["name"].names:
             if record.nameID in names:
                 record.string = names[record.nameID].encode(record.getEncoding())
-        save_face(font, name)
+        save_face(font, name, hint=True)
+
+
+def clock_font(path):
+    font = TTFont(path, recalcTimestamp=False)
+    sub = subset.Subsetter()
+    sub.populate(text="0123456789: ")
+    sub.subset(font)
+    names = {1: "HC Connect Mono", 2: "Regular", 3: "HCConnectMono-Regular",
+             4: "HC Connect Mono Regular", 6: "HCConnectMono-Regular",
+             16: "HC Connect Mono", 17: "Regular"}
+    for record in font["name"].names:
+        if record.nameID in names:
+            record.string = names[record.nameID].encode(record.getEncoding())
+    path = FONTS / "Connect-Mono.ttf"
+    font.save(path)
+    (ANDROID / "res/font/connect_mono.ttf").write_bytes(path.read_bytes())
+    (ANDROID / "assets/OFL.txt").write_bytes((FONTS / "OFL.txt").read_bytes())
 
 
 def android_fonts(directory):
@@ -103,6 +131,8 @@ def android_fonts(directory):
 if __name__ == "__main__":
     if len(sys.argv) == 4 and sys.argv[1] == "gui":
         desktop_fonts(*sys.argv[2:])
+    elif len(sys.argv) == 3 and sys.argv[1] == "mono":
+        clock_font(sys.argv[2])
     elif len(sys.argv) == 3 and sys.argv[1] == "android":
         android_fonts(Path(sys.argv[2]))
     else:

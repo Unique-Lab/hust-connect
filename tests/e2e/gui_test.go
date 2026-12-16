@@ -118,6 +118,14 @@ func launchGUI(t *testing.T, ctx context.Context, l *lab) *guiWindow {
 		t.Fatal(err)
 	}
 	g.seed(t, filepath.Join(dir, "client-data.json"))
+	// Xvfb has no desktop proxy service. Chrome uses the local proxy directly.
+	configDir := filepath.Join(l.dir, ".config", "hust-connect")
+	if err := os.MkdirAll(configDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(configDir, "desktop.json"), []byte(`{"network-mode":"manual"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
 	xvfb := exec.CommandContext(ctx, "/Xvfb", "-displayfd", "1", "-screen", "0", "1280x960x24", "-nolisten", "tcp")
 	out, err := xvfb.StdoutPipe()
 	if err != nil {
