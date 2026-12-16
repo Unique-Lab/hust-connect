@@ -4,7 +4,7 @@
     android:layout_marginBottom="12dp">
     <TextView android:id="@+id/panel_title"
         android:layout_width="0dp" android:layout_weight="1" android:layout_height="wrap_content"
-        android:textSize="22sp" android:fontFamily="@font/connect_semibold" android:textColor="@color/vpn_text" />
+        android:textSize="18sp" android:fontFamily="@font/connect_semibold" android:textColor="@color/vpn_text" />
     <ImageButton android:id="@+id/panel_close"
         android:layout_width="48dp" android:layout_height="48dp"
         android:layout_marginEnd="-10dp" android:src="@drawable/ic_close"

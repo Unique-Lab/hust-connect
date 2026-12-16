@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """Refresh checked-in fonts with fontTools, brotli and ttfautohint-py.
 
-Run from the repository root. Both platforms share the body and title fonts. Mono is desktop only.
+Run from the repository root. Both platforms share the body, title and clock fonts.
   python3 scripts/subset-fonts.py gui InterVariable.woff2 NotoSansSC_VF.ttf
   python3 scripts/subset-fonts.py mono JetBrainsMonoNL-Regular.ttf
   python3 scripts/subset-fonts.py android /usr/share/fonts/opentype/noto
@@ -57,7 +57,7 @@ def load_subset(path, weight, codes):
     return font
 
 
-def save_face(font, name):
+def save_face(font, name, *, hint=False):
     # The Latin subset's original coverage no longer describes the merged font.
     os2 = font["OS/2"]
     os2.recalcUnicodeRanges(font)
@@ -66,6 +66,8 @@ def save_face(font, name):
         os2.fsSelection &= ~(1 << 6)  # REGULAR
     path = FONTS / f"Connect-{name}.ttf"
     font.save(path)
+    if hint:
+        hint_font(path)
     (ANDROID / f"res/font/connect_{name.lower()}.ttf").write_bytes(path.read_bytes())
 
 
@@ -73,7 +75,7 @@ def android_chars():
     return characters(p for p in ANDROID.rglob("*") if p.suffix in (".java", ".xml"))
 
 
-def hint_desktop_font(path):
+def hint_font(path):
     from ttfautohint import ttfautohint
 
     data = ttfautohint(in_buffer=path.read_bytes(), hinting_range_max=20,
@@ -95,8 +97,7 @@ def desktop_fonts(inter, noto):
         for record in font["name"].names:
             if record.nameID in names:
                 record.string = names[record.nameID].encode(record.getEncoding())
-        save_face(font, name)
-        hint_desktop_font(FONTS / f"Connect-{name}.ttf")
+        save_face(font, name, hint=True)
 
 
 def clock_font(path):
@@ -110,7 +111,10 @@ def clock_font(path):
     for record in font["name"].names:
         if record.nameID in names:
             record.string = names[record.nameID].encode(record.getEncoding())
-    font.save(FONTS / "Connect-Mono.ttf")
+    path = FONTS / "Connect-Mono.ttf"
+    font.save(path)
+    (ANDROID / "res/font/connect_mono.ttf").write_bytes(path.read_bytes())
+    (ANDROID / "assets/OFL.txt").write_bytes((FONTS / "OFL.txt").read_bytes())
 
 
 def android_fonts(directory):

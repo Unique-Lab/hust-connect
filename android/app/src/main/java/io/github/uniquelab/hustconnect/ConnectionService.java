@@ -17,6 +17,7 @@ import android.net.NetworkCapabilities;
 import android.net.NetworkRequest;
 import android.net.VpnService;
 import android.os.Binder;
+import android.os.Build;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
@@ -37,6 +38,7 @@ import java.util.Objects;
 import java.util.TreeSet;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.function.Consumer;
 
 import mobile.Client;
 import mobile.ClientSnapshot;
@@ -57,13 +59,15 @@ public final class ConnectionService extends VpnService {
     private final LocalBinder binder = new LocalBinder();
     private final ArrayDeque<LogEvent> events = new ArrayDeque<>();
     private Client client;
+    private LoginImage loginImage;
+    private long imageAttempt;
     private ConnectivityManager connectivity;
     private Network availableNetwork;
     private Uplink uplink;
     private boolean watchingNetwork;
     private boolean foreground;
     private boolean destroyed;
-    private String message = "";
+    private int message;
     private String notificationStatus;
 
     final class LocalBinder extends Binder {
@@ -71,12 +75,19 @@ public final class ConnectionService extends VpnService {
     }
 
     private record Uplink(Network network, String dns, String localPrefixes) {}
-    record View(ConnectionPlan.State status, String error, LoginRequest login, long connectedAt) {}
+    record View(ConnectionPlan.State status, int error, LoginRequest login, long connectedAt) {}
 
-    private View current = new View(ConnectionPlan.State.DISCONNECTED, "", null, 0);
+    private View current = new View(ConnectionPlan.State.DISCONNECTED, 0, null, 0);
     private final java.util.Set<Runnable> listeners = new java.util.HashSet<>();
 
-    void observe(Runnable listener) { listeners.add(listener); }
+    void observe(Runnable listener) {
+        if (!listeners.add(listener)) return;
+        LoginRequest login = current.login();
+        if (login != null) {
+            client.checkLogin(login.attemptID());
+            wake();
+        }
+    }
     void removeObserver(Runnable listener) { listeners.remove(listener); }
     private void notifyViews() { listeners.forEach(Runnable::run); }
 
@@ -150,6 +161,13 @@ public final class ConnectionService extends VpnService {
     private VPNPlatform platform(Network network, long owner) {
         return new VPNPlatform() {
             @Override
+            public void loginAuthorized() {
+                main.post(() -> {
+                    if (owner == plan.generation) wake();
+                });
+            }
+
+            @Override
             public boolean protectSocket(int fd) {
                 if (owner != plan.generation || !protect(fd)) {
                     return false;
@@ -205,6 +223,10 @@ public final class ConnectionService extends VpnService {
     @Override
     public void onCreate() {
         super.onCreate();
+        if (Build.VERSION.SDK_INT >= 29) {
+            loginImage = new LoginImage(this);
+            worker.execute(this::removeLoginImage);
+        }
         String traceTag = "HustConnectRoute";
         Mobile.setRouteLogger(Log.isLoggable(traceTag, Log.DEBUG)
                 ? line -> Log.d(traceTag, line)
@@ -227,8 +249,8 @@ public final class ConnectionService extends VpnService {
         if (CONNECT.equals(action)) {
             if (prepare(this) != null) {
                 disconnect();
-                message = getString(R.string.permission_needed);
-                logEvent(message, true);
+                message = R.string.permission_needed;
+                logEvent(getString(message), true);
                 notifyViews();
                 if (!foreground) {
                     stopSelf(startId);
@@ -243,8 +265,8 @@ public final class ConnectionService extends VpnService {
                     watchNetwork();
                     logEvent(notificationStatus);
                 } catch (RuntimeException failure) {
-                    message = getString(R.string.service_failed);
-                    logEvent(message, true);
+                    message = R.string.service_failed;
+                    logEvent(getString(message), true);
                     foreground = false;
                     notifyViews();
                     stopForeground(STOP_FOREGROUND_REMOVE);
@@ -254,7 +276,7 @@ public final class ConnectionService extends VpnService {
             }
             if (!plan.wanted && !plan.busy && client.snapshot().status().equals("disconnected")) {
                 plan.connect(SystemClock.elapsedRealtime());
-                message = "";
+                message = 0;
             }
             wake();
         } else if (DISCONNECT.equals(action) && foreground) {
@@ -268,12 +290,17 @@ public final class ConnectionService extends VpnService {
     Client client() { return client; }
     boolean busy() { return plan.busy; }
     boolean wantsConnection() { return plan.wanted; }
-    String message() { return message; }
+    int message() { return message; }
 
     record LogEvent(LocalTime time, String message, boolean warning, String raw) {}
 
     Iterable<LogEvent> logEvents() { return events; }
     LogEvent latestEvent() { return events.peekLast(); }
+
+    void clearLogs() {
+        events.clear();
+        notifyViews();
+    }
 
     String connectionLog() {
         return events.stream().map(LogEvent::raw).collect(java.util.stream.Collectors.joining("\n"));
@@ -293,22 +320,22 @@ public final class ConnectionService extends VpnService {
         events.addLast(new LogEvent(LocalTime.now(), event, warning, Mobile.formatLog(event, warning)));
     }
 
-    private String connectionError(String errorCode) {
+    private int connectionError(String errorCode) {
         return switch (errorCode) {
-            case "" -> "";
-            case "login-canceled" -> getString(R.string.error_login_canceled);
-            case "login-timeout" -> getString(R.string.error_login_timeout);
-            case "login-origin" -> getString(R.string.error_login_origin);
-            case "login-response" -> getString(R.string.error_login_response);
-            case "session-expired" -> getString(R.string.error_session_expired);
-            case "vpn-interface" -> getString(R.string.error_vpn_interface);
-            case "vpn-underlay" -> getString(R.string.error_vpn_underlay);
-            case "gateway-certificate" -> getString(R.string.error_gateway_certificate);
-            case "gateway" -> getString(R.string.error_gateway);
-            case "sign-in" -> getString(R.string.error_sign_in);
-            case "resources" -> getString(R.string.error_resources);
-            case "tunnel" -> getString(R.string.error_tunnel);
-            default -> getString(R.string.error_connection);
+            case "" -> 0;
+            case "login-canceled" -> R.string.error_login_canceled;
+            case "login-timeout" -> R.string.error_login_timeout;
+            case "login-origin" -> R.string.error_login_origin;
+            case "login-response" -> R.string.error_login_response;
+            case "session-expired" -> R.string.error_session_expired;
+            case "vpn-interface" -> R.string.error_vpn_interface;
+            case "vpn-underlay" -> R.string.error_vpn_underlay;
+            case "gateway-certificate" -> R.string.error_gateway_certificate;
+            case "gateway" -> R.string.error_gateway;
+            case "sign-in" -> R.string.error_sign_in;
+            case "resources" -> R.string.error_resources;
+            case "tunnel" -> R.string.error_tunnel;
+            default -> R.string.error_connection;
         };
     }
 
@@ -338,9 +365,50 @@ public final class ConnectionService extends VpnService {
         };
     }
 
+    private static boolean ready(LoginRequest request, long id) {
+        return request != null && request.attemptID() == id && "ready".equals(request.qrState());
+    }
+
+    void saveLoginImage(long id, Consumer<Boolean> done) {
+        if (destroyed || loginImage == null || !ready(current.login(), id)) {
+            done.accept(false);
+            return;
+        }
+        imageAttempt = id;
+        worker.execute(() -> {
+            LoginRequest request = client.snapshot().pendingLogin();
+            boolean saved = ready(request, id) && loginImage.save(request.codePNG());
+            main.post(() -> {
+                if (destroyed || imageAttempt != id) return;
+                if (!saved || !ready(client.snapshot().pendingLogin(), id)) {
+                    clearLoginImage(id);
+                    done.accept(false);
+                    return;
+                }
+                done.accept(true);
+            });
+        });
+    }
+
+    void clearLoginImage(long id) {
+        if (imageAttempt == 0 || imageAttempt != id) return;
+        imageAttempt = 0;
+        worker.execute(this::removeLoginImage);
+    }
+
+    private void removeLoginImage() {
+        if (!loginImage.clear()) {
+            main.post(() -> {
+                logEvent(getString(R.string.qr_cleanup_failed), true);
+                notifyViews();
+            });
+        }
+    }
+
     void disconnect() {
+        clearLoginImage(imageAttempt);
         plan.disconnect();
-        message = "";
+        message = 0;
         wake();
     }
 
@@ -349,11 +417,11 @@ public final class ConnectionService extends VpnService {
             return;
         }
         plan.busy = true;
-        message = "";
+        message = 0;
         notifyViews();
         worker.execute(() -> {
             if (!client.clearSession()) {
-                finishAction(getString(R.string.clear_failed), true);
+                finishAction(R.string.clear_failed);
                 return;
             }
             main.post(() -> {
@@ -366,7 +434,7 @@ public final class ConnectionService extends VpnService {
                     if (!destroyed) {
                         worker.execute(() -> {
                             cookies.flush();
-                            finishAction(getString(R.string.cleared), false);
+                            finishAction(R.string.cleared);
                         });
                     }
                 });
@@ -392,13 +460,11 @@ public final class ConnectionService extends VpnService {
         }
     }
 
-    private void finishAction(String result, boolean warning) {
+    private void finishAction(int result) {
         main.post(() -> {
             if (!destroyed) {
-                if (result != null) {
-                    message = result;
-                    logEvent(result, warning);
-                }
+                message = result;
+                logEvent(getString(result), result == R.string.clear_failed);
                 plan.busy = false;
                 notifyViews();
             }
@@ -412,10 +478,10 @@ public final class ConnectionService extends VpnService {
             }
             if (plan.finishStart(owner, attemptID)) {
                 if (attemptID == 0) {
-                    message = getString(R.string.start_failed);
-                    logEvent(message, true);
+                    message = R.string.start_failed;
+                    logEvent(getString(message), true);
                 } else {
-                    message = "";
+                    message = 0;
                 }
             }
             wake();
@@ -432,8 +498,8 @@ public final class ConnectionService extends VpnService {
                 main.post(() -> {
                     if (!destroyed) {
                         if (!stopped && owner == plan.generation) {
-                            message = getString(R.string.cleanup_failed);
-                            logEvent(message, true);
+                            message = R.string.cleanup_failed;
+                            logEvent(getString(message), true);
                         }
                         plan.busy = false;
                         wake();
@@ -459,10 +525,13 @@ public final class ConnectionService extends VpnService {
             ClientSnapshot snapshot = client.snapshot();
             updateConnection(snapshot);
             current = view(snapshot);
+            if (imageAttempt != 0 && !ready(current.login(), imageAttempt)) clearLoginImage(imageAttempt);
             ConnectionPlan.State state = current.status();
             if (state == ConnectionPlan.State.DISCONNECTED && !plan.busy) {
                 logEvent(getString(R.string.disconnected));
-                logEvent(current.error(), true);
+                if (current.error() != 0) {
+                    logEvent(getString(current.error()), current.error() != R.string.error_login_canceled);
+                }
                 notifyViews();
                 foreground = false;
                 unwatchNetwork();
@@ -503,8 +572,8 @@ public final class ConnectionService extends VpnService {
         main.post(() -> {
             if (!destroyed) {
                 disconnect();
-                message = getString(R.string.permission_revoked);
-                logEvent(message, true);
+                message = R.string.permission_revoked;
+                logEvent(getString(message), true);
                 notifyViews();
             }
         });
@@ -517,6 +586,7 @@ public final class ConnectionService extends VpnService {
         plan.disconnect();
         unwatchNetwork();
         main.removeCallbacksAndMessages(null);
+        clearLoginImage(imageAttempt);
         worker.execute(client::stop);
         worker.shutdown();
         super.onDestroy();

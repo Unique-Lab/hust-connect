@@ -8,6 +8,7 @@ require (
 )
 
 require (
+	github.com/boombuler/barcode v1.1.1 // indirect
 	github.com/google/btree v1.1.3 // indirect
 	golang.org/x/exp v0.0.0-20261214193729-c46b427933ef // indirect
 	golang.org/x/mobile v0.0.0-20261210021432-8278c22f72ca // indirect

@@ -32,6 +32,7 @@ var (
 // VPNPlatform supplies the Android TUN and binds sockets to one physical network.
 // EstablishTUN transfers ownership of the nonblocking descriptor on success.
 type VPNPlatform interface {
+	LoginAuthorized()
 	EstablishTUN(address, dns, routes string, mtu int32) (int32, error)
 	ProtectSocket(fd int32) bool
 }
@@ -60,11 +61,17 @@ func (c *Client) StartVPN(platform VPNPlatform, publicDNS, localPrefixes string)
 	upstream := netip.AddrPortFrom(server, 53)
 	dialer := protectedDialer(platform, upstream)
 	return c.startSession(context.Background(), controller.Options{
-		Mode:             controller.ModeTUN,
-		Gateway:          controller.DefaultGateway,
-		StateFile:        c.statePath,
-		LoginMethod:      caslogin.LoginMethod(""),
-		ChallengeHandler: authchallenge.HandlerFunc(c.handleLogin),
+		Mode:        controller.ModeTUN,
+		Gateway:     controller.DefaultGateway,
+		StateFile:   c.statePath,
+		LoginMethod: caslogin.LoginMethod(""),
+		ChallengeHandler: authchallenge.HandlerFunc(func(challenge authchallenge.ExternalLoginChallenge) (authchallenge.ExternalLoginResponse, error) {
+			response, err := c.handleLogin(challenge)
+			if err == nil {
+				platform.LoginAuthorized()
+			}
+			return response, err
+		}),
 		TUN: &controller.TUNConfig{
 			UnderlayDialer: dialer,
 			PublicDNS:      upstream,
