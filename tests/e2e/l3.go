@@ -102,7 +102,7 @@ func (v *virtualCampus) ServeL3(c net.Conn) error {
 	s.AddRoute(tcpip.Route{Destination: header.IPv4EmptySubnet, NIC: 1})
 	for _, host := range []string{primaryDNS, secondaryDNS, gatewayDNS, serviceIP} {
 		addr := tcpip.AddrFrom4(netip.MustParseAddr(host).As4())
-		proto := tcpip.ProtocolAddress{Protocol: header.IPv4ProtocolNumber, AddressWithPrefix: tcpip.AddressWithPrefix{Address: addr, PrefixLen: 32}}
+		proto := tcpip.ProtocolAddress{Protocol: header.IPv4ProtocolNumber, AddressWithPrefix: tcpip.FullPrefix(addr)}
 		if err := s.AddProtocolAddress(1, proto, stack.AddressProperties{}); err != nil {
 			return errors.New(err.String())
 		}

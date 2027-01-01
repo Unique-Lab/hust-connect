@@ -123,8 +123,7 @@ func RunTUN(ctx context.Context, device PacketDevice, mtu uint32, ready func(), 
 		defer conn.Close()
 		stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
 		defer stop()
-		destination := netip.AddrPortFrom(netip.AddrFrom4(id.LocalAddress.As4()), id.LocalPort)
-		handle(ctx, network, destination, conn)
+		handle(ctx, network, id.Local, conn)
 	}
 
 	tcpForwarder := tcp.NewForwarder(s, 0, maxFlows, func(request *tcp.ForwarderRequest) {

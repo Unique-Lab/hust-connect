@@ -184,13 +184,13 @@ func (s *Stack) updateIP(ip net.IP) error {
 		return nil
 	}
 	protoAddr := tcpip.ProtocolAddress{
-		AddressWithPrefix: tcpip.AddressWithPrefix{Address: newAddr, PrefixLen: 32},
+		AddressWithPrefix: tcpip.FullPrefix(newAddr),
 		Protocol:          ipv4.ProtocolNumber,
 	}
 	if err := s.gvisorStack.AddProtocolAddress(NICID, protoAddr, stack.AddressProperties{}); err != nil {
 		return errors.New(err.String())
 	}
-	if s.ip.Len() != 0 {
+	if s.ip.IsValid() {
 		if err := s.gvisorStack.RemoveAddress(NICID, s.ip); err != nil {
 			_ = s.gvisorStack.RemoveAddress(NICID, newAddr)
 			return errors.New(err.String())
