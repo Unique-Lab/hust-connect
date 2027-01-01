@@ -61,6 +61,17 @@ CGO_ENABLED="$desktop_cgo" go build -mod=readonly -trimpath -buildvcs="$buildvcs
   -tags mygo_nowebview -ldflags "$gui_linker_flags" -o "$gui" ./cmd/hust-connect-gui
 binaries=("$cli" "$gui")
 
+if [[ $GOOS == windows ]]; then
+  helper="$bundle/hust-connect-tun.exe"
+  CGO_ENABLED=0 go build -mod=readonly -trimpath -buildvcs="$buildvcs" \
+    -ldflags '-s -w -H=windowsgui' -o "$helper" ./cmd/hust-connect-tun
+  binaries+=("$helper")
+  curl -fsSL --retry 3 https://www.wintun.net/builds/wintun-0.14.1.zip -o "$build_dir/wintun.zip"
+  echo "07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51  $build_dir/wintun.zip" | sha256sum -c - >&2
+  unzip -p "$build_dir/wintun.zip" "wintun/bin/$GOARCH/wintun.dll" > "$bundle/wintun.dll"
+  unzip -p "$build_dir/wintun.zip" wintun/LICENSE.txt > "$bundle/LICENSES/Wintun.txt"
+fi
+
 if [[ $GOOS == linux ]]; then
   helper="$bundle/hust-connect-tun"
   CGO_ENABLED=0 go build -mod=readonly -trimpath -buildvcs="$buildvcs" \
@@ -158,6 +169,8 @@ verify="$build_dir/verify"
 mkdir "$verify"
 if [[ $GOOS == windows ]]; then
   unzip -q "$build_dir/$archive" -d "$verify"
+  test -s "$verify/$name/wintun.dll"
+  test -s "$verify/$name/LICENSES/Wintun.txt"
 else
   tar -xzf "$build_dir/$archive" -C "$verify"
 fi

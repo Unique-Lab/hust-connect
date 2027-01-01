@@ -8,10 +8,13 @@ module github.com/Unique-Lab/hust-connect
 go 1.27.4
 
 require (
+	github.com/Microsoft/go-winio v0.6.2
 	github.com/boombuler/barcode v1.1.1
 	github.com/egoist/mygo v1.0.0-beta.13
 	golang.org/x/net v0.65.0
 	golang.org/x/sys v0.51.0
+	golang.zx2c4.com/wintun v0.0.0-20230126152724-0fa3db229ce2
+	golang.zx2c4.com/wireguard/windows v1.1.1
 	gvisor.dev/gvisor v0.0.0-20261201024737-dc196e533fb0
 )
 

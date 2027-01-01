@@ -34,7 +34,7 @@ type Options struct {
 	// DomainPrefix is reserved and routed to TUN by the platform. It holds
 	// synthetic addresses for domain resources so shared IPs stay distinct.
 	DomainPrefix netip.Prefix
-	// DomainStateDir enables persistent address reservations on desktop Linux.
+	// DomainStateDir enables persistent address reservations on Linux and Windows.
 	// All attachments using the prefix must share the same private directory.
 	DomainStateDir string
 	// OnDomainError reports exhaustion or a reservation failure once per attachment.

@@ -252,30 +252,6 @@ func (Platform) Open(ctx context.Context, prefixes []netip.Prefix, domains []str
 	return Attachment{Packets: device, MTU: deviceMTU, DNS: dnsAddr, DomainPrefix: domainPrefix}, nil
 }
 
-func splitDNSSuffixes(domains []string) []string {
-	present := make(map[string]bool, len(domains))
-	for _, domain := range domains {
-		present[domain] = true
-	}
-	var suffixes []string
-	for domain := range present {
-		parent := domain
-		for {
-			_, rest, ok := strings.Cut(parent, ".")
-			if !ok {
-				suffixes = append(suffixes, domain)
-				break
-			}
-			if present[rest] {
-				break
-			}
-			parent = rest
-		}
-	}
-	slices.Sort(suffixes)
-	return suffixes
-}
-
 type helperProcess struct {
 	done chan struct{}
 	err  error // published by closing done

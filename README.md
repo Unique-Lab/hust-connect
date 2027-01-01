@@ -58,7 +58,7 @@ macOS 版未经 Apple 公证。Linux 图形界面需要 GTK 4.14 或更高版本
 | --- | --- | --- |
 | 手动代理 | 只为指定应用配置代理 | `--mode manual` |
 | 系统代理（桌面版默认） | 让遵循系统代理设置的应用使用 VPN | `--mode system-proxy` |
-| TUN（仅 Linux IPv4） | 让不支持代理的应用也能访问校内资源 | `--mode tun` |
+| TUN（Linux、Windows IPv4） | 让不支持代理的应用也能访问校内资源。Windows 请完整解压，保留同目录的 `wintun.dll` 和 `hust-connect-tun.exe`，连接时同意管理员授权。 | `--mode tun` |
 
 - **手动代理**提供 HTTP `127.0.0.1:1081` 和 SOCKS5 `127.0.0.1:1080`。命令行监听非回环地址需加 `--allow-lan`。两种代理均无身份验证，请只向可信设备开放。
 - **系统代理**在断开时恢复原设置。若异常退出后代理未恢复，运行 `hust-connect --recover-system-proxy`。Linux 支持 KDE Plasma 6 和 GNOME，macOS 修改设置时需要系统授权。
@@ -106,7 +106,7 @@ Linux 和 Windows 桌面版可禁用 cgo，macOS 系统代理和 Go 竞态检测
 ```sh
 GOWORK=off go build ./cmd/hust-connect
 GOWORK=off go build ./cmd/hust-connect-gui
-GOWORK=off CGO_ENABLED=0 go build ./cmd/hust-connect-tun  # 仅 Linux TUN 需要
+GOWORK=off CGO_ENABLED=0 go build ./cmd/hust-connect-tun  # Linux 和 Windows TUN 需要
 GOWORK=off go test -race ./...
 ```
 
