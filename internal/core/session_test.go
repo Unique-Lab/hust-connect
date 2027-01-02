@@ -187,6 +187,7 @@ func TestRunTUNPreservesDeviceErrors(t *testing.T) {
 	connection := &Connection{lifecycle: t.Context(), router: router, tunReady: true}
 	device := &failedTUNDevice{readErr: readErr, closeErr: closeErr}
 	err := connection.RunTUN(t.Context(), device, TUNOptions{
+		LocalAddr:    netip.MustParseAddr("192.0.2.1"),
 		DNS:          netip.MustParseAddr("192.0.2.53"),
 		DomainPrefix: netip.MustParsePrefix("198.18.0.0/24"),
 	}, nil)
@@ -216,7 +217,7 @@ func TestRunTUNRejectsEmptyRead(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
 	dev := &failedTUNDevice{}
-	err := c.RunTUN(ctx, dev, TUNOptions{DNS: netip.MustParseAddr("192.0.2.53"), DomainPrefix: netip.MustParsePrefix("198.18.0.0/24")}, nil)
+	err := c.RunTUN(ctx, dev, TUNOptions{LocalAddr: netip.MustParseAddr("192.0.2.1"), DNS: netip.MustParseAddr("192.0.2.53"), DomainPrefix: netip.MustParsePrefix("198.18.0.0/24")}, nil)
 	if err == nil || errors.Is(err, context.DeadlineExceeded) || dev.closes != 1 {
 		t.Fatalf("empty read: err=%v closes=%d", err, dev.closes)
 	}

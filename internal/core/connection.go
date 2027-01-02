@@ -70,7 +70,12 @@ func Connect(ctx context.Context, options Options) (*Connection, error) {
 	if underlay == nil {
 		underlay = &net.Dialer{}
 	}
-	upstream, err := newUpstreamDialer(options.UpstreamProxy, underlay.DialContext)
+	upstreamBase := underlay.DialContext
+	if isLoopbackUpstream(options.UpstreamProxy) {
+		var localDialer net.Dialer
+		upstreamBase = localDialer.DialContext
+	}
+	upstream, err := newUpstreamDialer(options.UpstreamProxy, upstreamBase)
 	if err != nil {
 		return nil, err
 	}

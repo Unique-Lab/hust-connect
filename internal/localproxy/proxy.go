@@ -39,6 +39,9 @@ func (l *Listeners) Close() {
 	_ = l.http.Close()
 }
 
+func (l *Listeners) SOCKSAddr() string { return l.socks.Addr().String() }
+func (l *Listeners) HTTPAddr() string  { return l.http.Addr().String() }
+
 func (l *Listeners) Serve(ctx context.Context, dial DialContext) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()

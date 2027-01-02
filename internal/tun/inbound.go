@@ -26,6 +26,8 @@ var (
 )
 
 type Options struct {
+	// LocalAddr is the IPv4 address configured on the TUN interface.
+	LocalAddr netip.Addr
 	// DNS is the virtual DNS address configured on the TUN interface.
 	DNS netip.Addr
 	// FallbackDNS lists routed resolvers where only campus queries use split DNS.

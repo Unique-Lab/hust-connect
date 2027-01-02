@@ -212,3 +212,56 @@ func TestUpstreamHTTPConnectCancellation(t *testing.T) {
 		t.Fatal("cancel did not interrupt CONNECT")
 	}
 }
+
+func TestIsLoopbackUpstream(t *testing.T) {
+	for _, raw := range []string{
+		"http://127.0.0.1:7890",
+		"socks5://127.0.0.2:7890",
+		"http://[::1]:7890",
+		"http://[::ffff:127.0.0.1]:7890",
+		"http://localhost:7890",
+		"SOCKS5://LOCALHOST:7890",
+	} {
+		if !isLoopbackUpstream(raw) {
+			t.Errorf("expected loopback for %q", raw)
+		}
+	}
+	for _, raw := range []string{
+		"",
+		"http://192.168.1.10:7890",
+		"http://proxy.example.com:7890",
+		"invalid",
+	} {
+		if isLoopbackUpstream(raw) {
+			t.Errorf("expected non-loopback for %q", raw)
+		}
+	}
+}
+
+func TestMatchesListener(t *testing.T) {
+	cases := []struct {
+		upstream string
+		listen   string
+		want     bool
+	}{
+		{"127.0.0.1:1081", "127.0.0.1:1081", true},
+		{"localhost:1081", "127.0.0.1:1081", true},
+		{"LOCALHOST:1081", "127.0.0.1:1081", true},
+		{"127.0.0.2:1081", "127.0.0.1:1081", true},
+		{"[::1]:1081", "127.0.0.1:1081", true},
+		{"[::ffff:127.0.0.1]:1081", "127.0.0.1:1081", true},
+		{"localhost:1081", "0.0.0.0:1081", true},
+		{"127.0.0.1:1081", "[::]:1081", true},
+		{"127.0.0.1:1081", ":1081", true},
+		{"192.168.1.2:1081", "192.168.1.2:1081", true},
+		{"127.0.0.1:7890", "127.0.0.1:1081", false},
+		{"192.168.1.2:1081", "127.0.0.1:1081", false},
+		{"192.168.1.2:1081", "0.0.0.0:1081", false},
+		{"127.0.0.1:0", "127.0.0.1:0", false},
+	}
+	for _, tc := range cases {
+		if got := MatchesListener(tc.upstream, tc.listen); got != tc.want {
+			t.Errorf("MatchesListener(%q, %q) = %v, want %v", tc.upstream, tc.listen, got, tc.want)
+		}
+	}
+}

@@ -783,7 +783,7 @@ func (w *sessionWindow) ports(c sheetColors) {
 					message.Set("上游代理格式需为 http:// 或 socks5://host:port（不含账号密码）")
 					return
 				}
-				if upstreamAddr == fmt.Sprintf("127.0.0.1:%d", hp) || upstreamAddr == fmt.Sprintf("127.0.0.1:%d", sp) {
+				if core.MatchesListener(upstreamAddr, fmt.Sprintf("127.0.0.1:%d", hp)) || core.MatchesListener(upstreamAddr, fmt.Sprintf("127.0.0.1:%d", sp)) {
 					message.Set("上游代理不能指向本程序自己的端口")
 					return
 				}

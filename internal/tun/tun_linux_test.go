@@ -11,6 +11,7 @@ import (
 
 	"net"
 	"net/netip"
+	"syscall"
 	"testing"
 	"time"
 
@@ -107,8 +108,14 @@ func TestLinuxPacketLoop(t *testing.T) {
 	local, dns := netip.MustParseAddr("127.0.0.1"), netip.MustParseAddr("192.0.2.53")
 	done := make(chan error, 1)
 	go func() {
-		done <- Run(ctx, loopDevice{dev}, Options{DNS: dns, DomainPrefix: netip.MustParsePrefix("198.19.0.0/16")}, nil, 0, func(context.Context, string) ([]netip.Addr, bool, error) { return []netip.Addr{dns}, false, nil }, nil, nil)
+		done <- Run(ctx, loopDevice{dev}, Options{LocalAddr: local, DNS: dns, DomainPrefix: netip.MustParsePrefix("198.19.0.0/16")}, nil, 0, func(context.Context, string) ([]netip.Addr, bool, error) { return []netip.Addr{dns}, false, nil }, nil, nil)
 	}()
+	// Send a packet from an unexpected source IP first; it must be ignored
+	// rather than overriding the configured LocalAddr.
+	rogue := netip.MustParseAddr("192.0.2.99")
+	if _, err := peer.Write(makeTestTCPPacket(rogue.AsSlice(), dns.AsSlice(), 2222, 443)); err != nil {
+		t.Fatal(err)
+	}
 	exchange := func(p []byte) []byte {
 		t.Helper()
 		if _, err := peer.Write(p); err != nil {
@@ -142,5 +149,27 @@ func TestLinuxPacketLoop(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("TUN shutdown blocked")
+	}
+}
+
+func TestIsRetryableAcceptError(t *testing.T) {
+	for _, err := range []error{
+		syscall.EMFILE,
+		syscall.ENFILE,
+		syscall.ECONNABORTED,
+		syscall.EINTR,
+		syscall.EAGAIN,
+	} {
+		if !isRetryableAcceptError(err) {
+			t.Errorf("expected retryable for %v", err)
+		}
+	}
+	for _, err := range []error{
+		net.ErrClosed,
+		errors.New("fatal accept error"),
+	} {
+		if isRetryableAcceptError(err) {
+			t.Errorf("expected non-retryable for %v", err)
+		}
 	}
 }

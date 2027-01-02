@@ -170,6 +170,15 @@ func runProxySession(ctx context.Context, opts Options, warning error, publish f
 	if err != nil {
 		return err
 	}
+	if opts.UpstreamProxy != "" {
+		_, upstreamAddr, err := core.ParseUpstreamProxy(opts.UpstreamProxy)
+		if err != nil {
+			return err
+		}
+		if core.MatchesListener(upstreamAddr, s.listeners.HTTPAddr()) || core.MatchesListener(upstreamAddr, s.listeners.SOCKSAddr()) {
+			return errors.New("upstream proxy must not point to hust-connect's own listener")
+		}
+	}
 	if err := opts.progress.advance(ctx, "gateway"); err != nil {
 		return err
 	}
@@ -309,7 +318,7 @@ func connectionOptions(ctx context.Context, opts Options) (core.Options, error) 
 		if err != nil {
 			return core.Options{}, err
 		}
-		if upstreamAddr == opts.HTTPAddr || upstreamAddr == opts.SOCKSAddr {
+		if opts.Mode != ModeTUN && (core.MatchesListener(upstreamAddr, opts.HTTPAddr) || core.MatchesListener(upstreamAddr, opts.SOCKSAddr)) {
 			return core.Options{}, errors.New("upstream proxy must not point to hust-connect's own listener")
 		}
 	}
@@ -406,7 +415,7 @@ func runTUN(ctx context.Context, opts Options, warning error, publish func(Snaps
 		return desktopOpenError(err)
 	}
 	ownedDevice := desktopPacketDevice{ReadWriteCloser: attachment.Packets, name: attachment.Name, mtu: attachment.MTU}
-	network := core.TUNOptions{DNS: attachment.DNS, DomainPrefix: attachment.DomainPrefix, DomainStateDir: domainDir}
+	network := core.TUNOptions{LocalAddr: attachment.LocalAddr, DNS: attachment.DNS, DomainPrefix: attachment.DomainPrefix, DomainStateDir: domainDir}
 	var full, writeFailed atomic.Bool
 	network.OnDomainError = func(err error) {
 		if errors.Is(err, tun.ErrDomainCapacity) {

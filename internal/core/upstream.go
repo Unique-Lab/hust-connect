@@ -52,6 +52,68 @@ func ParseUpstreamProxy(raw string) (scheme, addr string, err error) {
 	return scheme, net.JoinHostPort(host, strconv.Itoa(port)), nil
 }
 
+func isLoopbackUpstream(raw string) bool {
+	_, addr, err := ParseUpstreamProxy(raw)
+	if err != nil || addr == "" {
+		return false
+	}
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return false
+	}
+	return isLoopbackHost(host)
+}
+
+func isLoopbackHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip, err := netip.ParseAddr(host)
+	return err == nil && ip.Unmap().IsLoopback()
+}
+
+func isUnspecifiedHost(host string) bool {
+	if host == "" {
+		return true
+	}
+	ip, err := netip.ParseAddr(host)
+	return err == nil && ip.Unmap().IsUnspecified()
+}
+
+// MatchesListener reports whether an upstream proxy host:port can loop back
+// into a local listener address (including localhost, IPv4/IPv6 loopback
+// aliases, IPv4-mapped IPv6 addresses, and unspecified bind addresses).
+func MatchesListener(upstreamAddr, listenAddr string) bool {
+	uHost, uPortText, err := net.SplitHostPort(upstreamAddr)
+	if err != nil {
+		return false
+	}
+	lHost, lPortText, err := net.SplitHostPort(listenAddr)
+	if err != nil {
+		return false
+	}
+	uPort, err1 := strconv.Atoi(uPortText)
+	lPort, err2 := strconv.Atoi(lPortText)
+	if err1 != nil || err2 != nil || lPort == 0 || uPort != lPort {
+		return false
+	}
+	uIP, uErr := netip.ParseAddr(uHost)
+	lIP, lErr := netip.ParseAddr(lHost)
+	if uErr == nil && lErr == nil && uIP.Unmap() == lIP.Unmap() {
+		return true
+	}
+	if strings.EqualFold(uHost, lHost) {
+		return true
+	}
+	if isLoopbackHost(uHost) && isLoopbackHost(lHost) {
+		return true
+	}
+	if isUnspecifiedHost(lHost) && (isLoopbackHost(uHost) || isUnspecifiedHost(uHost)) {
+		return true
+	}
+	return false
+}
+
 func newUpstreamDialer(raw string, base func(context.Context, string, string) (net.Conn, error)) (func(context.Context, string, string) (net.Conn, error), error) {
 	scheme, proxyAddr, err := ParseUpstreamProxy(raw)
 	if err != nil || scheme == "" {

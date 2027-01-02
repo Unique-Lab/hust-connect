@@ -37,6 +37,7 @@ func compileSessionPolicy(clientResource *atrust.ClientResource) (policySnapshot
 	c := resourceRules{domainResources: make(DomainResources)}
 	outcomes := make(map[string]int)
 	accepted, failed, filtered := 0, 0, 0
+	l3PrefTCP, udpNonDNS := 0, 0
 	for _, group := range clientResource.Data.AppList.Data.AppInfo {
 		for _, app := range group.Apps {
 			if app.AccessModel != "L3VPN" {
@@ -49,6 +50,12 @@ func compileSessionPolicy(clientResource *atrust.ClientResource) (policySnapshot
 				if reason == "" {
 					accepted++
 					outcomes[kind]++
+					if app.EnableTCPPrefL3 && (address.Protocol == "tcp" || address.Protocol == "all") {
+						l3PrefTCP++
+					}
+					if address.Protocol == "udp" && address.Port != "53" {
+						udpNonDNS++
+					}
 					continue
 				}
 				switch reason {
@@ -62,7 +69,8 @@ func compileSessionPolicy(clientResource *atrust.ClientResource) (policySnapshot
 		}
 	}
 
-	counts := fmt.Sprintf("accepted=%d filtered=%d failed=%d outcomes=%v", accepted, filtered, failed, outcomes)
+	counts := fmt.Sprintf("accepted=%d filtered=%d failed=%d l3_pref_tcp=%d udp_non_dns=%d outcomes=%v",
+		accepted, filtered, failed, l3PrefTCP, udpNonDNS, outcomes)
 	switch {
 	case accepted == 0 && failed > 0:
 		return policySnapshot{}, &atrust.SetupError{Stage: atrust.SetupResources, Err: fmt.Errorf("no usable VPN routes after policy parse failure (%s)", counts)}
@@ -72,6 +80,9 @@ func compileSessionPolicy(clientResource *atrust.ClientResource) (policySnapshot
 		log.Warnf("policy", "No VPN routes (%s). Unmatched traffic may connect directly.", counts)
 	default:
 		log.Infof("policy", "VPN policy (%s)", counts)
+	}
+	if l3PrefTCP > 0 || udpNonDNS > 0 {
+		log.Warnf("policy", "Unsupported transport rules present (l3_pref_tcp=%d udp_non_dns=%d): only TCP tunnel and DNS UDP are supported; matching L3-only or non-DNS UDP traffic will fail instead of connecting directly.", l3PrefTCP, udpNonDNS)
 	}
 	return policySnapshot{
 		generation: clientResource.Generation,

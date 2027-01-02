@@ -9,6 +9,7 @@ package tun
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
@@ -16,9 +17,28 @@ import (
 	"sync"
 	"sync/atomic"
 	"syscall"
+	"time"
 
 	"github.com/Unique-Lab/hust-connect/internal/dnsutil"
 )
+
+const (
+	maxAcceptRetries    = 8
+	initialAcceptBackoff = 5 * time.Millisecond
+	maxAcceptBackoff    = 500 * time.Millisecond
+)
+
+func isRetryableAcceptError(err error) bool {
+	if errors.Is(err, syscall.EMFILE) ||
+		errors.Is(err, syscall.ENFILE) ||
+		errors.Is(err, syscall.ECONNABORTED) ||
+		errors.Is(err, syscall.EINTR) ||
+		errors.Is(err, syscall.EAGAIN) {
+		return true
+	}
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout()
+}
 
 // reflectTCP rewrites an IPv4 TCP packet by swapping source/destination IPv4
 // addresses and replacing one port, updating the TCP checksum incrementally.
@@ -69,7 +89,11 @@ func runPlatformTUN(ctx context.Context, cancel context.CancelCauseFunc, device 
 		return err
 	}
 
-	var local netip.Addr
+	local := options.LocalAddr
+	if !local.Is4() || local.IsUnspecified() || local.IsMulticast() {
+		cancel(fmt.Errorf("%w: Linux TUN requires a valid IPv4 local address", ErrConfig))
+		return
+	}
 	var flows sync.WaitGroup
 	ports, back := map[uint16]*tcpPort{}, map[uint16]*tcpPort{}
 	var tick uint64
@@ -99,11 +123,31 @@ func runPlatformTUN(ctx context.Context, cancel context.CancelCauseFunc, device 
 		p := &tcpPort{TCPListener: sock, service: service, port: port}
 		ports[service], back[port] = p, p
 		flows.Go(func() {
+			var retries int
+			backoff := initialAcceptBackoff
 			for {
 				c, err := sock.AcceptTCP()
 				if err != nil {
+					if ctx.Err() != nil || p.active.Load() < 0 || errors.Is(err, net.ErrClosed) {
+						return
+					}
+					if isRetryableAcceptError(err) && retries < maxAcceptRetries {
+						retries++
+						timer := time.NewTimer(backoff)
+						select {
+						case <-ctx.Done():
+							timer.Stop()
+							return
+						case <-timer.C:
+						}
+						backoff = min(backoff*2, maxAcceptBackoff)
+						continue
+					}
+					cancel(fmt.Errorf("accept TUN TCP port %d: %w", service, err))
 					return
 				}
+				retries = 0
+				backoff = initialAcceptBackoff
 				dstAddr := c.RemoteAddr().(*net.TCPAddr).AddrPort().Addr()
 				select {
 				case slots <- struct{}{}:
@@ -134,9 +178,6 @@ func runPlatformTUN(ctx context.Context, cancel context.CancelCauseFunc, device 
 		dstIP, ok2 := netip.AddrFromSlice(b[16:20])
 		if !ok1 || !ok2 {
 			return nil
-		}
-		if !local.IsValid() {
-			local = srcIP
 		}
 		if srcIP != local {
 			return nil
