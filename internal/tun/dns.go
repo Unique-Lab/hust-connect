@@ -235,8 +235,7 @@ func (dns *tunDNS) start(ctx context.Context, workers *sync.WaitGroup, packet []
 }
 
 func (dns *tunDNS) serveUDP(ctx context.Context, conn net.PacketConn) {
-	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
-	defer stop()
+	defer closeOnCancel(ctx, conn)()
 	var workers sync.WaitGroup
 	defer workers.Wait()
 	packet := make([]byte, 65535)

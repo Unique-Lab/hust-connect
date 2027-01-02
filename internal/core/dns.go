@@ -7,142 +7,143 @@ package core
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"net"
 	"net/netip"
-	"sync/atomic"
+	"strings"
 	"time"
 
 	"github.com/Unique-Lab/hust-connect/internal/atrust"
 	"github.com/Unique-Lab/hust-connect/internal/dnsutil"
+	"github.com/Unique-Lab/hust-connect/internal/tun"
 	"golang.org/x/net/dns/dnsmessage"
 )
 
-const remoteDNSTCPFallbackDelay = 300 * time.Millisecond
-const gatewayDNSFailoverDelay = 2 * time.Second
+const (
+	remoteDNSTCPFallbackDelay = 300 * time.Millisecond
+	gatewayDNSFailoverDelay   = 2 * time.Second
+	gatewayDNSCacheTTL        = time.Minute
+)
 
-var campusDNSSuffixes = []string{"hust.edu.cn", "tjmu.edu.cn"}
+var (
+	campusDNSSuffixes = []string{"hust.edu.cn", "tjmu.edu.cn"}
+	campusDNSServers  = []string{"202.114.0.131", "202.114.0.242"}
+)
 
 type lookupIPFunc func(context.Context, string) ([]netip.Addr, error)
 
 func lookupIPWithTCPFallback(ctx context.Context, host string, udpLookup, tcpLookup lookupIPFunc, fallbackDelay time.Duration) ([]netip.Addr, bool, error) {
-	lookupCtx, cancel := context.WithCancel(ctx)
+	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-
 	type result struct {
 		ips []netip.Addr
 		err error
-		tcp bool
+		udp bool
 	}
 	results := make(chan result, 2)
-	lookup := func(fn lookupIPFunc, tcp bool) {
-		ips, err := fn(lookupCtx, host)
-		results <- result{ips: ips, err: err, tcp: tcp}
+	lookup := func(fn lookupIPFunc, udp bool) {
+		ips, err := fn(ctx, host)
+		results <- result{ips, err, udp}
 	}
-	go lookup(udpLookup, false)
+	go lookup(udpLookup, true)
 	timer := time.NewTimer(fallbackDelay)
 	defer timer.Stop()
-	startTCP := func() {
-		if tcpLookup != nil {
-			go lookup(tcpLookup, true)
-			tcpLookup = nil
+	var first result
+	select {
+	case first = <-results:
+		if first.err == nil {
+			return first.ips, false, nil
 		}
+	case <-timer.C:
+	case <-ctx.Done():
+		return nil, false, ctx.Err()
 	}
-
-	var udpErr, tcpErr error
+	go lookup(tcpLookup, false)
 	for {
 		select {
-		case got := <-results:
-			if got.err == nil {
-				return got.ips, udpErr != nil, nil
+		case next := <-results:
+			if next.err == nil {
+				return next.ips, first.udp, nil
 			}
-			if got.tcp {
-				tcpErr = got.err
-			} else {
-				udpErr = got.err
-				startTCP()
+			if first.err != nil {
+				return nil, true, errors.Join(first.err, next.err)
 			}
-			if udpErr != nil && tcpErr != nil {
-				return nil, true, errors.Join(udpErr, tcpErr)
-			}
-		case <-timer.C:
-			startTCP()
+			first = next
 		case <-ctx.Done():
 			return nil, false, ctx.Err()
 		}
 	}
 }
 
-// net.Resolver validates the response but reports both NXDOMAIN and NODATA
-// as IsNotFound. Record just the RCODE of its final read for this A lookup.
-type dnsStream struct {
-	net.Conn
-	code   *atomic.Int32
-	header [6]byte // two-byte length, ID, flags
-	n      int
-}
-
-func (s *dnsStream) Read(b []byte) (int, error) {
-	n, err := s.Conn.Read(b)
-	s.n += copy(s.header[s.n:], b[:n])
-	if s.n == len(s.header) {
-		s.code.Store(int32(s.header[5] & 15))
+// Both transports return wire messages. Only accept records for the
+// requested name or its CNAME chain, never unrelated A records.
+func lookupA(exchange func(context.Context, []byte) ([]byte, error)) lookupIPFunc {
+	return func(ctx context.Context, host string) ([]netip.Addr, error) {
+		name, err := dnsmessage.NewName(host)
+		if err != nil {
+			return nil, err
+		}
+		var id [2]byte
+		rand.Read(id[:])
+		q := dnsmessage.Question{Name: name, Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET}
+		msg := dnsmessage.Message{Header: dnsmessage.Header{ID: binary.BigEndian.Uint16(id[:]), RecursionDesired: true}, Questions: []dnsmessage.Question{q}}
+		wire, err := msg.Pack()
+		if err != nil {
+			return nil, err
+		}
+		data, err := exchange(ctx, wire)
+		if err != nil {
+			return nil, err
+		}
+		var m dnsmessage.Message
+		if m.Unpack(data) != nil || !m.Response || m.ID != msg.ID || m.OpCode != 0 || m.Truncated || len(m.Questions) != 1 || m.Questions[0] != q {
+			return nil, errors.New("invalid DNS reply")
+		}
+		if m.RCode == dnsmessage.RCodeSuccess {
+			for depth := 0; ; depth++ {
+				if depth > 16 {
+					return nil, errors.New("invalid DNS alias chain")
+				}
+				var ips []netip.Addr
+				next := ""
+				for _, rr := range m.Answers {
+					if rr.Header.Class != dnsmessage.ClassINET || !strings.EqualFold(rr.Header.Name.String(), host) {
+						continue
+					}
+					switch body := rr.Body.(type) {
+					case *dnsmessage.AResource:
+						ips = append(ips, netip.AddrFrom4(body.A))
+					case *dnsmessage.CNAMEResource:
+						next = body.CNAME.String()
+					}
+				}
+				if len(ips) > 0 {
+					return ips, nil
+				}
+				if next == "" {
+					break
+				}
+				host = next
+			}
+		} else if m.RCode != dnsmessage.RCodeNameError {
+			return nil, errors.New(m.RCode.String())
+		}
+		return nil, &dnsutil.DNSNegative{Code: m.RCode, Err: &net.DNSError{Name: host, IsNotFound: true, Err: "no such host"}}
 	}
-	return n, err
-}
-
-type dnsPacket struct {
-	net.PacketConn
-	conn net.Conn
-	code *atomic.Int32
-}
-
-func (p *dnsPacket) RemoteAddr() net.Addr        { return p.conn.RemoteAddr() }
-func (p *dnsPacket) Write(b []byte) (int, error) { return p.conn.Write(b) }
-func (p *dnsPacket) Read(b []byte) (int, error) {
-	n, err := p.conn.Read(b)
-	if n >= 4 {
-		p.code.Store(int32(b[3] & 15))
-	}
-	return n, err
 }
 
 func gatewayLookup(dial func(context.Context, string) (net.Conn, error)) lookupIPFunc {
-	return func(ctx context.Context, host string) ([]netip.Addr, error) {
-		// net.Resolver may continue a read until its own deadline after
-		// LookupIP returns on cancellation. Tie the sockets to this attempt.
-		attempt, cancel := context.WithCancel(ctx)
-		defer cancel()
-		var code atomic.Int32
-		code.Store(-1)
-		resolver := &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
-			conn, err := dial(ctx, network)
-			if err != nil {
-				return nil, err
-			}
-			context.AfterFunc(attempt, func() { _ = conn.Close() })
-			if packets, ok := conn.(net.PacketConn); ok {
-				return &dnsPacket{packets, conn, &code}, nil
-			}
-			return &dnsStream{Conn: conn, code: &code}, nil
-		}}
-		ips, err := resolver.LookupNetIP(attempt, "ip4", host)
-		if dnsErr, ok := err.(*net.DNSError); ok && dnsErr.IsNotFound {
-			rc := dnsmessage.RCode(code.Load())
-			if rc != dnsmessage.RCodeNameError && rc != dnsmessage.RCodeSuccess {
-				rc = dnsmessage.RCodeServerFailure
-			}
-			err = &dnsutil.DNSNegative{Code: rc, Err: err}
-		}
-		return ips, err
-	}
+	return lookupA(func(ctx context.Context, q []byte) ([]byte, error) {
+		return tun.ExchangeDNS(ctx, func(ctx context.Context) (net.Conn, error) { return dial(ctx, "tcp") }, q, false)
+	})
 }
 
 type gatewayDNS struct {
-	server         string
-	udp, tcp       lookupIPFunc
-	preferTCPUntil atomic.Int64
+	server   string
+	udp, tcp lookupIPFunc
 }
 
 func (g *gatewayDNS) lookup(ctx context.Context, host string) ([]netip.Addr, error) {
@@ -155,44 +156,17 @@ func (g *gatewayDNS) lookup(ctx context.Context, host string) ([]netip.Addr, err
 	if g.udp == nil {
 		return g.tcp(ctx, host)
 	}
-	if g.preferTCPUntil.Load() > time.Now().Unix() {
-		ips, tcpErr := g.tcp(ctx, host)
-		if tcpErr == nil {
-			return ips, nil
-		}
-		g.preferTCPUntil.Store(0)
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		ips, err := g.udp(ctx, host)
-		if err != nil {
-			return nil, errors.Join(tcpErr, err)
-		}
-		return ips, nil
-	}
-	ips, udpFailed, err := lookupIPWithTCPFallback(ctx, host, g.udp, g.tcp, remoteDNSTCPFallbackDelay)
-	if err == nil && udpFailed {
-		g.preferTCPUntil.Store(time.Now().Add(10 * time.Minute).Unix())
-	}
+	ips, _, err := lookupIPWithTCPFallback(ctx, host, g.udp, g.tcp, remoteDNSTCPFallbackDelay)
 	return ips, err
 }
-
-// net.Resolver does not expose DNS record TTLs. Bound reuse of gateway answers
-// to one minute so address changes become visible to new connections.
-const gatewayDNSCacheTTL = time.Minute
 
 func newSessionRouter(stack vpnDialer, snapshot policySnapshot, dial func(context.Context, string, string) (net.Conn, error), resolver *net.Resolver) *Router {
 	if resolver == nil {
 		resolver = net.DefaultResolver
 	}
-	router := &Router{
-		stack:  stack,
-		policy: snapshot,
-		direct: dial,
-		system: resolver,
-	}
+	router := &Router{stack: stack, policy: snapshot, direct: dial, system: resolver}
 	router.gateways = router.newGatewayDNS(snapshot.dnsServers...)
-	router.campusDNS = router.newGatewayDNS("202.114.0.131", "202.114.0.242")
+	router.campusDNS = router.newGatewayDNS(campusDNSServers...)
 	return router
 }
 
@@ -207,27 +181,16 @@ func (r *Router) newGatewayDNS(servers ...string) []gatewayDNS {
 		dns := &gateways[len(gateways)-1]
 		udp, udpAllowed := r.policy.ip.MatchTunnel(ip, "udp", 53)
 		tcp, tcpAllowed := r.policy.ip.MatchTunnel(ip, "tcp", 53)
-		if !udpAllowed && !tcpAllowed {
-			continue
-		}
+
 		address := netip.AddrPortFrom(ip, 53)
-		lookup := func(forceTCP bool) lookupIPFunc {
-			return gatewayLookup(func(ctx context.Context, network string) (net.Conn, error) {
-				rule, allowed := udp, udpAllowed
-				if forceTCP || network == "tcp" {
-					network, rule, allowed = "tcp", tcp, tcpAllowed
-				}
-				if !allowed {
-					return nil, fmt.Errorf("gateway DNS %s:53/%s: %w", server, network, atrust.ErrResourceNotFound)
-				}
-				return r.dispatch(ctx, rule.vpnDecision(network, "gateway_dns"), network, address)
-			})
-		}
-		if udpAllowed {
-			dns.udp = lookup(false)
+		if udpAllowed && r.stack != nil {
+			route := atrust.L3Route{AppID: udp.AppID, NodeGroupID: udp.NodeGroupID}
+			dns.udp = lookupA(func(ctx context.Context, q []byte) ([]byte, error) { return r.stack.QueryDNS(ctx, ip, route, q) })
 		}
 		if tcpAllowed {
-			dns.tcp = lookup(true)
+			dns.tcp = gatewayLookup(func(ctx context.Context, _ string) (net.Conn, error) {
+				return r.dispatch(ctx, tcp.vpnDecision("tcp"), "tcp", address)
+			})
 		}
 	}
 	return gateways

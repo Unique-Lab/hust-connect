@@ -490,9 +490,6 @@ func healthMessage(h controller.Health) string {
 	if h.ProxyChanged {
 		lines = append(lines, "系统代理已更改或不可用，请检查后重新连接")
 	}
-	if h.UnavailableGroups > 0 {
-		lines = append(lines, fmt.Sprintf("正在重新连接 %d 个资源组", h.UnavailableGroups))
-	}
 	if h.DNSFailed {
 		lines = append(lines, "VPN 域名解析失败")
 	}

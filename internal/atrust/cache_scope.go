@@ -13,13 +13,14 @@ import (
 	"github.com/Unique-Lab/hust-connect/internal/atrust/auth"
 )
 
-func gatewayCacheKey(endpoint string) string {
+func normalizeEndpoint(endpoint, defaultPort string) string {
+	endpoint = strings.TrimSpace(endpoint)
 	host, portText, err := net.SplitHostPort(endpoint)
 	if err != nil {
-		host, portText = endpoint, "443"
+		host, portText = endpoint, defaultPort
 	}
 	host = strings.TrimSuffix(strings.ToLower(host), ".")
-	if ip, err := netip.ParseAddr(strings.TrimPrefix(strings.TrimSuffix(host, "]"), "[")); err == nil {
+	if ip, err := netip.ParseAddr(strings.TrimSuffix(strings.TrimPrefix(host, "["), "]")); err == nil {
 		host = ip.String()
 	} else if host == "" || strings.ContainsAny(host, "/?#@\\[]: \r\n\t") {
 		return ""
@@ -29,6 +30,13 @@ func gatewayCacheKey(endpoint string) string {
 		return ""
 	}
 	return net.JoinHostPort(host, strconv.FormatUint(port, 10))
+}
+
+func gatewayCacheKey(endpoint string) string { return normalizeEndpoint(endpoint, "443") }
+
+func normalizeNodeAddress(address string) (string, bool) {
+	got := normalizeEndpoint(address, "441")
+	return got, got != ""
 }
 
 func scopeClientAuthData(data auth.ClientAuthData, endpoint string) auth.ClientAuthData {

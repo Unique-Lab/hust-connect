@@ -34,10 +34,10 @@ func TestDomainResourceMatchPrefersMostSpecificDomain(t *testing.T) {
 	if len(resources) != 2 || resources[0].AppID != "exact" {
 		t.Fatalf("Match() = %#v, want exact domain resource first", resources)
 	}
-	if unexpected := index.SelectTunnel("www.cnki.net", "tcp", 22, nil); unexpected != nil {
+	if unexpected := index.SelectTunnel("www.cnki.net", "tcp", 22); unexpected != nil {
 		t.Fatalf("wrong port selected %+v", unexpected)
 	}
-	if resource := index.SelectTunnel("www.cnki.net", "tcp", 443, nil); resource == nil || resource.AppID != "wildcard" {
+	if resource := index.SelectTunnel("www.cnki.net", "tcp", 443); resource == nil || resource.AppID != "wildcard" {
 		t.Fatalf("443 match = %#v, want wildcard fallback", resource)
 	}
 }

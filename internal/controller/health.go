@@ -6,7 +6,6 @@ package controller
 import (
 	"context"
 	"errors"
-	"fmt"
 	"strings"
 	"time"
 
@@ -30,9 +29,6 @@ func (h Health) Warning() string {
 	}
 	if h.ProxyChanged {
 		issues = append(issues, "System proxy changed or unavailable. Check settings and reconnect.")
-	}
-	if h.UnavailableGroups != 0 {
-		issues = append(issues, fmt.Sprintf("Reconnecting VPN groups (%d).", h.UnavailableGroups))
 	}
 	if h.DNSFailed {
 		issues = append(issues, "VPN DNS lookup failed.")

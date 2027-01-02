@@ -5,12 +5,85 @@
 package dnsutil
 
 import (
+	"encoding/binary"
 	"errors"
+	"io"
 	"net"
+	"net/netip"
 	"strings"
 
 	"golang.org/x/net/dns/dnsmessage"
 )
+
+func WriteFull(w io.Writer, data []byte) error {
+	n, err := w.Write(data)
+	if err == nil && n != len(data) {
+		return io.ErrShortWrite
+	}
+	return err
+}
+
+func ReadTCPFrame(r io.Reader, buf []byte) ([]byte, error) {
+	var hdr [2]byte
+	if _, err := io.ReadFull(r, hdr[:]); err != nil {
+		return nil, err
+	}
+	n := int(binary.BigEndian.Uint16(hdr[:]))
+	if buf == nil {
+		buf = make([]byte, n)
+	} else if n > len(buf) {
+		return nil, io.ErrShortBuffer
+	}
+	_, err := io.ReadFull(r, buf[:n])
+	return buf[:n], err
+}
+
+func ipChecksum(ip []byte) {
+	binary.BigEndian.PutUint16(ip[10:], 0)
+	var sum uint32
+	for i := 0; i < 20; i += 2 {
+		sum += uint32(binary.BigEndian.Uint16(ip[i:]))
+	}
+	for sum > 65535 {
+		sum = sum&65535 + sum>>16
+	}
+	binary.BigEndian.PutUint16(ip[10:], ^uint16(sum))
+}
+
+func EncodeUDPIPv4(srcIP, dstIP netip.Addr, srcPort, dstPort uint16, payload []byte) []byte {
+	pktLen := 28 + len(payload)
+	if pktLen > 65535 {
+		return nil
+	}
+	b := make([]byte, pktLen)
+	b[0], b[8], b[9] = 0x45, 64, 17
+	binary.BigEndian.PutUint16(b[2:], uint16(pktLen))
+	src4, dst4 := srcIP.As4(), dstIP.As4()
+	copy(b[12:16], src4[:])
+	copy(b[16:20], dst4[:])
+	ipChecksum(b[:20])
+	binary.BigEndian.PutUint16(b[20:], srcPort)
+	binary.BigEndian.PutUint16(b[22:], dstPort)
+	binary.BigEndian.PutUint16(b[24:], uint16(8+len(payload)))
+	copy(b[28:], payload)
+	return b
+}
+
+// DecodeUDPIPv4 validates an unfragmented IPv4/UDP packet and returns its
+// addresses, ports, and payload slice.
+func DecodeUDPIPv4(b []byte) (src, dst netip.Addr, srcPort, dstPort uint16, payload []byte, ok bool) {
+	if len(b) < 28 || b[0] != 0x45 || b[9] != 17 || binary.BigEndian.Uint16(b[6:])&0x3fff != 0 {
+		return netip.Addr{}, netip.Addr{}, 0, 0, nil, false
+	}
+	totalLen := int(binary.BigEndian.Uint16(b[2:]))
+	udpLen := int(binary.BigEndian.Uint16(b[24:]))
+	if totalLen != len(b) || udpLen < 8 || udpLen != totalLen-20 {
+		return netip.Addr{}, netip.Addr{}, 0, 0, nil, false
+	}
+	src = netip.AddrFrom4([4]byte(b[12:16]))
+	dst = netip.AddrFrom4([4]byte(b[16:20]))
+	return src, dst, binary.BigEndian.Uint16(b[20:]), binary.BigEndian.Uint16(b[22:]), b[28 : 20+udpLen], true
+}
 
 // A trailing dot marks an absolute name; two or more are malformed.
 func NormalizeHostname(host string) string {

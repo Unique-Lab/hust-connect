@@ -664,9 +664,9 @@ func TestDesktopLoginPreference(t *testing.T) {
 
 func TestConnectedHealthRecovery(t *testing.T) {
 	ui, session, events := fakeWindow(t)
-	session.publish(controller.Snapshot{Status: controller.Connected, Health: controller.Health{HealthSnapshot: core.HealthSnapshot{UnavailableGroups: 1, DNSFailed: true, GatewayCheckFailed: true}}})
+	session.publish(controller.Snapshot{Status: controller.Connected, Health: controller.Health{HealthSnapshot: core.HealthSnapshot{DNSFailed: true, GatewayCheckFailed: true}}})
 	waitFor(t, events, func() bool { return strings.Contains(ui.issue, "VPN 域名解析") })
-	if !strings.Contains(ui.issue, "网关身份验证失败") || !strings.Contains(ui.issue, "1 个资源组") || ui.face.Peek().status != "已连接" {
+	if !strings.Contains(ui.issue, "网关身份验证失败") || ui.face.Peek().status != "已连接" {
 		t.Fatalf("health lost session state: %s, %s", ui.issue, ui.face.Peek().detail)
 	}
 	session.publish(controller.Snapshot{Status: controller.Connected, Health: controller.Health{HealthSnapshot: core.HealthSnapshot{Refreshes: 1}}})

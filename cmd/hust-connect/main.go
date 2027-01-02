@@ -167,8 +167,8 @@ func diagnosticTime(t time.Time) string {
 }
 
 func writeMetrics(diag *stdlog.Logger, h core.HealthSnapshot) {
-	diag.Printf("tracked_flows=%d reconnect_attempts=%d dns_cache_hits=%d dns_cache_misses=%d refreshes=%d last_session_refresh=%s last_node_refresh=%s",
-		h.TrackedFlows, h.ReconnectAttempts, h.DNSCacheHits, h.DNSCacheMisses, h.Refreshes,
+	diag.Printf("tracked_flows=%d dns_cache_hits=%d dns_cache_misses=%d refreshes=%d last_session_refresh=%s last_node_refresh=%s",
+		h.TrackedFlows, h.DNSCacheHits, h.DNSCacheMisses, h.Refreshes,
 		diagnosticTime(h.LastSessionRefresh), diagnosticTime(h.LastNodeRefresh))
 }
 
@@ -228,7 +228,7 @@ func run(ctx context.Context, cfg options) (result error) {
 		if cfg.diagnostics {
 			writeMetrics(diag, h.HealthSnapshot)
 		}
-		diag.Printf("refreshes=%d unavailable_groups=%d refresh_failed=%t dns_failed=%t proxy_changed=%t pool_full=%t store_failed=%t gateway_check_failed=%t", h.Refreshes, h.UnavailableGroups, h.RefreshFailed, h.DNSFailed, h.ProxyChanged, h.DomainFull, h.DomainWriteFailed, h.GatewayCheckFailed)
+		diag.Printf("refreshes=%d refresh_failed=%t dns_failed=%t proxy_changed=%t pool_full=%t store_failed=%t gateway_check_failed=%t", h.Refreshes, h.RefreshFailed, h.DNSFailed, h.ProxyChanged, h.DomainFull, h.DomainWriteFailed, h.GatewayCheckFailed)
 	})
 	if errors.Is(err, atrust.ErrInvalidClientData) {
 		return fmt.Errorf("%w (or use --state-file with a new path)", err)

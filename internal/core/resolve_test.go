@@ -241,7 +241,7 @@ func TestCloseJoinsResolverAndRejectsLateAnswer(t *testing.T) {
 func TestDNSHealthTracksLiveQueries(t *testing.T) {
 	r := testDNSResolver(failingLookup, nil)
 	defer r.Close()
-	c := &Connection{control: &atrust.Control{}, data: dataSession{router: r, stack: &nodeStack{transport: &atrust.DataPlane{}}}}
+	c := &Connection{control: &atrust.Control{}, data: dataSession{router: r, stack: &atrust.DataPlane{}}}
 	lookup := func(name string, want bool) {
 		t.Helper()
 		_, _, err := r.LookupTUNHost(t.Context(), name)

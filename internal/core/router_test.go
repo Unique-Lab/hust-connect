@@ -37,6 +37,10 @@ func TestDialUsesOneDomainRuleAcrossAddresses(t *testing.T) {
 	}
 }
 
+func (s *capturingStack) QueryDNS(context.Context, netip.Addr, atrust.L3Route, []byte) ([]byte, error) {
+	return nil, errors.New("unexpected DNS query")
+}
+
 func TestMatchedVPNDomainCannotDialDirect(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -68,9 +72,9 @@ type capturingStack struct {
 	failFirst     bool
 }
 
-func (s *capturingStack) dialVPN(_ context.Context, _ string, dest netip.AddrPort, d routeDecision) (net.Conn, error) {
-	s.lastTransport = d.kind
-	ip, route := dest.Addr(), d.resource
+func (s *capturingStack) DialTCP(_ context.Context, dest netip.AddrPort, route atrust.TCPRoute) (net.Conn, error) {
+	s.lastTransport = routeTCP
+	ip := dest.Addr()
 	s.routes = append(s.routes, route)
 	s.ips = append(s.ips, ip)
 	if s.failFirst && len(s.routes) == 1 {
@@ -154,6 +158,12 @@ func TestRouteDispatch(t *testing.T) {
 			defer router.Close()
 			address := net.JoinHostPort(tc.host, strconv.Itoa(tc.port))
 			_, err := router.dialContext(context.Background(), tc.network, address)
+			if tc.want == routeL3 {
+				if !errors.Is(err, ErrUnsupportedL3Transport) || stack.lastTransport != "" {
+					t.Fatalf("unsupported L3 forwarded: %v %v", stack.lastTransport, err)
+				}
+				return
+			}
 			if tc.want == routeReject {
 				if err == nil || !strings.Contains(err.Error(), "requires IPv4") || stack.lastTransport != "" {
 					t.Fatalf("rejection executed %s and returned %v", stack.lastTransport, err)
@@ -185,7 +195,11 @@ func TestDialPreservesScopedIPv6(t *testing.T) {
 
 type discardVPN struct{}
 
-func (discardVPN) dialVPN(context.Context, string, netip.AddrPort, routeDecision) (net.Conn, error) {
+func (discardVPN) DialTCP(context.Context, netip.AddrPort, atrust.TCPRoute) (net.Conn, error) {
+	return nil, nil
+}
+
+func (discardVPN) QueryDNS(context.Context, netip.Addr, atrust.L3Route, []byte) ([]byte, error) {
 	return nil, nil
 }
 

@@ -7,6 +7,7 @@ package tun
 import (
 	"context"
 	"errors"
+	"io"
 	"net"
 	"net/netip"
 	"slices"
@@ -14,11 +15,8 @@ import (
 	"time"
 
 	"github.com/Unique-Lab/hust-connect/internal/log"
-	"github.com/Unique-Lab/hust-connect/internal/netstack"
 	"github.com/Unique-Lab/hust-connect/internal/relay"
 )
-
-type PacketDevice = netstack.PacketDevice
 
 var (
 	ErrDomainCapacity = errors.New("TUN synthetic address pool is full")
@@ -56,7 +54,7 @@ func Run(ctx context.Context, device PacketDevice, options Options, ready func()
 		!options.DNS.Is4() || options.DNS.IsUnspecified() || options.DNS.IsMulticast() ||
 		!options.DomainPrefix.Addr().Is4() || options.DomainPrefix.Bits() < 1 || options.DomainPrefix.Bits() > 30 ||
 		options.DomainPrefix != options.DomainPrefix.Masked() || options.DomainPrefix.Contains(options.DNS) {
-		return errors.Join(ErrConfig, netstack.CloseTUNDevice(device))
+		return errors.Join(ErrConfig, CloseTUNDevice(device))
 	}
 
 	dns := newTUNDNS(options.DomainPrefix, func(ctx context.Context, host string) ([]netip.Addr, bool, error) {
@@ -66,11 +64,11 @@ func Run(ctx context.Context, device PacketDevice, options Options, ready func()
 	if options.DomainStateDir != "" {
 		closeStore, err := dns.configureDomains(options)
 		if err != nil {
-			return errors.Join(err, netstack.CloseTUNDevice(device))
+			return errors.Join(err, CloseTUNDevice(device))
 		}
 		defer closeStore()
 	}
-	return netstack.RunTUN(ctx, device, mtu, ready, options.DNS, dns.serveUDP, func(ctx context.Context, network string, destination netip.AddrPort, client net.Conn) {
+	return runPlatformTUN(ctx, device, mtu, ready, options.DNS, options.FallbackDNS, dns, func(ctx context.Context, network string, destination netip.AddrPort, client net.Conn) {
 		if destination.Addr() == options.DNS && destination.Port() == 53 {
 			dns.serveConn(ctx, "tcp", client, nil)
 			return
@@ -99,8 +97,7 @@ func Run(ctx context.Context, device PacketDevice, options Options, ready func()
 			return
 		}
 		defer upstream.Close()
-		stop := context.AfterFunc(ctx, func() { _ = upstream.Close() })
-		defer stop()
+		defer closeOnCancel(ctx, upstream)()
 
 		if network == "tcp" {
 			relay.TCP(client, upstream, client)
@@ -108,6 +105,10 @@ func Run(ctx context.Context, device PacketDevice, options Options, ready func()
 			relayTUNUDP(client, upstream)
 		}
 	})
+}
+
+func closeOnCancel(ctx context.Context, c io.Closer) func() bool {
+	return context.AfterFunc(ctx, func() { _ = c.Close() })
 }
 
 func (dns *tunDNS) flowHost(ip netip.Addr) (string, bool) {
@@ -119,13 +120,6 @@ func (dns *tunDNS) flowHost(ip netip.Addr) (string, bool) {
 	return dns.hostByIP[ip], true
 }
 
-func relayBoth(a, b net.Conn, transfer func(dst, src net.Conn)) {
-	var flows sync.WaitGroup
-	flows.Go(func() { transfer(a, b) })
-	transfer(b, a)
-	flows.Wait()
-}
-
 func relayTUNUDP(a, b net.Conn) {
 	const idle = time.Minute
 	refresh := func() {
@@ -133,8 +127,7 @@ func relayTUNUDP(a, b net.Conn) {
 		_ = a.SetDeadline(deadline)
 		_ = b.SetDeadline(deadline)
 	}
-	refresh()
-	relayBoth(a, b, func(dst, src net.Conn) {
+	transfer := func(dst, src net.Conn) {
 		buf := make([]byte, 65535)
 		for {
 			n, err := src.Read(buf)
@@ -148,5 +141,10 @@ func relayTUNUDP(a, b net.Conn) {
 		}
 		_ = dst.Close()
 		_ = src.Close()
-	})
+	}
+	refresh()
+	var flows sync.WaitGroup
+	flows.Go(func() { transfer(a, b) })
+	transfer(b, a)
+	flows.Wait()
 }

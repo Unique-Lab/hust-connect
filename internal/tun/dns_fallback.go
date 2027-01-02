@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Unique-Lab/hust-connect/internal/dnsutil"
 	"golang.org/x/net/dns/dnsmessage"
 )
 
@@ -21,26 +22,39 @@ type forwardDNS func(context.Context) (net.Conn, error)
 // Reuse full-size upstream read buffers. Copy only the received bytes.
 var dnsBuffers = sync.Pool{New: func() any { return new([65535]byte) }}
 
-func exchangeDNS(ctx context.Context, dial forwardDNS, packet []byte, udp bool) []byte {
+// ExchangeDNS exchanges one DNS message over a dedicated connection.
+func ExchangeDNS(ctx context.Context, dial func(context.Context) (net.Conn, error), packet []byte, udp bool) ([]byte, error) {
+	return exchangeDNS(ctx, dial, packet, udp, false)
+}
+
+func exchangeDNS(ctx context.Context, dial func(context.Context) (net.Conn, error), packet []byte, udp, keepFrame bool) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	conn, err := dial(ctx)
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	defer conn.Close()
-	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
-	defer stop()
-	if writeDNS(conn, packet, udp) != nil {
-		return nil
+	defer closeOnCancel(ctx, conn)()
+	if err := writeDNS(conn, packet, udp); err != nil {
+		return nil, err
 	}
 	buf := dnsBuffers.Get().(*[65535]byte)
 	defer dnsBuffers.Put(buf)
 	data, err := readDNS(conn, buf[:], udp)
-	if err != nil || len(data) < 12 || !bytes.Equal(data[:2], packet[:2]) || data[2]&0x80 == 0 {
-		return nil
+	if err != nil {
+		return nil, err
 	}
-	return bytes.Clone(data)
+	if len(data) < 12 || !bytes.Equal(data[:2], packet[:2]) || data[2]&0x80 == 0 {
+		return nil, io.ErrUnexpectedEOF
+	}
+	if !udp && keepFrame {
+		out := make([]byte, 2+len(data))
+		binary.BigEndian.PutUint16(out, uint16(len(data)))
+		copy(out[2:], data)
+		return out, nil
+	}
+	return bytes.Clone(data), nil
 }
 
 func readDNS(conn net.Conn, buf []byte, udp bool) ([]byte, error) {
@@ -48,16 +62,7 @@ func readDNS(conn net.Conn, buf []byte, udp bool) ([]byte, error) {
 		n, err := conn.Read(buf)
 		return buf[:n], err
 	}
-	var frame [2]byte
-	if _, err := io.ReadFull(conn, frame[:]); err != nil {
-		return nil, err
-	}
-	n := int(binary.BigEndian.Uint16(frame[:]))
-	if n > len(buf) {
-		return nil, io.ErrShortBuffer
-	}
-	_, err := io.ReadFull(conn, buf[:n])
-	return buf[:n], err
+	return dnsutil.ReadTCPFrame(conn, buf)
 }
 
 func writeDNS(conn net.Conn, packet []byte, udp bool) error {
@@ -67,11 +72,7 @@ func writeDNS(conn net.Conn, packet []byte, udp bool) error {
 		}
 		packet = append(binary.BigEndian.AppendUint16(nil, uint16(len(packet))), packet...)
 	}
-	n, err := conn.Write(packet)
-	if err == nil && n != len(packet) {
-		return io.ErrShortWrite
-	}
-	return err
+	return dnsutil.WriteFull(conn, packet)
 }
 
 // Reserve the last two slots on each connection and sixteen per TUN for
@@ -128,7 +129,7 @@ func (dns *tunDNS) serveConn(ctx context.Context, network string, conn net.Conn,
 		// when a single TCP peer pipelines requests without reading replies.
 		pending = make(chan struct{}, dnsPerConnection)
 	}
-	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	stop := closeOnCancel(ctx, conn)
 	defer func() {
 		cancel()
 		workers.Wait()
@@ -201,14 +202,11 @@ func (dns *tunDNS) serveConn(ctx context.Context, network string, conn net.Conn,
 				send(dns.answer(ctx, reply, host, udp))
 				return
 			}
-			data := exchangeDNS(ctx, forward, wire, udp)
-			if data == nil {
+			data, err := exchangeDNS(ctx, forward, wire, udp, true)
+			if err != nil {
 				reply.RCode = dnsmessage.RCodeServerFailure
 				send(packDNS(reply, udp))
 				return
-			}
-			if !udp {
-				data = append(binary.BigEndian.AppendUint16(nil, uint16(len(data))), data...)
 			}
 			send(data)
 		})

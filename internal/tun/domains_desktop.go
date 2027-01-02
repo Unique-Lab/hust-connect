@@ -16,6 +16,8 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+
+	"github.com/Unique-Lab/hust-connect/internal/state"
 )
 
 // Each record permanently reserves prefix base + record number (one-based).
@@ -66,7 +68,7 @@ func (dns *tunDNS) configureDomains(opts Options) (func(), error) {
 }
 
 func (s *domainStore) load(created bool, dir string) error {
-	if err := lockReservations(s.file); err != nil {
+	if err := state.TryLock(s.file); err != nil {
 		return err
 	}
 	info, err := s.file.Stat()

@@ -7,14 +7,13 @@ import "time"
 
 // HealthSnapshot reports local observations, not an active network probe.
 type HealthSnapshot struct {
-	LastSessionRefresh, LastNodeRefresh             time.Time
-	TrackedFlows                                    int
-	ReconnectAttempts, DNSCacheHits, DNSCacheMisses uint64
-	UnavailableGroups                               int
-	Refreshes                                       uint64
-	RefreshFailed                                   bool
-	GatewayCheckFailed                              bool
-	DNSFailed                                       bool // Last live VPN lookup, excluding cached and static answers.
+	LastSessionRefresh, LastNodeRefresh time.Time
+	TrackedFlows                        int
+	DNSCacheHits, DNSCacheMisses        uint64
+	Refreshes                           uint64
+	RefreshFailed                       bool
+	GatewayCheckFailed                  bool
+	DNSFailed                           bool // Last live VPN lookup, excluding cached and static answers.
 }
 
 func (c *Connection) Health() HealthSnapshot {
@@ -31,11 +30,9 @@ func (d dataSession) health() HealthSnapshot {
 	stats := d.stack.Stats()
 	hits, misses := d.router.dnsStats()
 	return HealthSnapshot{
-		TrackedFlows:      stats.TrackedFlows,
-		ReconnectAttempts: stats.ReconnectAttempts,
-		DNSCacheHits:      hits,
-		DNSCacheMisses:    misses,
-		UnavailableGroups: stats.UnavailableGroups,
-		DNSFailed:         d.router.dnsFailed.Load(),
+		TrackedFlows:   stats.TrackedFlows,
+		DNSCacheHits:   hits,
+		DNSCacheMisses: misses,
+		DNSFailed:      d.router.dnsFailed.Load(),
 	}
 }

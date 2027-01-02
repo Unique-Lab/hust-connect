@@ -4,7 +4,9 @@ package core
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
+	"io"
 	"net"
 	"net/netip"
 	"slices"
@@ -15,6 +17,7 @@ import (
 
 	"github.com/Unique-Lab/hust-connect/internal/atrust"
 	"github.com/Unique-Lab/hust-connect/internal/dnsutil"
+	"golang.org/x/net/dns/dnsmessage"
 )
 
 type dnsTestStack struct {
@@ -41,8 +44,26 @@ func (s *dnsTestStack) dial(ctx context.Context, ip netip.Addr, port int, route 
 	return testDNSAnswers(netip.MustParseAddr("192.0.2.7"), netip.MustParseAddr("192.0.2.8")), nil
 }
 
-func (s *dnsTestStack) dialVPN(ctx context.Context, _ string, dest netip.AddrPort, d routeDecision) (net.Conn, error) {
-	return s.dial(ctx, dest.Addr(), int(dest.Port()), d.resource)
+func (s *dnsTestStack) DialTCP(ctx context.Context, dest netip.AddrPort, route atrust.TCPRoute) (net.Conn, error) {
+	return s.dial(ctx, dest.Addr(), int(dest.Port()), route)
+}
+
+func (s *dnsTestStack) QueryDNS(ctx context.Context, ip netip.Addr, route atrust.L3Route, query []byte) ([]byte, error) {
+	conn, err := s.dial(ctx, ip, 53, atrust.TCPRoute{AppID: route.AppID, NodeGroupID: route.NodeGroupID})
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Close()
+	if _, err := conn.Write(append(binary.BigEndian.AppendUint16(nil, uint16(len(query))), query...)); err != nil {
+		return nil, err
+	}
+	var frame [2]byte
+	if _, err := io.ReadFull(conn, frame[:]); err != nil {
+		return nil, err
+	}
+	resp := make([]byte, binary.BigEndian.Uint16(frame[:]))
+	_, err = io.ReadFull(conn, resp)
+	return resp, err
 }
 
 func TestGatewayDNSFailoverAndCachedAddressSet(t *testing.T) {
@@ -190,4 +211,35 @@ func TestLookupTUNHostRejectsMultipleTrailingDots(t *testing.T) {
 func dnsResource(server, protocol string) indexedResource {
 	ip := netip.MustParseAddr(server)
 	return testIPRange(ip, ip, policyRule{AppID: server, Protocol: protocol, PortMin: 53, PortMax: 53})
+}
+
+func TestWireLookupMatchesQuestionAndAlias(t *testing.T) {
+	for _, wrong := range []bool{false, true} {
+		lookup := lookupA(func(_ context.Context, b []byte) ([]byte, error) {
+			var m dnsmessage.Message
+			if err := m.Unpack(b); err != nil {
+				return nil, err
+			}
+			m.Response = true
+			alias := dnsmessage.MustNewName("alias.example.")
+			other := dnsmessage.MustNewName("other.example.")
+			m.Answers = []dnsmessage.Resource{
+				{Header: dnsmessage.ResourceHeader{Name: other, Class: dnsmessage.ClassINET}, Body: &dnsmessage.AResource{A: [4]byte{192, 0, 2, 9}}},
+				{Header: dnsmessage.ResourceHeader{Name: m.Questions[0].Name, Class: dnsmessage.ClassINET}, Body: &dnsmessage.CNAMEResource{CNAME: alias}},
+				{Header: dnsmessage.ResourceHeader{Name: alias, Class: dnsmessage.ClassINET}, Body: &dnsmessage.AResource{A: [4]byte{192, 0, 2, 8}}},
+			}
+			if wrong {
+				m.Questions[0].Name = other
+			}
+			return m.Pack()
+		})
+		ips, err := lookup(t.Context(), "host.example.")
+		if wrong {
+			if err == nil || dnsutil.IsNegativeAnswer(err) {
+				t.Fatal("accepted mismatched question")
+			}
+		} else if err != nil || len(ips) != 1 || ips[0].String() != "192.0.2.8" {
+			t.Fatalf("%v %v", ips, err)
+		}
+	}
 }

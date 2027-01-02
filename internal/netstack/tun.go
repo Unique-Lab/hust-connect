@@ -1,3 +1,5 @@
+//go:build !linux || android
+
 // SPDX-FileCopyrightText: 2026 hc authors
 //
 // SPDX-License-Identifier: AGPL-3.0-only
@@ -8,6 +10,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/netip"
 	"sync"
@@ -44,6 +47,29 @@ func (e *TUNCloseError) Unwrap() error { return e.Err }
 func CloseTUNDevice(device PacketDevice) error {
 	if err := device.Close(); err != nil {
 		return &TUNCloseError{Err: err}
+	}
+	return nil
+}
+
+const NICID tcpip.NICID = 1
+
+func makeInboundPacketBuffer(data buffer.Buffer) *stack.PacketBuffer {
+	return stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: data})
+}
+
+func writePacket(packet *stack.PacketBuffer, write func([]byte) (int, error)) error {
+	size := packet.Size()
+	if size == 0 {
+		return nil
+	}
+	view := packet.ToView()
+	defer view.Release()
+	n, err := write(view.AsSlice())
+	if err != nil {
+		return err
+	}
+	if n != size {
+		return io.ErrShortWrite
 	}
 	return nil
 }

@@ -13,14 +13,9 @@ import (
 	"fmt"
 	"maps"
 	"net"
-	"net/netip"
 	"slices"
-	"strconv"
-	"strings"
 	"sync"
 	"time"
-
-	"github.com/Unique-Lab/hust-connect/internal/log"
 )
 
 const (
@@ -31,6 +26,12 @@ const (
 type NodeGroup struct {
 	WAN []string
 	LAN []string
+}
+
+type nodeProbeResult struct {
+	Counter, SuccessCounter int
+	TotalDuration           time.Duration
+	LastError               error
 }
 
 // NodeProbeError summarizes unusable endpoints without exposing addresses or raw errors.
@@ -44,11 +45,11 @@ func (e *NodeProbeError) Error() string {
 	if e.dns+e.tcp+e.tls+cert == 0 {
 		return "The gateway did not provide a usable tunnel node address."
 	}
-	summary := fmt.Sprintf("No VPN tunnel node passed the probe (DNS: %d, TCP: %d, TLS: %d, certificate: %d).", e.dns, e.tcp, e.tls, cert)
+	s := fmt.Sprintf("No VPN tunnel node passed the probe (DNS: %d, TCP: %d, TLS: %d, certificate: %d).", e.dns, e.tcp, e.tls, cert)
 	if cert > 0 {
-		summary += fmt.Sprintf(" Certificate failures (name mismatch: %d, untrusted issuer: %d, expired or not yet valid: %d, other: %d).", e.certName, e.certTrust, e.certValidity, e.certOther)
+		s += fmt.Sprintf(" Certificate failures (name mismatch: %d, untrusted issuer: %d, expired or not yet valid: %d, other: %d).", e.certName, e.certTrust, e.certValidity, e.certOther)
 	}
-	return summary
+	return s
 }
 
 func (e *NodeProbeError) record(err error) {
@@ -77,14 +78,51 @@ func (e *NodeProbeError) record(err error) {
 	}
 }
 
+func probeNode(ctx context.Context, address string, dial UnderlayDialer, config *tls.Config, firstSuccess bool) (result nodeProbeResult) {
+	ticker := time.NewTicker(500 * time.Millisecond)
+	defer ticker.Stop()
+	for range nodeProbeAttempts {
+		if result.Counter > 0 {
+			select {
+			case <-ctx.Done():
+				return result
+			case <-ticker.C:
+			}
+		}
+		if ctx.Err() != nil {
+			break
+		}
+		attempt, cancel := context.WithTimeout(ctx, nodeProbeTimeout)
+		start := time.Now()
+		conn, err := dialTLSContext(attempt, dial, "tcp", address, config)
+		elapsed := time.Since(start)
+		cancel()
+		if conn != nil {
+			_ = conn.Close()
+		}
+		if ctx.Err() != nil {
+			break
+		}
+		result.Counter++
+		if err != nil {
+			result.LastError = err
+			continue
+		}
+		result.SuccessCounter++
+		result.TotalDuration += elapsed
+		if firstSuccess {
+			break
+		}
+	}
+	return result
+}
+
 func (c *Control) probeNodes(ctx context.Context, catalog nodeCatalog, config *tls.Config, incumbent map[string]string) (map[string]string, *NodeProbeError) {
 	return selectBestNodes(ctx, catalog.groups, incumbent, func(addr string, firstSuccess bool) nodeProbeResult {
 		return probeNode(ctx, addr, c.underlayDialer, config, firstSuccess)
 	})
 }
 
-// Limit concurrent groups while probing the addresses in each class together.
-// Each group can fall back to LAN as soon as its own WAN probes finish.
 func selectBestNodes(ctx context.Context, groups map[string]NodeGroup, incumbent map[string]string, probe func(string, bool) nodeProbeResult) (map[string]string, *NodeProbeError) {
 	queue := make(chan string, len(groups))
 	for id := range groups {
@@ -107,9 +145,7 @@ func selectBestNodes(ctx context.Context, groups map[string]NodeGroup, incumbent
 					if len(addresses) == 0 {
 						continue
 					}
-					// The catalog contains only normalized host:port pairs.
-					// On startup a lone candidate needs no comparative score.
-					firstSuccess := incumbent == nil && len(addresses) == 1
+					firstSuccess := len(addresses) == 1
 					results := make([]nodeProbeResult, len(addresses))
 					var probes sync.WaitGroup
 					for i, addr := range addresses {
@@ -117,13 +153,12 @@ func selectBestNodes(ctx context.Context, groups map[string]NodeGroup, incumbent
 					}
 					probes.Wait()
 					mu.Lock()
-					node, score := pickProbedNode(addresses, results, incumbent[id], &failures)
+					node, _ := pickProbedNode(addresses, results, incumbent[id], &failures)
 					if node != "" {
 						best[id] = node
 					}
 					mu.Unlock()
 					if node != "" {
-						log.Infof("node", "Best node in group %s: %s with quality score %d ms", id, node, score.Milliseconds())
 						break
 					}
 				}
@@ -132,6 +167,13 @@ func selectBestNodes(ctx context.Context, groups map[string]NodeGroup, incumbent
 	}
 	workers.Wait()
 	return best, &failures
+}
+
+func nodeProbeScore(result nodeProbeResult) (time.Duration, bool) {
+	if result.SuccessCounter == 0 {
+		return 0, false
+	}
+	return result.TotalDuration/time.Duration(result.SuccessCounter) + time.Duration(result.Counter-result.SuccessCounter)*nodeProbeTimeout, true
 }
 
 func pickProbedNode(nodes []string, results []nodeProbeResult, incumbent string, failures *NodeProbeError) (string, time.Duration) {
@@ -151,41 +193,10 @@ func pickProbedNode(nodes []string, results []nodeProbeResult, incumbent string,
 			bestNode, bestScore = nodes[i], score
 		}
 	}
-	// Within the selected WAN or LAN class, switch only for a meaningful gain.
-	// This avoids a full tunnel handshake on ordinary probe jitter.
 	if incumbentReachable && incumbentScore-bestScore < max(20*time.Millisecond, incumbentScore/5) {
 		return incumbent, incumbentScore
 	}
 	return bestNode, bestScore
-}
-
-func normalizeNodeAddress(address string) (string, bool) {
-	address = strings.TrimSpace(address)
-	host, port, err := net.SplitHostPort(address)
-	if err != nil {
-		host, port = address, "441"
-		if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
-			host = host[1 : len(host)-1]
-		}
-	}
-	if ip, err := netip.ParseAddr(host); err == nil {
-		host = ip.String()
-	} else if host == "" || strings.ContainsAny(host, ":/[]?#@\\ \t\r\n") {
-		return "", false
-	}
-	portNumber, err := strconv.ParseUint(port, 10, 16)
-	if err != nil || portNumber == 0 {
-		return "", false
-	}
-	return net.JoinHostPort(host, strconv.FormatUint(portNumber, 10)), true
-}
-
-func nodeProbeScore(result nodeProbeResult) (time.Duration, bool) {
-	if result.SuccessCounter == 0 {
-		return 0, false
-	}
-	mean := result.TotalDuration / time.Duration(result.SuccessCounter)
-	return mean + time.Duration(result.Counter-result.SuccessCounter)*nodeProbeTimeout, true
 }
 
 type nodeSnapshot struct {
@@ -207,10 +218,6 @@ func (c *Control) publishNodes(nodes nodeSnapshot) {
 	next.nodes = nodes
 	c.publish(next)
 	c.publicationMu.Unlock()
-	select {
-	case c.nodesChanged <- struct{}{}:
-	default:
-	}
 }
 
 func (c *Control) startNodeRefresh(catalog nodeCatalog, config *tls.Config, interval time.Duration) {
@@ -238,8 +245,6 @@ func (c *Control) startNodeRefresh(catalog nodeCatalog, config *tls.Config, inte
 	})
 }
 
-// A probe round can fail transiently. Keep each last-known address as long as
-// it is still present in the gateway's catalog; never retain removed nodes.
 func retainNodeSelections(catalog nodeCatalog, previous nodeSnapshot, probed map[string]string) nodeSnapshot {
 	next := make(map[string]string, len(catalog.groups))
 	for id, group := range catalog.groups {
@@ -252,7 +257,6 @@ func retainNodeSelections(catalog nodeCatalog, previous nodeSnapshot, probed map
 	return nodeSnapshot{major: catalog.major, addresses: next}
 }
 
-// LastNodeRefresh records a completed periodic probe, including unchanged selections.
 func (c *Control) LastNodeRefresh() time.Time {
 	if t := c.lastNodeRefresh.Load(); t != nil {
 		return *t

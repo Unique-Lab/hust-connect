@@ -78,11 +78,12 @@ func buildIPIndex(indexed IPIndex) IPIndex {
 	return indexed
 }
 
-func (i IPIndex) match(destination netip.Addr, s selector) (policyRule, bool) {
+func (i IPIndex) MatchTunnel(destination netip.Addr, network string, port int) (policyRule, bool) {
 	if !destination.Is4() {
 		return policyRule{}, false
 	}
 	ip := binary.BigEndian.Uint32(destination.AsSlice())
+	var best *indexedResource
 	j := sort.Search(len(i), func(k int) bool { return i[k].start > ip })
 	for j > 0 {
 		r := &i[j-1]
@@ -90,23 +91,20 @@ func (i IPIndex) match(destination netip.Addr, s selector) (policyRule, bool) {
 			j &= j - 1 // Skip the entire block.
 			continue
 		}
-		if r.end >= ip {
-			s.consider(&r.policyRule, r.order, r.order, uint64(r.end)-uint64(r.start)+1)
+		if r.end >= ip && r.matches(network, port) && (best == nil || r.precedes(best, network)) {
+			best = r
 		}
 		j--
 	}
-	if s.best == nil {
+	if best == nil {
 		return policyRule{}, false
 	}
-	return *s.best, true
+	return best.policyRule, true
 }
 
-// MatchTunnel preserves gateway order among rules for the same tunnel type.
-func (i IPIndex) MatchTunnel(ip netip.Addr, network string, port int) (policyRule, bool) {
-	return i.SelectTunnel(ip, network, port, nil)
-}
-
-// SelectTunnel checks address-overlapping rules and ranks protocol and port matches.
-func (i IPIndex) SelectTunnel(ip netip.Addr, network string, port int, report func(Candidate)) (policyRule, bool) {
-	return i.match(ip, selector{network: network, port: port, report: report})
+func (r *indexedResource) precedes(other *indexedResource, network string) bool {
+	if network == "tcp" && r.EnableTCPPrefL3 != other.EnableTCPPrefL3 {
+		return !r.EnableTCPPrefL3
+	}
+	return r.order < other.order
 }

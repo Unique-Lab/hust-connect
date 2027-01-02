@@ -18,14 +18,12 @@ import (
 	"time"
 
 	"github.com/Unique-Lab/hust-connect/internal/dnsutil"
-	"github.com/Unique-Lab/hust-connect/internal/log"
 )
 
 type Router struct {
-	stack  vpnDialer
-	policy policySnapshot
-	direct func(context.Context, string, string) (net.Conn, error)
-
+	stack     vpnDialer
+	policy    policySnapshot
+	direct    func(context.Context, string, string) (net.Conn, error)
 	gateways  []gatewayDNS
 	campusDNS []gatewayDNS
 	system    *net.Resolver
@@ -40,20 +38,16 @@ type Router struct {
 }
 
 type sharedResolution struct {
-	cancel  context.CancelFunc
-	done    chan struct{}
-	waiters int
-	// A nonzero expiry marks a completed result in the cache.
+	cancel    context.CancelFunc
+	done      chan struct{}
+	waiters   int
 	expiresAt time.Time
 	ips       []netip.Addr
 	err       error
 }
 
-// resolve accepts a normalized hostname and returns read-only shared answers.
 func (r *Router) resolve(ctx context.Context, host, network string, port int) ([]netip.Addr, *DomainResource, error) {
-	report, emit := traceCandidates(ctx, "domain", host)
-	rule := r.policy.domain.SelectTunnel(host, network, port, report)
-	emit()
+	rule := r.policy.domain.SelectTunnel(host, network, port)
 	ips, err := r.resolveHost(ctx, host, rule, false)
 	return ips, rule, err
 }
@@ -69,7 +63,6 @@ func (r *Router) LookupTUNHost(ctx context.Context, host string) ([]netip.Addr, 
 	var rule *DomainResource
 choose:
 	for candidate := range r.policy.domain.Match(host) {
-		// Prefer live DNS over a static IPv6-only rule if no static IPv4 exists.
 		if rule == nil || len(rule.Addresses) > 0 && len(candidate.Addresses) == 0 {
 			rule = candidate
 		}
@@ -90,22 +83,11 @@ func isCampusHost(host string) bool {
 	})
 }
 
-func (r *Router) resolveHost(ctx context.Context, host string, rule *DomainResource, forTUN bool) (answers []netip.Addr, retErr error) {
-	source := "static"
-	if log.RouteTraceEnabled(ctx) {
-		var id string
-		if rule != nil {
-			id = rule.TraceID.String()
-		}
-		defer func() {
-			sourceTag := strings.ReplaceAll(source, " ", "_")
-			log.RouteTracef(ctx, "stage=resolve dns_source=%s host=%s resource=%s answers=%d result=%s", sourceTag, log.RouteTag(host), id, len(answers), dialResult(retErr))
-		}()
-	}
+func (r *Router) resolveHost(ctx context.Context, host string, rule *DomainResource, forTUN bool) ([]netip.Addr, error) {
 	if rule != nil && len(rule.Addresses) != 0 {
 		return rule.Addresses, nil
 	}
-
+	var source string
 	var servers []gatewayDNS
 	switch {
 	case isCampusHost(host):
@@ -113,14 +95,11 @@ func (r *Router) resolveHost(ctx context.Context, host string, rule *DomainResou
 	case rule != nil:
 		source, servers = "gateway DNS", r.gateways
 	default:
-		source = "system DNS"
 		if forTUN {
 			host += "."
 		}
 		return r.system.LookupNetIP(ctx, "ip", host)
 	}
-
-	// The DNS source for a hostname is fixed whenever it enters this cache.
 	ips, err := r.resolveCoordinated(ctx, host, func(ctx context.Context) ([]netip.Addr, error) {
 		if len(servers) == 0 {
 			return nil, fmt.Errorf("no %s server configured", source)
@@ -165,13 +144,15 @@ func (r *Router) resolveCoordinated(ctx context.Context, host string, lookup fun
 		if time.Now().Before(call.expiresAt) {
 			r.cacheHits++
 			r.resolutionMu.Unlock()
-			return call.ips, ctx.Err()
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			return call.ips, call.err
 		}
 		call = nil
 	}
 	if call == nil {
 		r.cacheMisses++
-		// The caller's trace survives while any waiter remains.
 		lookupCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 		call = &sharedResolution{cancel: cancel, done: make(chan struct{})}
 		if r.resolutions == nil {
@@ -189,7 +170,6 @@ func (r *Router) resolveCoordinated(ctx context.Context, host string, lookup fun
 		if r.resolutions[host] == call && call.expiresAt.IsZero() {
 			call.waiters--
 			if call.waiters == 0 {
-				// The detached lookup cannot publish its result after removal.
 				if ctx.Err() == context.DeadlineExceeded {
 					r.dnsFailed.Store(true)
 				}
@@ -210,7 +190,6 @@ func (r *Router) runResolution(ctx context.Context, host string, call *sharedRes
 	r.resolutionMu.Lock()
 	defer r.resolutionMu.Unlock()
 	defer close(call.done)
-
 	if r.resolutionClosed {
 		call.ips, call.err = nil, net.ErrClosed
 		return
@@ -218,14 +197,21 @@ func (r *Router) runResolution(ctx context.Context, host string, call *sharedRes
 	if r.resolutions[host] != call {
 		return
 	}
-	r.dnsFailed.Store(call.err != nil && !dnsutil.IsNegativeAnswer(call.err))
-	if call.err != nil || len(call.ips) == 0 {
+	negative := dnsutil.IsNegativeAnswer(call.err)
+	r.dnsFailed.Store(call.err != nil && !negative)
+	now := time.Now()
+	if call.err != nil {
+		if !negative {
+			delete(r.resolutions, host)
+			return
+		}
+		call.expiresAt = now.Add(15 * time.Second)
+	} else if len(call.ips) == 0 {
 		delete(r.resolutions, host)
 		return
+	} else {
+		call.expiresAt = now.Add(gatewayDNSCacheTTL)
 	}
-
-	now := time.Now()
-	call.expiresAt = now.Add(gatewayDNSCacheTTL)
 	if !now.Before(r.resolutionSweep) {
 		for name, entry := range r.resolutions {
 			if !entry.expiresAt.IsZero() && !now.Before(entry.expiresAt) {
@@ -236,8 +222,6 @@ func (r *Router) runResolution(ctx context.Context, host string, call *sharedRes
 	}
 }
 
-// Close seals admission before waiting. Even lookups detached by the
-// last waiter must finish before the router releases its dependencies.
 func (r *Router) Close() {
 	r.resolutionMu.Lock()
 	r.resolutionClosed = true
@@ -251,7 +235,6 @@ func (r *Router) Close() {
 	r.resolutionTasks.Wait()
 }
 
-// Coalesced waiters do not create another lookup or consume a cached answer.
 func (r *Router) dnsStats() (hits, misses uint64) {
 	r.resolutionMu.Lock()
 	defer r.resolutionMu.Unlock()

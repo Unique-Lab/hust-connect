@@ -11,14 +11,13 @@ import (
 	"net/netip"
 	"strings"
 
-	"github.com/Unique-Lab/hust-connect/internal/netstack"
 	"github.com/Unique-Lab/hust-connect/internal/tun"
 )
 
 type PacketDevice = tun.PacketDevice
-type TUNCloseError = netstack.TUNCloseError
+type TUNCloseError = tun.TUNCloseError
 
-func CloseTUNDevice(device PacketDevice) error { return netstack.CloseTUNDevice(device) }
+func CloseTUNDevice(device PacketDevice) error { return tun.CloseTUNDevice(device) }
 
 type TUNOptions = tun.Options
 

@@ -1,3 +1,5 @@
+//go:build !linux || android
+
 // SPDX-FileCopyrightText: 2026 hc authors
 //
 // SPDX-License-Identifier: AGPL-3.0-only
@@ -17,7 +19,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Unique-Lab/hust-connect/internal/atrust"
 	"github.com/Unique-Lab/hust-connect/internal/log"
 	"golang.org/x/net/dns/dnsmessage"
 	"gvisor.dev/gvisor/pkg/buffer"
@@ -472,92 +473,6 @@ func tunTestDial(t *testing.T, ctx context.Context, s *stack.Stack, stream bool,
 	}
 	t.Cleanup(func() { _ = conn.Close() })
 	return conn
-}
-
-type tunTestVPN struct {
-	t                *testing.T
-	campusIP, hostIP netip.Addr
-}
-
-func (v tunTestVPN) dialVPN(_ context.Context, network string, dest netip.AddrPort, d routeDecision) (net.Conn, error) {
-	route := d.resource
-	if network == "udp4" || network == "udp" {
-		if route.AppID != "campus-dns" || dest.String() != "202.114.0.131:53" {
-			v.t.Errorf("unexpected tunnel UDP dial to %s via %+v", dest, route)
-			return nil, errors.New("unexpected tunnel UDP dial")
-		}
-		return testDNSAnswers(v.campusIP), nil
-	}
-
-	if route.AppID == "denied-tcp" {
-		return nil, atrust.ErrTCPTunnelConnectionNotAllowed
-	}
-	if route.AppID != "private" || route.Host != "private.example" || dest.String() != netip.AddrPortFrom(v.hostIP, 8443).String() {
-		v.t.Errorf("unexpected tunnel TCP dial to %s via %+v", dest, route)
-		return nil, errors.New("unexpected tunnel TCP dial")
-	}
-	return tunTestEcho("tunnel"), nil
-}
-
-func testPeer(reply func(net.Conn) []byte) net.Conn {
-	client, peer := net.Pipe()
-	go func() {
-		defer peer.Close()
-		if data := reply(peer); data != nil {
-			_, _ = peer.Write(data)
-		}
-	}()
-	return client
-}
-
-func tunTestEcho(reply string) net.Conn {
-	return testPeer(func(conn net.Conn) []byte {
-		var request [5]byte
-		if _, err := io.ReadFull(conn, request[:]); err != nil {
-			return nil
-		}
-		return []byte(reply)
-	})
-}
-
-func testDNSAnswers(ips ...netip.Addr) net.Conn {
-	return testDNSPeer(func(_ net.Conn, msg *dnsmessage.Message) {
-		q := msg.Questions[0]
-		if q.Type != dnsmessage.TypeA {
-			return
-		}
-		for _, ip := range ips {
-			msg.Answers = append(msg.Answers, dnsmessage.Resource{
-				Header: dnsmessage.ResourceHeader{Name: q.Name, Class: dnsmessage.ClassINET, TTL: 30},
-				Body:   &dnsmessage.AResource{A: ip.As4()},
-			})
-		}
-	})
-}
-
-// A net.Pipe uses stream framing even when it stands in for a UDP resolver.
-func testDNSPeer(answer func(net.Conn, *dnsmessage.Message)) net.Conn {
-	return testPeer(func(conn net.Conn) []byte {
-		var length [2]byte
-		if _, err := io.ReadFull(conn, length[:]); err != nil {
-			return nil
-		}
-		query := make([]byte, binary.BigEndian.Uint16(length[:]))
-		if _, err := io.ReadFull(conn, query); err != nil {
-			return nil
-		}
-		var msg dnsmessage.Message
-		if err := msg.Unpack(query); err != nil || len(msg.Questions) != 1 {
-			return nil
-		}
-		msg.Response, msg.RecursionAvailable = true, true
-		answer(conn, &msg)
-		data, err := msg.Pack()
-		if err != nil {
-			return nil
-		}
-		return append(binary.BigEndian.AppendUint16(nil, uint16(len(data))), data...)
-	})
 }
 
 func TestTUNDNSQueries(t *testing.T) {
