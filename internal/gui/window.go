@@ -514,6 +514,9 @@ func connectionIssue(err error) string {
 	}
 	var closeErr *core.TUNCloseError
 	if errors.As(err, &closeErr) {
+		if runtime.GOOS == "windows" {
+			return "未能确认 TUN 清理完成，请退出其他华科 VPN 实例后重新连接 TUN 以恢复 DNS"
+		}
 		return "TUN 清理未完成，请检查网络路由和 DNS 设置"
 	}
 	var listen *net.OpError
@@ -524,11 +527,21 @@ func connectionIssue(err error) string {
 	switch {
 	case errors.Is(err, platform.ErrTUNAuthorizationCanceled):
 		return "已取消 TUN 授权，请重新连接并允许访问"
+	case errors.Is(err, platform.ErrTUNActive):
+		return "已有 HUST Connect 正在使用或关闭 TUN，请等待断开后重试"
+	case errors.Is(err, platform.ErrTUNDNSConflict):
+		return "校园域名与现有 DNS 规则冲突，请关闭其他 VPN 的 TUN 模式或改用手动代理"
 	case errors.Is(err, platform.ErrTUNRouteConflict):
+		if runtime.GOOS == "windows" {
+			return "校园网地址与现有路由重叠，请关闭其他软件的 TUN 模式或改用手动代理"
+		}
 		return "TUN 路由冲突，请断开其他 VPN 或使用手动代理"
 	case errors.Is(err, platform.ErrTUNHelperMissing), errors.Is(err, platform.ErrTUNHelperProtocol):
 		return "请安装与当前版本配套的 TUN 辅助程序后重新连接"
 	case errors.Is(err, platform.ErrTUNDNS):
+		if runtime.GOOS == "windows" {
+			return "TUN 无法使用 DNS，请检查网络的 DNS 设置或改用手动代理"
+		}
 		return "TUN 无法解析域名，请检查 systemd-resolved 后重新连接"
 	case errors.Is(err, platform.ErrTUNUplink):
 		return "网络已切换或不可用，请检查网络后重新连接"

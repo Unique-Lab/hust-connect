@@ -14,12 +14,14 @@ import (
 )
 
 var (
-	ErrDesktopTUN               = errors.New("Linux TUN")
+	ErrDesktopTUN               = errors.New("desktop TUN")
 	ErrTUNCleanup               = errors.New("TUN helper cleanup could not be confirmed")
 	ErrTUNHelperMissing         = errors.New("TUN helper unavailable")
 	ErrTUNHelperProtocol        = errors.New("incompatible TUN helper")
-	ErrTUNAuthorizationCanceled = errors.New("TUN authorization was canceled, reconnect and approve the polkit prompt")
+	ErrTUNAuthorizationCanceled = errors.New("TUN authorization was canceled, reconnect and approve the authorization prompt")
 	ErrTUNRouteConflict         = errors.New("TUN route conflict")
+	ErrTUNDNSConflict           = errors.New("existing DNS policy overlaps campus domains; disconnect the other VPN or use manual proxy mode")
+	ErrTUNActive                = errors.New("another HUST Connect TUN session is active or cleaning up; wait for it to disconnect")
 	ErrTUNDNS                   = errors.New("TUN DNS unavailable")
 	ErrTUNUplink                = errors.New("TUN uplink unavailable or changed")
 	ErrTUNPolicy                = errors.New("incompatible TUN policy")

@@ -1,4 +1,4 @@
-//go:build linux && !android
+//go:build (linux && !android) || windows
 
 // SPDX-FileCopyrightText: 2026 hc authors
 //
@@ -41,7 +41,7 @@ func TestPersistentDomainReservations(t *testing.T) {
 	}
 	stop()
 	d, stop = start()
-	defer stop()
+
 	if ip := d.domainIP("new.example"); !ip.IsValid() || ip == old {
 		t.Errorf("old address reused: %v -> %v", old, ip)
 	}
@@ -54,6 +54,7 @@ func TestPersistentDomainReservations(t *testing.T) {
 	if addr, _ := d.flowHost(old); addr != "old.example" {
 		t.Errorf("original mapping not activated: %q", addr)
 	}
+	stop()
 	files, err := os.ReadDir(opts.DomainStateDir)
 	if err != nil || len(files) != 1 {
 		t.Fatalf("state: %v %v", files, err)

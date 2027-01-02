@@ -406,9 +406,10 @@ func tunTestNetwork(t *testing.T, ctx context.Context, device net.Conn, halfOpen
 	if err := s.CreateNIC(1, link); err != nil {
 		t.Fatal(err)
 	}
-	address := tcpip.ProtocolAddress{Protocol: header.IPv4ProtocolNumber, AddressWithPrefix: tcpip.AddressWithPrefix{
-		Address: tcpip.AddrFrom4([4]byte{192, 0, 2, 10}), PrefixLen: 32,
-	}}
+	address := tcpip.ProtocolAddress{
+		Protocol:          header.IPv4ProtocolNumber,
+		AddressWithPrefix: tcpip.FullPrefix(tcpip.AddrFrom4([4]byte{192, 0, 2, 10})),
+	}
 	if err := s.AddProtocolAddress(1, address, stack.AddressProperties{}); err != nil {
 		t.Fatal(err)
 	}

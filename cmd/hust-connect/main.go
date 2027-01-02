@@ -61,7 +61,7 @@ func parseOptions(args []string, output io.Writer) (options, error) {
 	flags.StringVar(&cfg.HTTPAddr, "http-bind", controller.DefaultHTTPAddr, "HTTP proxy listen address")
 	flags.BoolVar(&cfg.allowLAN, "allow-lan", false, "allow unauthenticated manual proxies on non-loopback addresses")
 	flags.BoolVar(&cfg.diagnostics, "diagnostics", false, "write a shareable connection summary to stdout (keep stderr private)")
-	flags.BoolVar(&cfg.preflight, "check-tun", false, "check Linux TUN prerequisites without connecting")
+	flags.BoolVar(&cfg.preflight, "check-tun", false, "check desktop TUN prerequisites without connecting")
 	flags.BoolVar(&cfg.showVersion, "version", false, "print version")
 	modes := "manual or system-proxy"
 	if platform.Supported {
@@ -83,7 +83,7 @@ func parseOptions(args []string, output io.Writer) (options, error) {
 	case controller.ModeManual, controller.ModeSystemProxy:
 	case controller.ModeTUN:
 		if !platform.Supported {
-			return options{}, errors.New("--mode tun requires Linux")
+			return options{}, errors.New("--mode tun requires Linux or Windows")
 		}
 	default:
 		return options{}, fmt.Errorf("--mode must be %s", modes)

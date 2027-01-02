@@ -41,6 +41,9 @@ func TestConnectionIssueShowsStageWithoutErrorDetails(t *testing.T) {
 		{&atrust.SetupError{Stage: atrust.SetupTunnel, Err: &atrust.NodeProbeError{}}, "可用的隧道节点"},
 		{errors.Join(hustauth.ErrBrowserStart, sensitive), "启动浏览器"},
 		{errors.Join(controller.ErrSystemProxyApply, sensitive), "检查系统代理设置"},
+		{errors.Join(platform.ErrTUNDNSConflict, sensitive), "DNS 规则冲突"},
+		{errors.Join(platform.ErrTUNActive, sensitive), "等待断开"},
+		{errors.Join(platform.ErrTUNRouteConflict, sensitive), "手动代理"},
 	}
 	for _, tc := range cases {
 		if got := connectionIssue(tc.err); !strings.Contains(got, tc.want) || strings.Contains(got, sensitive.Error()) {
