@@ -3,30 +3,198 @@
     <ScrollView android:layout_width="match_parent" android:layout_height="0dp" android:layout_weight="1">
         <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
             android:orientation="vertical">
+
+            <!-- Hero status card -->
             <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
-                android:orientation="vertical" android:padding="14dp" android:background="@drawable/well">
-                <TextView android:id="@+id/diagnostic_status" android:layout_width="match_parent"
-                    android:layout_height="wrap_content" android:fontFamily="@font/connect_semibold"
-                    android:textSize="17sp" android:textColor="@color/vpn_text" />
-                <TextView android:id="@+id/diagnostic_detail" android:layout_width="match_parent"
-                    android:layout_height="wrap_content" android:layout_marginTop="4dp" android:textSize="14sp" />
-                <TextView android:id="@+id/diagnostic_network" android:layout_width="match_parent"
-                    android:layout_height="wrap_content" android:layout_marginTop="6dp"
-                    android:textSize="13sp" android:textColor="@color/vpn_muted" />
+                android:orientation="horizontal" android:gravity="center_vertical"
+                android:paddingHorizontal="12dp" android:paddingVertical="10dp"
+                android:background="@drawable/diag_card">
+                <ImageView android:id="@+id/diagnostic_lamp"
+                    android:layout_width="10dp" android:layout_height="10dp"
+                    android:layout_marginEnd="10dp" android:src="@drawable/diag_dot"
+                    android:importantForAccessibility="no" />
+                <LinearLayout android:layout_width="0dp" android:layout_weight="1"
+                    android:layout_height="wrap_content" android:orientation="vertical">
+                    <TextView android:id="@+id/diagnostic_status"
+                        android:layout_width="match_parent" android:layout_height="wrap_content"
+                        android:fontFamily="@font/connect_semibold" android:textSize="14sp"
+                        android:textColor="@color/vpn_text" />
+                    <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
+                        android:orientation="horizontal" android:gravity="center_vertical"
+                        android:layout_marginTop="2dp">
+                        <TextView android:id="@+id/diagnostic_detail"
+                            android:layout_width="wrap_content" android:layout_height="wrap_content"
+                            android:textSize="12sp" android:textColor="@color/vpn_muted"
+                            android:ellipsize="end" android:maxLines="1" />
+                        <TextView android:id="@+id/diagnostic_clock"
+                            android:layout_width="wrap_content" android:layout_height="wrap_content"
+                            android:layout_marginStart="5dp" android:fontFamily="@font/connect_mono"
+                            android:textSize="12sp" android:textColor="@color/vpn_muted"
+                            android:visibility="gone" />
+                    </LinearLayout>
+                </LinearLayout>
+                <TextView android:id="@+id/diagnostic_health_badge"
+                    android:layout_width="wrap_content" android:layout_height="wrap_content"
+                    android:layout_marginStart="8dp" android:paddingHorizontal="8dp"
+                    android:paddingVertical="4dp" android:background="@drawable/diag_badge_ok"
+                    android:fontFamily="@font/connect_semibold" android:textSize="11sp"
+                    android:textColor="@color/vpn_text" android:text="@string/health_all_ok" />
             </LinearLayout>
-            <TextView style="@style/Caption" android:layout_marginTop="16dp" android:text="@string/recent_events" />
+
+            <!-- 2x2 KPI tiles -->
+            <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
+                android:orientation="horizontal" android:layout_marginTop="8dp">
+                <LinearLayout android:layout_width="0dp" android:layout_weight="1"
+                    android:layout_height="36dp" android:layout_marginEnd="3dp"
+                    android:orientation="horizontal" android:gravity="center_vertical"
+                    android:paddingHorizontal="10dp" android:background="@drawable/diag_tile">
+                    <TextView android:layout_width="0dp" android:layout_weight="1"
+                        android:layout_height="wrap_content" android:textSize="12sp"
+                        android:textColor="@color/vpn_muted" android:text="@string/metric_active_flows" />
+                    <TextView android:id="@+id/metric_flows"
+                        android:layout_width="wrap_content" android:layout_height="wrap_content"
+                        android:fontFamily="@font/connect_semibold" android:textSize="12sp"
+                        android:textColor="@color/vpn_text" android:text="@string/dash" />
+                </LinearLayout>
+                <LinearLayout android:layout_width="0dp" android:layout_weight="1"
+                    android:layout_height="36dp" android:layout_marginStart="3dp"
+                    android:orientation="horizontal" android:gravity="center_vertical"
+                    android:paddingHorizontal="10dp" android:background="@drawable/diag_tile">
+                    <TextView android:layout_width="0dp" android:layout_weight="1"
+                        android:layout_height="wrap_content" android:textSize="12sp"
+                        android:textColor="@color/vpn_muted" android:text="@string/metric_dns_hit" />
+                    <TextView android:id="@+id/metric_dns"
+                        android:layout_width="wrap_content" android:layout_height="wrap_content"
+                        android:fontFamily="@font/connect_semibold" android:textSize="12sp"
+                        android:textColor="@color/vpn_text" android:text="@string/dash" />
+                </LinearLayout>
+            </LinearLayout>
+
+            <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
+                android:orientation="horizontal" android:layout_marginTop="6dp">
+                <LinearLayout android:layout_width="0dp" android:layout_weight="1"
+                    android:layout_height="36dp" android:layout_marginEnd="3dp"
+                    android:orientation="horizontal" android:gravity="center_vertical"
+                    android:paddingHorizontal="10dp" android:background="@drawable/diag_tile">
+                    <TextView android:layout_width="0dp" android:layout_weight="1"
+                        android:layout_height="wrap_content" android:textSize="12sp"
+                        android:textColor="@color/vpn_muted" android:text="@string/metric_refreshes" />
+                    <TextView android:id="@+id/metric_refreshes"
+                        android:layout_width="wrap_content" android:layout_height="wrap_content"
+                        android:fontFamily="@font/connect_semibold" android:textSize="12sp"
+                        android:textColor="@color/vpn_text" />
+                </LinearLayout>
+                <LinearLayout android:layout_width="0dp" android:layout_weight="1"
+                    android:layout_height="36dp" android:layout_marginStart="3dp"
+                    android:orientation="horizontal" android:gravity="center_vertical"
+                    android:paddingHorizontal="10dp" android:background="@drawable/diag_tile">
+                    <TextView android:layout_width="0dp" android:layout_weight="1"
+                        android:layout_height="wrap_content" android:textSize="12sp"
+                        android:textColor="@color/vpn_muted" android:text="@string/metric_build" />
+                    <TextView android:id="@+id/metric_build"
+                        android:layout_width="wrap_content" android:layout_height="wrap_content"
+                        android:fontFamily="@font/connect_mono" android:textSize="12sp"
+                        android:textColor="@color/vpn_text" android:ellipsize="end" android:maxLines="1" />
+                </LinearLayout>
+            </LinearLayout>
+
+            <!-- Health check pill bar -->
+            <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
+                android:orientation="horizontal" android:gravity="center_vertical"
+                android:layout_marginTop="8dp">
+                <TextView android:layout_width="wrap_content" android:layout_height="wrap_content"
+                    android:layout_marginEnd="6dp" android:textSize="11sp"
+                    android:textColor="@color/vpn_muted" android:text="@string/health_check" />
+                <LinearLayout android:layout_width="0dp" android:layout_weight="1"
+                    android:layout_height="26dp" android:layout_marginEnd="4dp"
+                    android:orientation="horizontal" android:gravity="center"
+                    android:background="@drawable/diag_pill">
+                    <ImageView android:id="@+id/health_network_dot"
+                        android:layout_width="6dp" android:layout_height="6dp"
+                        android:layout_marginEnd="5dp" android:src="@drawable/diag_dot"
+                        android:importantForAccessibility="no" />
+                    <TextView android:id="@+id/health_network_label"
+                        android:layout_width="wrap_content" android:layout_height="wrap_content"
+                        android:textSize="11sp" android:textColor="@color/vpn_muted"
+                        android:text="@string/health_network" />
+                </LinearLayout>
+                <LinearLayout android:layout_width="0dp" android:layout_weight="1"
+                    android:layout_height="26dp" android:layout_marginEnd="4dp"
+                    android:orientation="horizontal" android:gravity="center"
+                    android:background="@drawable/diag_pill">
+                    <ImageView android:id="@+id/health_gateway_dot"
+                        android:layout_width="6dp" android:layout_height="6dp"
+                        android:layout_marginEnd="5dp" android:src="@drawable/diag_dot"
+                        android:importantForAccessibility="no" />
+                    <TextView android:id="@+id/health_gateway_label"
+                        android:layout_width="wrap_content" android:layout_height="wrap_content"
+                        android:textSize="11sp" android:textColor="@color/vpn_muted"
+                        android:text="@string/health_gateway" />
+                </LinearLayout>
+                <LinearLayout android:layout_width="0dp" android:layout_weight="1"
+                    android:layout_height="26dp" android:layout_marginEnd="4dp"
+                    android:orientation="horizontal" android:gravity="center"
+                    android:background="@drawable/diag_pill">
+                    <ImageView android:id="@+id/health_dns_dot"
+                        android:layout_width="6dp" android:layout_height="6dp"
+                        android:layout_marginEnd="5dp" android:src="@drawable/diag_dot"
+                        android:importantForAccessibility="no" />
+                    <TextView android:id="@+id/health_dns_label"
+                        android:layout_width="wrap_content" android:layout_height="wrap_content"
+                        android:textSize="11sp" android:textColor="@color/vpn_muted"
+                        android:text="@string/health_dns" />
+                </LinearLayout>
+                <LinearLayout android:layout_width="0dp" android:layout_weight="1"
+                    android:layout_height="26dp"
+                    android:orientation="horizontal" android:gravity="center"
+                    android:background="@drawable/diag_pill">
+                    <ImageView android:id="@+id/health_refresh_dot"
+                        android:layout_width="6dp" android:layout_height="6dp"
+                        android:layout_marginEnd="5dp" android:src="@drawable/diag_dot"
+                        android:importantForAccessibility="no" />
+                    <TextView android:id="@+id/health_refresh_label"
+                        android:layout_width="wrap_content" android:layout_height="wrap_content"
+                        android:textSize="11sp" android:textColor="@color/vpn_muted"
+                        android:text="@string/health_refresh" />
+                </LinearLayout>
+            </LinearLayout>
+
+            <!-- Underlay network strip -->
+            <LinearLayout android:layout_width="match_parent" android:layout_height="32dp"
+                android:layout_marginTop="8dp" android:orientation="horizontal"
+                android:gravity="center_vertical" android:paddingHorizontal="10dp"
+                android:background="@drawable/diag_tile">
+                <TextView android:layout_width="0dp" android:layout_weight="1"
+                    android:layout_height="wrap_content" android:textSize="12sp"
+                    android:textColor="@color/vpn_muted" android:text="@string/underlay_network" />
+                <TextView android:id="@+id/diagnostic_network"
+                    android:layout_width="wrap_content" android:layout_height="wrap_content"
+                    android:textSize="12sp" android:textColor="@color/vpn_text"
+                    android:ellipsize="end" android:maxLines="1" />
+            </LinearLayout>
+
+            <!-- Recent events header -->
+            <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
+                android:orientation="horizontal" android:gravity="center_vertical"
+                android:layout_marginTop="14dp" android:layout_marginBottom="6dp">
+                <TextView style="@style/Caption" android:layout_width="0dp" android:layout_weight="1"
+                    android:layout_marginBottom="0dp" android:text="@string/recent_events" />
+                <TextView android:layout_width="wrap_content" android:layout_height="wrap_content"
+                    android:textSize="11sp" android:textColor="@color/vpn_muted"
+                    android:text="@string/platform_android" />
+            </LinearLayout>
             <LinearLayout android:id="@+id/log_events" android:layout_width="match_parent"
-                android:layout_height="wrap_content" android:background="@drawable/well"
-                android:paddingHorizontal="14dp" android:paddingVertical="6dp" android:orientation="vertical" />
+                android:layout_height="wrap_content" android:background="@drawable/diag_tile"
+                android:paddingHorizontal="12dp" android:paddingVertical="6dp" android:orientation="vertical" />
         </LinearLayout>
     </ScrollView>
     <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
         android:orientation="horizontal" android:layout_marginTop="12dp">
         <Button android:id="@+id/copy_logs" style="@style/PanelAction"
             android:layout_width="0dp" android:layout_weight="1" android:layout_marginEnd="6dp"
-            android:background="@drawable/well" android:gravity="center" android:text="@string/copy_logs" />
+            android:background="@drawable/diag_tile" android:gravity="center" android:text="@string/copy_logs" />
         <Button android:id="@+id/clear_logs" style="@style/PanelAction"
             android:layout_width="0dp" android:layout_weight="1" android:layout_marginStart="6dp"
-            android:background="@drawable/well" android:gravity="center" android:text="@string/clear_events" />
+            android:background="@drawable/diag_tile" android:gravity="center" android:text="@string/clear_events" />
     </LinearLayout>
 </LinearLayout>

@@ -69,15 +69,19 @@ public final class ConnectionService extends VpnService {
     private boolean destroyed;
     private int message;
     private String notificationStatus;
+    private static final long FAILURE_WINDOW_MS = 5 * 60 * 1000L;
+    private int recentCertFailures;
+    private long lastCertFailureAt;
 
     final class LocalBinder extends Binder {
         ConnectionService service() { return ConnectionService.this; }
     }
 
     private record Uplink(Network network, String dns, String localPrefixes) {}
-    record View(ConnectionPlan.State status, int error, LoginRequest login, long connectedAt) {}
+    record View(ConnectionPlan.State status, int error, LoginRequest login, long connectedAt,
+                ClientSnapshot snapshot) {}
 
-    private View current = new View(ConnectionPlan.State.DISCONNECTED, 0, null, 0);
+    private View current = new View(ConnectionPlan.State.DISCONNECTED, 0, null, 0, null);
     private final java.util.Set<Runnable> listeners = new java.util.HashSet<>();
 
     void observe(Runnable listener) {
@@ -330,6 +334,9 @@ public final class ConnectionService extends VpnService {
             case "session-expired" -> R.string.error_session_expired;
             case "vpn-interface" -> R.string.error_vpn_interface;
             case "vpn-underlay" -> R.string.error_vpn_underlay;
+            case "gateway-missing-issuer" -> R.string.error_gateway_missing_issuer;
+            case "gateway-certificate-invalid" -> R.string.error_gateway_certificate_invalid;
+            case "gateway-hostname-mismatch" -> R.string.error_gateway_hostname_mismatch;
             case "gateway-certificate" -> R.string.error_gateway_certificate;
             case "gateway" -> R.string.error_gateway;
             case "sign-in" -> R.string.error_sign_in;
@@ -339,7 +346,16 @@ public final class ConnectionService extends VpnService {
         };
     }
 
+    boolean suggestClearSession() {
+        return recentCertFailures >= 2
+                && SystemClock.elapsedRealtime() - lastCertFailureAt <= FAILURE_WINDOW_MS;
+    }
+
     View view() { return current; }
+
+    boolean networkUnavailable() {
+        return watchingNetwork && availableNetwork == null;
+    }
 
     String networkSummary() {
         int network = !watchingNetwork ? R.string.not_checked
@@ -358,7 +374,7 @@ public final class ConnectionService extends VpnService {
                     : SystemClock.elapsedRealtime() - snapshot.onlineMillis();
         }
         return new View(state, connectionError(snapshot.errorCode()),
-                state == ConnectionPlan.State.CONNECTING ? snapshot.pendingLogin() : null, start);
+                state == ConnectionPlan.State.CONNECTING ? snapshot.pendingLogin() : null, start, snapshot);
     }
 
     static int label(ConnectionPlan.State state) {
@@ -426,6 +442,8 @@ public final class ConnectionService extends VpnService {
         }
         plan.busy = true;
         message = 0;
+        recentCertFailures = 0;
+        lastCertFailureAt = 0;
         notifyViews();
         worker.execute(() -> {
             if (!client.clearSession()) {
@@ -535,9 +553,21 @@ public final class ConnectionService extends VpnService {
             current = view(snapshot);
             if (imageAttempt != 0 && !ready(current.login(), imageAttempt)) clearLoginImage(imageAttempt);
             ConnectionPlan.State state = current.status();
+            if (state == ConnectionPlan.State.CONNECTED) {
+                recentCertFailures = 0;
+                lastCertFailureAt = 0;
+            }
             if (state == ConnectionPlan.State.DISCONNECTED && !plan.busy) {
                 logEvent(getString(R.string.disconnected));
                 if (current.error() != 0) {
+                    if (current.error() == R.string.error_gateway_missing_issuer) {
+                        long now = SystemClock.elapsedRealtime();
+                        if (now - lastCertFailureAt > FAILURE_WINDOW_MS) {
+                            recentCertFailures = 0;
+                        }
+                        recentCertFailures++;
+                        lastCertFailureAt = now;
+                    }
                     logEvent(getString(current.error()), current.error() != R.string.error_login_canceled);
                 }
                 notifyViews();

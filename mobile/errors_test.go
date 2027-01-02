@@ -6,6 +6,7 @@ package mobile
 
 import (
 	"context"
+	"crypto/tls"
 	"crypto/x509"
 	"errors"
 	"testing"
@@ -22,7 +23,11 @@ func TestErrorCodeClassification(t *testing.T) {
 		{nil, ""},
 		{context.DeadlineExceeded, "connection"},
 		{&atrust.SetupError{Stage: atrust.SetupSignIn, Err: context.DeadlineExceeded}, "sign-in"},
-		{x509.UnknownAuthorityError{}, "gateway-certificate"},
+		{x509.UnknownAuthorityError{}, "gateway-missing-issuer"},
+		{&tls.CertificateVerificationError{Err: x509.UnknownAuthorityError{}}, "gateway-missing-issuer"},
+		{x509.CertificateInvalidError{Reason: x509.Expired}, "gateway-certificate-invalid"},
+		{x509.HostnameError{Host: "vpn1.hust.edu.cn"}, "gateway-hostname-mismatch"},
+		{&tls.CertificateVerificationError{Err: errors.New("other")}, "gateway-certificate"},
 		{errors.Join(auth.ErrSessionInvalid, x509.UnknownAuthorityError{}), "session-expired"},
 		{errors.Join(errTUN, x509.UnknownAuthorityError{}), "vpn-interface"},
 	} {

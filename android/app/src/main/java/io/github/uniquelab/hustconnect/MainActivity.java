@@ -8,7 +8,6 @@ import android.Manifest;
 import android.animation.ObjectAnimator;
 import android.annotation.SuppressLint;
 import android.app.Activity;
-import android.app.AlertDialog;
 import android.app.Dialog;
 import android.content.ActivityNotFoundException;
 import android.content.ClipData;
@@ -47,7 +46,9 @@ import android.window.OnBackInvokedDispatcher;
 import java.time.format.DateTimeFormatter;
 import java.util.Locale;
 
+import mobile.ClientSnapshot;
 import mobile.LoginRequest;
+import mobile.Mobile;
 
 public final class MainActivity extends Activity {
     private static final int REQUEST_VPN = 2;
@@ -61,6 +62,7 @@ public final class MainActivity extends Activity {
     private LoginPage login;
     private Dialog settingsDialog;
     private Dialog logsDialog;
+    private Dialog messageDialog;
     private ConnectionService.LogEvent lastEvent;
     private Button clearSession;
     private TextView sessionHint;
@@ -137,14 +139,27 @@ public final class MainActivity extends Activity {
         power.setOnTouchListener(gesture);
         detail.setOnClickListener(view -> {
             if (issue != 0) {
-                AlertDialog.Builder dialog = new AlertDialog.Builder(this).setMessage(issue)
-                        .setNegativeButton(R.string.close, null);
-                if (canRetry()) {
-                    dialog.setPositiveButton(R.string.retry, (d, button) -> {
-                        if (canRetry()) toggleConnection();
-                    });
+                String body = getString(issue);
+                boolean suggestClear = canRetry() && service != null
+                        && issue == R.string.error_gateway_missing_issuer
+                        && service.suggestClearSession();
+                if (suggestClear) {
+                    body += "\n\n" + getString(R.string.error_repeated_clear_hint);
+                    showMessageSheet(R.string.connection_details, body,
+                            R.string.clear_session, this::confirmClearSession,
+                            R.string.retry, R.color.vpn_text, () -> {
+                                if (canRetry()) toggleConnection();
+                            });
+                } else if (canRetry()) {
+                    showMessageSheet(R.string.connection_details, body,
+                            R.string.close, null,
+                            R.string.retry, R.color.vpn_text, () -> {
+                                if (canRetry()) toggleConnection();
+                            });
+                } else {
+                    showMessageSheet(R.string.connection_details, body,
+                            0, null, R.string.got_it, R.color.vpn_text, null);
                 }
-                dialog.show();
             }
         });
         home.findViewById(R.id.system_vpn).setOnClickListener(view ->
@@ -332,25 +347,159 @@ public final class MainActivity extends Activity {
         render();
     }
 
-    private String diagnosticText() {
-        StringBuilder text = new StringBuilder();
-        for (int id : new int[]{R.id.diagnostic_status, R.id.diagnostic_detail, R.id.diagnostic_network}) {
-            TextView line = logsDialog.findViewById(id);
-            if (line.getVisibility() == View.VISIBLE) text.append(line.getText()).append('\n');
-        }
-        return text.append(service.connectionLog()).toString();
+    private String formatDuration(long seconds) {
+        long safe = Math.max(0, seconds);
+        return String.format(Locale.ROOT, "%02d:%02d:%02d", safe / 3600, safe / 60 % 60, safe % 60);
     }
 
-    private void renderLogs(String heading, String subtitle, boolean failed) {
+    private String stageLabel(String stage) {
+        if (stage == null || stage.isEmpty() || "stopped".equals(stage)) {
+            return getString(R.string.stage_stopped);
+        }
+        return switch (stage) {
+            case "gateway" -> getString(R.string.stage_gateway);
+            case "sign-in" -> getString(R.string.stage_sign_in);
+            case "resources" -> getString(R.string.stage_resources);
+            case "probe" -> getString(R.string.stage_probe);
+            case "tunnel" -> getString(R.string.stage_tunnel);
+            case "tun" -> getString(R.string.stage_tun);
+            case "running" -> getString(R.string.stage_running);
+            case "cleanup" -> getString(R.string.stage_cleanup);
+            case "listen" -> getString(R.string.stage_listen);
+            default -> stage;
+        };
+    }
+
+    private void updateHealthPill(int dotId, int labelId, boolean failed) {
+        ImageView dot = logsDialog.findViewById(dotId);
+        TextView label = logsDialog.findViewById(labelId);
+        int dotColor = failed ? 0xFFE44038 : 0xFF7CC94E;
+        dot.setImageTintList(ColorStateList.valueOf(dotColor));
+        label.setTextColor(getColor(failed ? R.color.vpn_error : R.color.vpn_muted));
+    }
+
+    private String healthWord(boolean failed) {
+        return getString(failed ? R.string.health_bad : R.string.health_ok);
+    }
+
+    private String diagnosticText() {
+        String build = Mobile.buildVersion();
+        ConnectionService.View view = service == null ? null : service.view();
+        ClientSnapshot snapshot = view == null ? null : view.snapshot();
+        boolean connected = view != null && view.status() == ConnectionPlan.State.CONNECTED;
+        String heading = ((TextView) logsDialog.findViewById(R.id.diagnostic_status)).getText().toString();
+        String stage = stageLabel(snapshot == null ? "" : snapshot.stage());
+        String reason = snapshot == null ? "" : snapshot.reason();
+        String failedAt = stageLabel(snapshot == null ? "" : snapshot.failedAt());
+        long hits = snapshot == null ? 0 : snapshot.dnsCacheHits();
+        long misses = snapshot == null ? 0 : snapshot.dnsCacheMisses();
+        long refreshes = snapshot == null ? 0 : snapshot.refreshes();
+        boolean gatewayFailed = snapshot != null && snapshot.gatewayCheckFailed();
+        boolean dnsFailed = snapshot != null && snapshot.dnsFailed();
+        boolean refreshFailed = snapshot != null && snapshot.refreshFailed();
+        boolean networkFailed = service != null && service.networkUnavailable();
+
+        StringBuilder text = new StringBuilder();
+        text.append("HUST Connect ").append(build).append(" (Android)\n");
+        text.append("状态: ").append(heading).append('\n');
+        text.append("阶段: ").append(stage).append('\n');
+        if (!reason.isEmpty() && !"stopped".equals(reason)) {
+            text.append("原因: ").append(reason).append(" (阶段: ").append(failedAt).append(")\n");
+        }
+        if (connected) {
+            long seconds = Math.max(0, SystemClock.elapsedRealtime() - view.connectedAt()) / 1000;
+            text.append("在线时长: ").append(formatDuration(seconds))
+                    .append(" · 活跃连接: ").append(snapshot == null ? 0 : snapshot.trackedFlows()).append('\n');
+        }
+        text.append("DNS 缓存: 命中 ").append(hits).append(" / 未命中 ").append(misses)
+                .append(" · 刷新: ").append(refreshes).append('\n');
+        text.append("健康检查: 网络 ").append(healthWord(networkFailed))
+                .append(" · 网关 ").append(healthWord(gatewayFailed))
+                .append(" · DNS ").append(healthWord(dnsFailed))
+                .append(" · 刷新 ").append(healthWord(refreshFailed)).append('\n');
+        if (service != null) {
+            text.append("底层网络: ").append(service.networkSummary()).append('\n');
+            String raw = service.connectionLog();
+            if (!raw.isEmpty()) {
+                text.append("\n--- 事件记录 ---\n").append(raw);
+            }
+        }
+        return text.toString();
+    }
+
+    private void renderLogs(String heading, String subtitle, boolean failed,
+                            ConnectionService.View view, int lampColor) {
         if (logsDialog == null) {
             return;
         }
+        ClientSnapshot snapshot = view == null ? null : view.snapshot();
+        boolean connected = view != null && view.status() == ConnectionPlan.State.CONNECTED;
+
+        ImageView heroLamp = logsDialog.findViewById(R.id.diagnostic_lamp);
+        heroLamp.setImageTintList(ColorStateList.valueOf(lampColor));
+
         TextView title = logsDialog.findViewById(R.id.diagnostic_status);
         title.setText(getString(R.string.diagnostic_status, heading));
+
+        String stage = stageLabel(snapshot == null ? "" : snapshot.stage());
+        String reason = snapshot == null ? "" : snapshot.reason();
+        boolean abnormal = !reason.isEmpty() && !"stopped".equals(reason);
+        String detailText = abnormal ? stage + " · " + reason : (failed ? subtitle : stage);
         TextView info = logsDialog.findViewById(R.id.diagnostic_detail);
-        info.setVisibility(subtitle.isEmpty() ? View.GONE : View.VISIBLE);
-        info.setText(subtitle);
-        info.setTextColor(getColor(failed ? R.color.vpn_error : R.color.vpn_muted));
+        info.setText(detailText);
+        info.setTextColor(getColor(abnormal || failed ? R.color.vpn_error : R.color.vpn_muted));
+
+        TextView clock = logsDialog.findViewById(R.id.diagnostic_clock);
+        if (connected) {
+            long seconds = Math.max(0, SystemClock.elapsedRealtime() - view.connectedAt()) / 1000;
+            clock.setText(getString(R.string.diagnostic_online, formatDuration(seconds)));
+            clock.setVisibility(View.VISIBLE);
+        } else {
+            clock.setVisibility(View.GONE);
+        }
+
+        boolean networkFailed = service != null && service.networkUnavailable();
+        boolean gatewayFailed = snapshot != null && snapshot.gatewayCheckFailed();
+        boolean dnsFailed = snapshot != null && snapshot.dnsFailed();
+        boolean refreshFailed = snapshot != null && snapshot.refreshFailed();
+        int badCount = (networkFailed ? 1 : 0) + (gatewayFailed ? 1 : 0)
+                + (dnsFailed ? 1 : 0) + (refreshFailed ? 1 : 0);
+
+        TextView badge = logsDialog.findViewById(R.id.diagnostic_health_badge);
+        if (badCount == 0) {
+            badge.setText(R.string.health_all_ok);
+            badge.setBackgroundResource(R.drawable.diag_badge_ok);
+            badge.setTextColor(getColor(R.color.vpn_text));
+        } else {
+            badge.setText(getString(R.string.health_issues, badCount));
+            badge.setBackgroundResource(R.drawable.diag_badge_err);
+            badge.setTextColor(getColor(R.color.vpn_error));
+        }
+
+        TextView flows = logsDialog.findViewById(R.id.metric_flows);
+        flows.setText(connected && snapshot != null
+                ? String.valueOf(snapshot.trackedFlows())
+                : getString(R.string.dash));
+
+        TextView dns = logsDialog.findViewById(R.id.metric_dns);
+        long hits = snapshot == null ? 0 : snapshot.dnsCacheHits();
+        long misses = snapshot == null ? 0 : snapshot.dnsCacheMisses();
+        long total = hits + misses;
+        dns.setText(total > 0 ? (hits * 100 / total) + "%" : getString(R.string.dash));
+        dns.setTextColor(getColor(dnsFailed ? R.color.vpn_error : R.color.vpn_text));
+
+        TextView refreshes = logsDialog.findViewById(R.id.metric_refreshes);
+        refreshes.setText(getString(R.string.metric_refreshes_value, snapshot == null ? 0 : snapshot.refreshes()));
+        refreshes.setTextColor(getColor(refreshFailed ? R.color.vpn_error : R.color.vpn_text));
+
+        TextView build = logsDialog.findViewById(R.id.metric_build);
+        build.setText(Mobile.buildVersion());
+
+        updateHealthPill(R.id.health_network_dot, R.id.health_network_label, networkFailed);
+        updateHealthPill(R.id.health_gateway_dot, R.id.health_gateway_label, gatewayFailed);
+        updateHealthPill(R.id.health_dns_dot, R.id.health_dns_label, dnsFailed);
+        updateHealthPill(R.id.health_refresh_dot, R.id.health_refresh_label, refreshFailed);
+
         TextView network = logsDialog.findViewById(R.id.diagnostic_network);
         network.setText(service == null ? "" : service.networkSummary());
         Button copy = logsDialog.findViewById(R.id.copy_logs);
@@ -389,30 +538,69 @@ public final class MainActivity extends Activity {
         }
     }
 
+    private void showMessageSheet(int titleRes, String message, int negativeRes,
+                                  Runnable onNegative, int positiveRes, int positiveColorRes,
+                                  Runnable onPositive) {
+        if (messageDialog != null) {
+            messageDialog.dismiss();
+        }
+        Dialog dialog = panel(R.layout.dialog_message, titleRes);
+        messageDialog = dialog;
+        dialog.setOnDismissListener(window -> {
+            if (messageDialog == dialog) {
+                messageDialog = null;
+            }
+        });
+        TextView body = dialog.findViewById(R.id.dialog_message);
+        body.setText(message);
+        Button negative = dialog.findViewById(R.id.dialog_negative);
+        if (negativeRes != 0) {
+            negative.setText(negativeRes);
+            negative.setVisibility(View.VISIBLE);
+            negative.setOnClickListener(v -> {
+                dialog.dismiss();
+                if (onNegative != null) {
+                    onNegative.run();
+                }
+            });
+        }
+        Button positive = dialog.findViewById(R.id.dialog_positive);
+        positive.setText(positiveRes);
+        positive.setTextColor(getColor(positiveColorRes));
+        positive.setOnClickListener(v -> {
+            dialog.dismiss();
+            if (onPositive != null) {
+                onPositive.run();
+            }
+        });
+        dialog.show();
+    }
+
     private void openSystemSettings(Intent intent) {
         try {
             startActivity(intent);
         } catch (ActivityNotFoundException ignored) {
-            new AlertDialog.Builder(this).setMessage(getString(R.string.unsupported_setting))
-                    .setPositiveButton(getString(android.R.string.ok), null).show();
+            showMessageSheet(R.string.settings, getString(R.string.unsupported_setting),
+                    0, null, R.string.got_it, R.color.vpn_text, null);
         }
     }
 
     private void confirmClearSession() {
-        new AlertDialog.Builder(this)
-                .setMessage(getString(R.string.clear_confirm))
-                .setNegativeButton(getString(android.R.string.cancel), null)
-                .setPositiveButton(getString(R.string.clear), (dialog, button) -> {
+        showMessageSheet(R.string.clear_session, getString(R.string.clear_confirm),
+                android.R.string.cancel, null, R.string.clear, R.color.vpn_error, () -> {
                     if (canStart()) {
                         permissionDenied = false;
                         service.forget();
                         closeDialogs();
                         render();
                     }
-                }).show();
+                });
     }
 
     private void closeDialogs() {
+        if (messageDialog != null) {
+            messageDialog.dismiss();
+        }
         if (settingsDialog != null) {
             settingsDialog.dismiss();
         }
@@ -578,7 +766,7 @@ public final class MainActivity extends Activity {
         }
         if (clock) {
             long seconds = Math.max(0, SystemClock.elapsedRealtime() - view.connectedAt()) / 1000;
-            subtitle = String.format(Locale.ROOT, "%02d:%02d:%02d", seconds / 3600, seconds / 60 % 60, seconds % 60);
+            subtitle = formatDuration(seconds);
         } else if (failed) {
             subtitle += "  ›";
         }
@@ -627,7 +815,7 @@ public final class MainActivity extends Activity {
             sessionHint.setVisibility(canClear ? View.GONE : View.VISIBLE);
         }
 
-        renderLogs(heading, failed ? getString(issue) : subtitle, failed);
+        renderLogs(heading, failed ? getString(issue) : subtitle, failed, view, color);
     }
 
     private void closeLogin() {

@@ -51,3 +51,32 @@ func TestAndroidSnapshotContract(t *testing.T) {
 		}
 	}
 }
+
+func TestAndroidSnapshotDiagnosticsAndVersion(t *testing.T) {
+	s := ClientSnapshot{
+		stage:              "running",
+		failedAt:           "gateway",
+		reason:             "gateway-failed",
+		trackedFlows:       7,
+		dnsCacheHits:       18,
+		dnsCacheMisses:     6,
+		refreshes:          3,
+		gatewayCheckFailed: true,
+		dnsFailed:          true,
+		refreshFailed:      false,
+	}
+	if s.Stage() != "running" || s.FailedAt() != "gateway" || s.Reason() != "gateway-failed" {
+		t.Fatalf("unexpected stage fields: %q %q %q", s.Stage(), s.FailedAt(), s.Reason())
+	}
+	if s.TrackedFlows() != 7 || s.DNSCacheHits() != 18 || s.DNSCacheMisses() != 6 || s.Refreshes() != 3 {
+		t.Fatalf("unexpected metric fields: flows=%d hits=%d misses=%d refreshes=%d",
+			s.TrackedFlows(), s.DNSCacheHits(), s.DNSCacheMisses(), s.Refreshes())
+	}
+	if !s.GatewayCheckFailed() || !s.DNSFailed() || s.RefreshFailed() {
+		t.Fatalf("unexpected health flags: gateway=%t dns=%t refresh=%t",
+			s.GatewayCheckFailed(), s.DNSFailed(), s.RefreshFailed())
+	}
+	if BuildVersion() == "" {
+		t.Fatal("BuildVersion returned empty string")
+	}
+}
