@@ -30,6 +30,8 @@ type tunDNS struct {
 	slots        chan struct{}
 	tcpSlots     chan struct{}
 	lookup       func(context.Context, string) ([]netip.Addr, bool, error)
+	lookupTTL    func(context.Context, string) ([]netip.Addr, bool, time.Duration, error)
+	forwardUDP   func(context.Context, netip.Addr) (net.Conn, error)
 
 	// Reservation I/O must not block reverse lookup for established names.
 	allocMu       sync.Mutex
@@ -127,14 +129,37 @@ func (dns *tunDNS) answer(ctx context.Context, reply *dnsmessage.Message, host s
 	}
 	return packDNS(reply, udp)
 }
-func packDNS(reply *dnsmessage.Message, udp bool) []byte {
+
+func (dns *tunDNS) answerUDPMessage(ctx context.Context, reply *dnsmessage.Message, host string) *dnsmessage.Message {
+	if reply == nil {
+		return nil
+	}
+	if len(reply.Questions) != 0 {
+		question := reply.Questions[0]
+		switch question.Type {
+		case dnsmessage.TypeA:
+			dns.answerA(ctx, reply, question, host)
+		case dnsmessage.TypeAAAA: // IPv4-only attachment.
+		default:
+			reply.RCode = dnsmessage.RCodeNotImplemented
+		}
+	}
+	return reply
+}
+
+func packDNSInto(dst []byte, reply *dnsmessage.Message, udp bool) []byte {
 	// Reserve the stream prefix before packing. DNS compression offsets
 	// are relative to the message, excluding the prefix.
 	prefix := 0
 	if !udp {
 		prefix = 2
 	}
-	data, err := reply.AppendPack(make([]byte, prefix, 514))
+	if dst == nil {
+		dst = make([]byte, prefix, 514)
+	} else {
+		dst = dst[:prefix]
+	}
+	data, err := reply.AppendPack(dst)
 	if err != nil {
 		return nil
 	}
@@ -148,9 +173,16 @@ func packDNS(reply *dnsmessage.Message, udp bool) []byte {
 	if len(data) > 512 {
 		reply.Truncated = true
 		reply.Answers = nil
-		data, _ = reply.Pack()
+		data, err = reply.AppendPack(dst[:0])
+		if err != nil {
+			return nil
+		}
 	}
 	return data
+}
+
+func packDNS(reply *dnsmessage.Message, udp bool) []byte {
+	return packDNSInto(nil, reply, udp)
 }
 
 func (dns *tunDNS) answerA(ctx context.Context, reply *dnsmessage.Message, question dnsmessage.Question, host string) {
@@ -174,7 +206,19 @@ func (dns *tunDNS) answerA(ctx context.Context, reply *dnsmessage.Message, quest
 	}()
 	queryCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	ips, domainResource, err := dns.lookup(queryCtx, host)
+	var (
+		ips            []netip.Addr
+		domainResource bool
+		remaining      time.Duration
+		hasTTL         bool
+		err            error
+	)
+	if dns.lookupTTL != nil {
+		ips, domainResource, remaining, err = dns.lookupTTL(queryCtx, host)
+		hasTTL = true
+	} else {
+		ips, domainResource, err = dns.lookup(queryCtx, host)
+	}
 	if err != nil {
 		reply.RCode = dnsutil.LookupRCode(err)
 		return
@@ -191,6 +235,9 @@ func (dns *tunDNS) answerA(ctx context.Context, reply *dnsmessage.Message, quest
 			// The mapping belongs to this attachment. A cached answer must
 			// not turn into a different host after the next connection.
 			ttl = 0
+		} else if hasTTL {
+			secs := uint32(max(0, remaining) / time.Second)
+			ttl = min(ttl, secs)
 		}
 		if !ip.IsValid() || (!domainResource && dns.prefix.Contains(ip)) {
 			reply.RCode = dnsmessage.RCodeServerFailure

@@ -1,4 +1,4 @@
-//go:build linux && !android
+//go:build linux
 
 // SPDX-FileCopyrightText: 2026 hc authors
 //
@@ -7,6 +7,7 @@
 package tun
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -20,6 +21,7 @@ import (
 	"time"
 
 	"github.com/Unique-Lab/hust-connect/internal/dnsutil"
+	"golang.org/x/net/dns/dnsmessage"
 )
 
 const (
@@ -82,10 +84,37 @@ type tcpPort struct {
 // No gVisor stack is linked on Linux.
 func runPlatformTUN(ctx context.Context, cancel context.CancelCauseFunc, device PacketDevice, _ uint32, ready func(), options Options, resolver *tunDNS, handle flowHandler) {
 	var writeMu sync.Mutex
+	var udpPkt [28 + 512]byte
 	writeDev := func(b []byte) error {
 		writeMu.Lock()
 		defer writeMu.Unlock()
 		_, err := device.WritePacket(b)
+		return err
+	}
+	writeUDPDNS := func(srcIP, dstIP netip.Addr, srcPort, dstPort uint16, payload []byte) error {
+		if len(payload) <= 512 {
+			writeMu.Lock()
+			defer writeMu.Unlock()
+			dnsutil.WriteUDPIPv4Header(udpPkt[:28], srcIP, dstIP, srcPort, dstPort, len(payload))
+			copy(udpPkt[28:], payload)
+			_, err := device.WritePacket(udpPkt[:28+len(payload)])
+			return err
+		}
+		return writeDev(dnsutil.EncodeUDPIPv4(srcIP, dstIP, srcPort, dstPort, payload))
+	}
+	writeUDPDNSReply := func(srcIP, dstIP netip.Addr, srcPort, dstPort uint16, reply *dnsmessage.Message) error {
+		writeMu.Lock()
+		defer writeMu.Unlock()
+		payload := packDNSInto(udpPkt[28:28], reply, true)
+		if len(payload) == 0 {
+			return nil
+		}
+		if len(payload) > 512 {
+			_, err := device.WritePacket(dnsutil.EncodeUDPIPv4(srcIP, dstIP, srcPort, dstPort, payload))
+			return err
+		}
+		dnsutil.WriteUDPIPv4Header(udpPkt[:28], srcIP, dstIP, srcPort, dstPort, len(payload))
+		_, err := device.WritePacket(udpPkt[:28+len(payload)])
 		return err
 	}
 
@@ -188,16 +217,64 @@ func runPlatformTUN(ctx context.Context, cancel context.CancelCauseFunc, device 
 			if !ok || dstPort != 53 || (dstIP != options.DNS && !slices.Contains(options.FallbackDNS, dstIP)) {
 				return nil
 			}
+			reply, host := dnsReply(payload)
+			if reply == nil {
+				return nil
+			}
+			sendUDP := func(data []byte) {
+				if len(data) > 0 && ctx.Err() == nil {
+					if err := writeUDPDNS(dstIP, srcIP, 53, srcPort, data); err != nil {
+						cancel(err)
+					}
+				}
+			}
+			sendReply := func(r *dnsmessage.Message) {
+				if r != nil && ctx.Err() == nil {
+					if err := writeUDPDNSReply(dstIP, srcIP, 53, srcPort, r); err != nil {
+						cancel(err)
+					}
+				}
+			}
+			isFallback := dstIP != options.DNS
+			campus := !isFallback || (resolver.isCampusHost != nil && resolver.isCampusHost(host))
+			if isFallback && len(reply.Questions) == 0 {
+				sendReply(reply)
+				return nil
+			}
+			if isFallback && !campus && resolver.forwardUDP != nil {
+				resolver.mu.Lock()
+				over := len(resolver.slots) >= maxDNSPerTUN-16
+				var acquired bool
+				if !over {
+					acquired = resolver.limits(true, nil).acquire(nil)
+				}
+				resolver.mu.Unlock()
+				if !acquired {
+					reply.RCode = dnsmessage.RCodeServerFailure
+					sendReply(reply)
+					return nil
+				}
+				wire := bytes.Clone(payload)
+				server := dstIP
+				flows.Go(func() {
+					defer resolver.limits(true, nil).release()
+					data, err := dnsutil.Forward(ctx, func(ctx context.Context) (net.Conn, error) {
+						return resolver.forwardUDP(ctx, server)
+					}, wire, true)
+					if err != nil {
+						reply.RCode = dnsmessage.RCodeServerFailure
+						sendReply(reply)
+						return
+					}
+					sendUDP(data)
+				})
+				return nil
+			}
 			limits := resolver.limits(true, nil)
 			if limits.acquire(nil) {
-				reply, host := dnsReply(payload)
 				flows.Go(func() {
 					defer limits.release()
-					if data := resolver.answer(ctx, reply, host, true); len(data) > 0 && ctx.Err() == nil {
-						if err := writeDev(dnsutil.EncodeUDPIPv4(dstIP, srcIP, 53, srcPort, data)); err != nil {
-							cancel(err)
-						}
-					}
+					sendReply(resolver.answerUDPMessage(ctx, reply, host))
 				})
 			}
 		case 6:

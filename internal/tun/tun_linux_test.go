@@ -1,4 +1,4 @@
-//go:build linux && !android
+//go:build linux
 
 // SPDX-License-Identifier: AGPL-3.0-only
 
@@ -11,6 +11,7 @@ import (
 
 	"net"
 	"net/netip"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -108,7 +109,7 @@ func TestLinuxPacketLoop(t *testing.T) {
 	local, dns := netip.MustParseAddr("127.0.0.1"), netip.MustParseAddr("192.0.2.53")
 	done := make(chan error, 1)
 	go func() {
-		done <- Run(ctx, loopDevice{dev}, Options{LocalAddr: local, DNS: dns, DomainPrefix: netip.MustParsePrefix("198.19.0.0/16")}, nil, 0, func(context.Context, string) ([]netip.Addr, bool, error) { return []netip.Addr{dns}, false, nil }, nil, nil)
+		done <- Run(ctx, loopDevice{dev}, Options{LocalAddr: local, DNS: dns, DomainPrefix: netip.MustParsePrefix("198.19.0.0/16")}, nil, 0, func(context.Context, string) ([]netip.Addr, bool, time.Duration, error) { return []netip.Addr{dns}, false, 30 * time.Second, nil }, nil, nil)
 	}()
 	// Send a packet from an unexpected source IP first; it must be ignored
 	// rather than overriding the configured LocalAddr.
@@ -171,5 +172,125 @@ func TestIsRetryableAcceptError(t *testing.T) {
 		if isRetryableAcceptError(err) {
 			t.Errorf("expected non-retryable for %v", err)
 		}
+	}
+}
+
+func TestLinuxPacketLoopFallbackUDP(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	dev, peer := net.Pipe()
+	defer peer.Close()
+	_ = peer.SetDeadline(time.Now().Add(4 * time.Second))
+
+	local := netip.MustParseAddr("127.0.0.1")
+	dnsIP := netip.MustParseAddr("192.0.2.53")
+	fallbackIP := netip.MustParseAddr("192.0.2.54")
+	prefix := netip.MustParsePrefix("198.19.0.0/24")
+	realIP := netip.MustParseAddr("192.0.2.80")
+	publicIP := netip.MustParseAddr("198.51.100.80")
+
+	var forwarded []string
+	var fwdMu sync.Mutex
+	done := make(chan error, 1)
+	go func() {
+		done <- Run(ctx, loopDevice{dev}, Options{
+			LocalAddr:    local,
+			DNS:          dnsIP,
+			FallbackDNS:  []netip.Addr{fallbackIP},
+			DomainPrefix: prefix,
+		}, nil, 0,
+			func(_ context.Context, host string) ([]netip.Addr, bool, time.Duration, error) {
+				if host == "broken.example" {
+					return nil, true, 0, errors.New("internal failure")
+				}
+				return []netip.Addr{realIP}, true, 30 * time.Second, nil
+			},
+			func(host string) bool { return host == "internal.example" || host == "broken.example" },
+			func(_ context.Context, network, _ string, dst netip.AddrPort) (net.Conn, error) {
+				if network != "udp4" || dst.Addr() != fallbackIP || dst.Port() != 53 {
+					t.Errorf("unexpected forward dial %s %s", network, dst)
+					return nil, errors.New("unexpected forward")
+				}
+				a, b := net.Pipe()
+				go func() {
+					defer b.Close()
+					buf := make([]byte, 512)
+					n, err := b.Read(buf)
+					if err != nil {
+						return
+					}
+					var req dnsmessage.Message
+					if err := req.Unpack(buf[:n]); err != nil {
+						return
+					}
+					fwdMu.Lock()
+					forwarded = append(forwarded, req.Questions[0].Name.String())
+					fwdMu.Unlock()
+					req.Response = true
+					req.Answers = []dnsmessage.Resource{{
+						Header: dnsmessage.ResourceHeader{Name: req.Questions[0].Name, Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET, TTL: 45},
+						Body:   &dnsmessage.AResource{A: publicIP.As4()},
+					}}
+					wire, _ := req.Pack()
+					_, _ = b.Write(wire)
+				}()
+				return a, nil
+			},
+		)
+	}()
+
+	ask := func(id uint16, name string) dnsmessage.Message {
+		t.Helper()
+		q := dnsmessage.Message{Header: dnsmessage.Header{ID: id}, Questions: []dnsmessage.Question{{
+			Name: dnsmessage.MustNewName(name + "."), Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET,
+		}}}
+		wire, err := q.Pack()
+		if err != nil {
+			t.Fatal(err)
+		}
+		pkt := dnsutil.EncodeUDPIPv4(local, fallbackIP, 40000+id, 53, wire)
+		if _, err := peer.Write(pkt); err != nil {
+			t.Fatal(err)
+		}
+		buf := make([]byte, 1500)
+		n, err := peer.Read(buf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		src, dst, sp, dp, payload, ok := dnsutil.DecodeUDPIPv4(buf[:n])
+		if !ok || src != fallbackIP || dst != local || sp != 53 || dp != 40000+id {
+			t.Fatalf("unexpected UDP reply header %s:%d -> %s:%d", src, sp, dst, dp)
+		}
+		var reply dnsmessage.Message
+		if err := reply.Unpack(payload); err != nil {
+			t.Fatal(err)
+		}
+		return reply
+	}
+
+	if r := ask(1, "internal.example"); r.RCode != dnsmessage.RCodeSuccess || len(r.Answers) != 1 || !prefix.Contains(netip.AddrFrom4(r.Answers[0].Body.(*dnsmessage.AResource).A)) || r.Answers[0].Header.TTL != 0 {
+		t.Fatalf("internal.example reply = %+v", r)
+	}
+	if r := ask(2, "broken.example"); r.RCode != dnsmessage.RCodeServerFailure || len(r.Answers) != 0 {
+		t.Fatalf("broken.example reply = %+v", r)
+	}
+	if r := ask(3, "external.example.org"); r.RCode != dnsmessage.RCodeSuccess || len(r.Answers) != 1 || netip.AddrFrom4(r.Answers[0].Body.(*dnsmessage.AResource).A) != publicIP {
+		t.Fatalf("external.example.org reply = %+v", r)
+	}
+
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("TUN shutdown blocked")
+	}
+
+	fwdMu.Lock()
+	defer fwdMu.Unlock()
+	if len(forwarded) != 1 || forwarded[0] != "external.example.org." {
+		t.Fatalf("forwarded = %v, want [external.example.org.]", forwarded)
 	}
 }

@@ -168,3 +168,44 @@ func BenchmarkIndexNestedCover(b *testing.B) {
 		}
 	}
 }
+
+// Reproduces the offline baseline scale (~130 IP index records across 16 CIDRs
+// with 7 repeated port groups each) and compares MatchTunnel against a linear scan.
+func BenchmarkIndexBaselineDistribution(b *testing.B) {
+	var rules IPIndex
+	for seg := range 16 {
+		lo := testIPv4(10, byte(seg), 0, 0)
+		hi := testIPv4(10, byte(seg), 255, 255)
+		for g := range 7 {
+			p := uint16(80 + g*100)
+			rules = append(rules, testIPRange(lo, hi, policyRule{
+				AppID: fmt.Sprintf("seg-%d-g-%d", seg, g), Protocol: "tcp", PortMin: p, PortMax: p + 10,
+			}))
+		}
+	}
+	for i := range 18 {
+		ip := testIPv4(192, 0, 2, byte(i+1))
+		rules = append(rules, testIPRange(ip, ip, policyRule{
+			AppID: fmt.Sprintf("host-%d", i), Protocol: "tcp", PortMin: 443, PortMax: 443,
+		}))
+	}
+	index := buildIPIndex(slices.Clone(rules))
+	hit := testIPv4(10, 15, 128, 1)
+	miss := testIPv4(198, 51, 100, 1)
+	b.Run("hit", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			if got, ok := index.MatchTunnel(hit, "tcp", 685); !ok || got.AppID != "seg-15-g-6" {
+				b.Fatalf("hit = (%+v, %t)", got, ok)
+			}
+		}
+	})
+	b.Run("miss", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			if _, ok := index.MatchTunnel(miss, "tcp", 443); ok {
+				b.Fatal("unexpected miss match")
+			}
+		}
+	})
+}

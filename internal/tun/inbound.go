@@ -45,7 +45,7 @@ type Options struct {
 // Run owns the platform-configured IPv4 device through startup and cleanup.
 // The platform configures routing and supplies a device whose Close unblocks I/O.
 func Run(ctx context.Context, device PacketDevice, options Options, ready func(), generation uint64,
-	lookup func(context.Context, string) ([]netip.Addr, bool, error),
+	lookup func(context.Context, string) ([]netip.Addr, bool, time.Duration, error),
 	isCampusHost func(string) bool,
 	dial func(context.Context, string, string, netip.AddrPort) (net.Conn, error),
 ) error {
@@ -60,10 +60,14 @@ func Run(ctx context.Context, device PacketDevice, options Options, ready func()
 		return errors.Join(ErrConfig, CloseTUNDevice(device))
 	}
 
-	dns := newTUNDNS(options.DomainPrefix, func(ctx context.Context, host string) ([]netip.Addr, bool, error) {
+	dns := newTUNDNS(options.DomainPrefix, nil)
+	dns.lookupTTL = func(ctx context.Context, host string) ([]netip.Addr, bool, time.Duration, error) {
 		return lookup(log.StartRouteTrace(ctx, "tun-dns", generation), host)
-	})
+	}
 	dns.isCampusHost = isCampusHost
+	dns.forwardUDP = func(ctx context.Context, server netip.Addr) (net.Conn, error) {
+		return dial(ctx, "udp4", "", netip.AddrPortFrom(server, 53))
+	}
 	if options.DomainStateDir != "" {
 		closeStore, err := dns.configureDomains(options)
 		if err != nil {

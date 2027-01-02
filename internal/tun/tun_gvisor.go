@@ -1,4 +1,4 @@
-//go:build !linux || android
+//go:build !linux
 
 // SPDX-FileCopyrightText: 2026 hc authors
 //

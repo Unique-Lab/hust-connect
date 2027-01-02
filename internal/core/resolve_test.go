@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/Unique-Lab/hust-connect/internal/atrust"
+	"golang.org/x/net/dns/dnsmessage"
 )
 
 func TestResolverReleasesCoordinationEntry(t *testing.T) {
@@ -277,6 +278,195 @@ func TestResolverLastWaiterDeadlineReportsFailure(t *testing.T) {
 		})
 		if !errors.Is(err, context.DeadlineExceeded) || !r.dnsFailed.Load() {
 			t.Fatalf("timeout not reported: %v", err)
+		}
+	})
+}
+
+func TestShouldHandleTUNDNSReusesDomainIndexWithoutWideningCampusHost(t *testing.T) {
+	gatewayIP := netip.MustParseAddr("192.0.2.40")
+	campusIP := netip.MustParseAddr("192.0.2.41")
+	staticIP := netip.MustParseAddr("192.0.2.42")
+	systemIP := netip.MustParseAddr("198.51.100.43")
+
+	r := newRouter(nil, nil, DomainResources{
+		"plain.example":  {{policyRule: policyRule{Protocol: "tcp", PortMin: 443, PortMax: 443, AppID: "plain"}}},
+		".wild.example":  {{policyRule: policyRule{Protocol: "tcp", PortMin: 443, PortMax: 443, AppID: "wild"}}},
+		"static.example": {{policyRule: policyRule{Protocol: "tcp", PortMin: 443, PortMax: 443, AppID: "static"}, Addresses: []netip.Addr{staticIP}}},
+	}, nil)
+	defer r.Close()
+
+	var usedCampus, usedGateway int
+	r.campusDNS = []gatewayDNS{{server: "campus", udp: func(context.Context, string) ([]netip.Addr, error) {
+		usedCampus++
+		return []netip.Addr{campusIP}, nil
+	}}}
+	r.gateways = []gatewayDNS{{server: "gateway", udp: func(context.Context, string) ([]netip.Addr, error) {
+		usedGateway++
+		return []netip.Addr{gatewayIP}, nil
+	}}}
+	r.system = &net.Resolver{PreferGo: true, Dial: func(context.Context, string, string) (net.Conn, error) {
+		return testDNSAnswers(systemIP), nil
+	}}
+
+	for _, tc := range []struct {
+		host   string
+		tunDNS bool
+		campus bool
+	}{
+		{"service.hust.edu.cn.", true, true},
+		{"PLAIN.EXAMPLE.", true, false},
+		{"sub.wild.example", true, false},
+		{"static.example", true, false},
+		{"wild.example", false, false},
+		{"ordinary.example.org", false, false},
+		{"", false, false},
+	} {
+		if got := r.ShouldHandleTUNDNS(tc.host); got != tc.tunDNS {
+			t.Fatalf("ShouldHandleTUNDNS(%q) = %t, want %t", tc.host, got, tc.tunDNS)
+		}
+		if got := isCampusHost(tc.host); tc.host != "service.hust.edu.cn." && got != tc.campus {
+			t.Fatalf("isCampusHost(%q) = %t, want %t", tc.host, got, tc.campus)
+		}
+	}
+	if !isCampusHost("service.hust.edu.cn") {
+		t.Fatal("expected normalized fixed campus suffix to remain campus host")
+	}
+
+	// Resolver selection remains independent: static -> staticIP, fixed suffix -> campus DNS,
+	// other matched rules -> gateway DNS, unmatched -> system DNS.
+	for _, tc := range []struct {
+		host   string
+		wantIP netip.Addr
+		domain bool
+	}{
+		{"static.example", staticIP, true},
+		{"service.hust.edu.cn", campusIP, false},
+		{"plain.example", gatewayIP, true},
+		{"sub.wild.example", gatewayIP, true},
+		{"ordinary.example.org", systemIP, false},
+	} {
+		ips, domain, err := r.LookupTUNHost(t.Context(), tc.host)
+		if err != nil || domain != tc.domain || len(ips) != 1 || ips[0] != tc.wantIP {
+			t.Fatalf("LookupTUNHost(%q) = (%v, %t, %v), want (%s, %t, nil)",
+				tc.host, ips, domain, err, tc.wantIP, tc.domain)
+		}
+	}
+	if usedCampus != 1 || usedGateway != 2 {
+		t.Fatalf("resolver calls campus=%d gateway=%d, want 1 and 2", usedCampus, usedGateway)
+	}
+}
+
+func TestLookupAWithTTLFollowsCNAMEChainAndCapsAt60s(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		cnameTTL uint32
+		aTTL     uint32
+		wantTTL  time.Duration
+	}{
+		{"cname shorter", 12, 120, 12 * time.Second},
+		{"a shorter", 90, 7, 7 * time.Second},
+		{"both capped at 60s", 300, 180, gatewayDNSCacheTTL},
+		{"zero ttl", 30, 0, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			lookup := lookupAWithTTL(func(_ context.Context, wire []byte) ([]byte, error) {
+				var m dnsmessage.Message
+				if err := m.Unpack(wire); err != nil {
+					return nil, err
+				}
+				m.Response = true
+				alias := dnsmessage.MustNewName("alias.example.")
+				m.Answers = []dnsmessage.Resource{
+					{Header: dnsmessage.ResourceHeader{Name: m.Questions[0].Name, Class: dnsmessage.ClassINET, TTL: tc.cnameTTL}, Body: &dnsmessage.CNAMEResource{CNAME: alias}},
+					{Header: dnsmessage.ResourceHeader{Name: alias, Class: dnsmessage.ClassINET, TTL: tc.aTTL}, Body: &dnsmessage.AResource{A: [4]byte{192, 0, 2, 15}}},
+				}
+				return m.Pack()
+			})
+			ans, err := lookup(t.Context(), "host.example.")
+			if err != nil || len(ans.ips) != 1 || ans.ttl != tc.wantTTL {
+				t.Fatalf("got (%+v, %v), want ttl=%s", ans, err, tc.wantTTL)
+			}
+		})
+	}
+}
+
+func TestResolverZeroTTLCoalescesWithoutCaching(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := &Router{}
+		defer r.Close()
+		calls := 0
+		release := make(chan struct{})
+		lookup := func(ctx context.Context) (dnsAnswer, error) {
+			calls++
+			if calls == 1 {
+				<-release
+			}
+			return dnsAnswer{ips: []netip.Addr{netip.MustParseAddr("192.0.2.21")}, ttl: 0}, nil
+		}
+		done := make(chan error, 2)
+		for range 2 {
+			go func() {
+				_, err := r.resolveCoordinatedAnswer(t.Context(), "zero.example", lookup)
+				done <- err
+			}()
+		}
+		synctest.Wait()
+		close(release)
+		for range 2 {
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+		}
+		if calls != 1 {
+			t.Fatalf("concurrent zero-TTL calls = %d, want 1", calls)
+		}
+		if len(r.resolutions) != 0 {
+			t.Fatal("zero-TTL answer remained cached")
+		}
+		if _, err := r.resolveCoordinatedAnswer(t.Context(), "zero.example", lookup); err != nil {
+			t.Fatal(err)
+		}
+		if calls != 2 {
+			t.Fatalf("subsequent zero-TTL call reused cache: calls=%d, want 2", calls)
+		}
+	})
+}
+
+func TestResolverTTLExpiryAndSharedTUNToDial(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := newRouter(nil, nil, DomainResources{
+			"shared.example": {{policyRule: policyRule{Protocol: "tcp", PortMin: 443, PortMax: 443, AppID: "vpn"}}},
+		}, nil)
+		defer r.Close()
+		calls := 0
+		r.gateways = []gatewayDNS{{
+			server: "gw",
+			udpTTL: func(context.Context, string) (dnsAnswer, error) {
+				calls++
+				return dnsAnswer{ips: []netip.Addr{netip.MustParseAddr("192.0.2.33")}, ttl: 5 * time.Second}, nil
+			},
+		}}
+
+		// TUN lookup populates cache; subsequent dial reuses cached result.
+		ips, domain, remaining, err := r.LookupTUNHostWithTTL(t.Context(), "shared.example")
+		if err != nil || !domain || len(ips) != 1 || remaining <= 0 || remaining > 5*time.Second {
+			t.Fatalf("first lookup = (%v, %t, %s, %v)", ips, domain, remaining, err)
+		}
+		rule := r.policy.domain.SelectTunnel("shared.example", "tcp", 443)
+		if _, err := r.resolveHost(t.Context(), "shared.example", rule, false); err != nil {
+			t.Fatal(err)
+		}
+		if calls != 1 {
+			t.Fatalf("expected TUN and dial to share cached result, calls=%d", calls)
+		}
+
+		time.Sleep(6 * time.Second)
+		synctest.Wait()
+		if _, _, _, err := r.LookupTUNHostWithTTL(t.Context(), "shared.example"); err != nil {
+			t.Fatal(err)
+		}
+		if calls != 2 {
+			t.Fatalf("expected expired TTL to re-resolve once, calls=%d", calls)
 		}
 	})
 }

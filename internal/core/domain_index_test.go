@@ -7,6 +7,7 @@ package core
 
 import (
 	"fmt"
+	"net/netip"
 	"slices"
 	"strings"
 	"testing"
@@ -39,6 +40,63 @@ func TestDomainResourceMatchPrefersMostSpecificDomain(t *testing.T) {
 	}
 	if resource := index.SelectTunnel("www.cnki.net", "tcp", 443); resource == nil || resource.AppID != "wildcard" {
 		t.Fatalf("443 match = %#v, want wildcard fallback", resource)
+	}
+}
+
+func TestPlainDomainMatchingBoundariesCurrentBehavior(t *testing.T) {
+	parentStatic := netip.MustParseAddr("192.0.2.10")
+	policy := mustCompilePolicy(t, policyResponse(t, `
+		{"id":"plain-parent","accessModel":"L3VPN","addressList":[{"host":"a.example","protocol":"tcp","port":"443","ip":["192.0.2.10"]}]},
+		{"id":"exact-port-80","accessModel":"L3VPN","addressList":[{"host":"child.a.example","protocol":"tcp","port":"80"}]},
+		{"id":"wild-rule","accessModel":"L3VPN","addressList":[{"host":"*.wild.example","protocol":"tcp","port":"443"}]}`))
+
+	router := &Router{policy: policy}
+
+	// Lock current Match / SelectTunnel behavior across exact, child, multi-level,
+	// similar-label, case, trailing dot, wildcard root, and exact port mismatch.
+	for _, tc := range []struct {
+		name      string
+		host      string
+		port      int
+		wantMatch string
+		wantSel   string
+	}{
+		{"exact", "a.example", 443, "plain-parent", "plain-parent"},
+		{"child inherits plain parent", "child.a.example", 443, "exact-port-80,plain-parent", "plain-parent"},
+		{"child exact port", "child.a.example", 80, "exact-port-80,plain-parent", "exact-port-80"},
+		{"multi-level inherits plain parent", "x.y.a.example", 443, "plain-parent", "plain-parent"},
+		{"similar label excluded", "nota.example", 443, "", ""},
+		{"uppercase normalized via policy lookup", "CHILD.A.EXAMPLE", 443, "", ""},
+		{"trailing dot not stripped in Match directly", "a.example.", 443, "", ""},
+		{"wildcard root excluded", "wild.example", 443, "", ""},
+		{"wildcard single child", "sub.wild.example", 443, "wild-rule", "wild-rule"},
+		{"wildcard multi-level child", "a.b.wild.example", 443, "wild-rule", "wild-rule"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var ids []string
+			for rule := range policy.domain.Match(tc.host) {
+				ids = append(ids, rule.AppID)
+			}
+			if got := strings.Join(ids, ","); got != tc.wantMatch {
+				t.Fatalf("Match(%q) = %q, want %q", tc.host, got, tc.wantMatch)
+			}
+			var selID string
+			if sel := policy.domain.SelectTunnel(tc.host, "tcp", tc.port); sel != nil {
+				selID = sel.AppID
+			}
+			if selID != tc.wantSel {
+				t.Fatalf("SelectTunnel(%q, tcp, %d) = %q, want %q", tc.host, tc.port, selID, tc.wantSel)
+			}
+		})
+	}
+
+	// LookupTUNHost normalizes case and trailing dots, and currently inherits the
+	// plain parent rule's static IP for child and multi-level subdomains.
+	for _, host := range []string{"a.example", "A.EXAMPLE.", "child.a.example", "CHILD.A.EXAMPLE.", "x.y.a.example"} {
+		ips, domain, err := router.LookupTUNHost(t.Context(), host)
+		if err != nil || !domain || len(ips) != 1 || ips[0] != parentStatic {
+			t.Fatalf("LookupTUNHost(%q) = (%v, %t, %v), want (%s, true, nil)", host, ips, domain, err, parentStatic)
+		}
 	}
 }
 

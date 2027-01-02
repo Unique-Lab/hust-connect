@@ -50,21 +50,28 @@ func ipChecksum(ip []byte) {
 	binary.BigEndian.PutUint16(ip[10:], ^uint16(sum))
 }
 
+// WriteUDPIPv4Header writes a 28-byte IPv4/UDP header into dst[:28].
+func WriteUDPIPv4Header(dst []byte, srcIP, dstIP netip.Addr, srcPort, dstPort uint16, payloadLen int) {
+	pktLen := 28 + payloadLen
+	clear(dst[:28])
+	dst[0], dst[8], dst[9] = 0x45, 64, 17
+	binary.BigEndian.PutUint16(dst[2:], uint16(pktLen))
+	src4, dst4 := srcIP.As4(), dstIP.As4()
+	copy(dst[12:16], src4[:])
+	copy(dst[16:20], dst4[:])
+	ipChecksum(dst[:20])
+	binary.BigEndian.PutUint16(dst[20:], srcPort)
+	binary.BigEndian.PutUint16(dst[22:], dstPort)
+	binary.BigEndian.PutUint16(dst[24:], uint16(8+payloadLen))
+}
+
 func EncodeUDPIPv4(srcIP, dstIP netip.Addr, srcPort, dstPort uint16, payload []byte) []byte {
 	pktLen := 28 + len(payload)
 	if pktLen > 65535 {
 		return nil
 	}
 	b := make([]byte, pktLen)
-	b[0], b[8], b[9] = 0x45, 64, 17
-	binary.BigEndian.PutUint16(b[2:], uint16(pktLen))
-	src4, dst4 := srcIP.As4(), dstIP.As4()
-	copy(b[12:16], src4[:])
-	copy(b[16:20], dst4[:])
-	ipChecksum(b[:20])
-	binary.BigEndian.PutUint16(b[20:], srcPort)
-	binary.BigEndian.PutUint16(b[22:], dstPort)
-	binary.BigEndian.PutUint16(b[24:], uint16(8+len(payload)))
+	WriteUDPIPv4Header(b, srcIP, dstIP, srcPort, dstPort, len(payload))
 	copy(b[28:], payload)
 	return b
 }
@@ -90,6 +97,17 @@ func NormalizeHostname(host string) string {
 	host = strings.TrimSpace(host)
 	if strings.HasSuffix(host, "..") {
 		return ""
+	}
+	lower := true
+	for i := range len(host) {
+		c := host[i]
+		if (c >= 'A' && c <= 'Z') || c >= 0x80 {
+			lower = false
+			break
+		}
+	}
+	if lower {
+		return strings.TrimSuffix(host, ".")
 	}
 	return strings.TrimSuffix(strings.ToLower(host), ".")
 }

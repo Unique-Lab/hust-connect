@@ -56,7 +56,7 @@ func (c *Connection) RunTUN(ctx context.Context, device PacketDevice, options TU
 	if err := c.Err(); err != nil {
 		cancel(err)
 	}
-	return tun.Run(ctx, device, options, ready, c.router.policy.generation, c.router.LookupTUNHost, isCampusHost,
+	return tun.Run(ctx, device, options, ready, c.router.policy.generation, c.router.LookupTUNHostWithTTL, c.router.ShouldHandleTUNDNS,
 		func(ctx context.Context, network, host string, dst netip.AddrPort) (net.Conn, error) {
 			allowDeniedFallback := network == "tcp4" && host == "" && IsPublicTUNIPv4(dst.Addr())
 			return c.router.dial(ctx, network, host, dst, allowDeniedFallback)
