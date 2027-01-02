@@ -11,26 +11,25 @@ import (
 	"net/netip"
 	"strings"
 
-	"github.com/Unique-Lab/hust-connect/internal/netstack"
 	"github.com/Unique-Lab/hust-connect/internal/tun"
 )
 
 type PacketDevice = tun.PacketDevice
-type TUNCloseError = netstack.TUNCloseError
+type TUNCloseError = tun.TUNCloseError
 
-func CloseTUNDevice(device PacketDevice) error { return netstack.CloseTUNDevice(device) }
+func CloseTUNDevice(device PacketDevice) error { return tun.CloseTUNDevice(device) }
 
 type TUNOptions = tun.Options
 
 // TUNPrefixes returns destination prefixes for the authenticated session.
 // Resource authorization still happens per flow.
 func (c *Connection) TUNPrefixes() []netip.Prefix {
-	return c.data.router.policy.ip.TUNPrefixes()
+	return c.router.policy.ip.TUNPrefixes()
 }
 
 // TUNDomains returns split DNS suffixes for the authenticated session.
 func (c *Connection) TUNDomains() []string {
-	policy := c.data.router.policy
+	policy := c.router.policy
 	domains := make([]string, 0, len(campusDNSSuffixes)+len(policy.domain.bySuffix))
 	domains = append(domains, campusDNSSuffixes...)
 	for key := range policy.domain.bySuffix {
@@ -46,7 +45,7 @@ func (c *Connection) RunTUN(ctx context.Context, device PacketDevice, options TU
 	if device == nil {
 		return tun.ErrDeviceRequired
 	}
-	if !c.data.tunReady {
+	if !c.tunReady {
 		return errors.Join(tun.ErrConfig, CloseTUNDevice(device))
 	}
 
@@ -57,10 +56,10 @@ func (c *Connection) RunTUN(ctx context.Context, device PacketDevice, options TU
 	if err := c.Err(); err != nil {
 		cancel(err)
 	}
-	return tun.Run(ctx, device, options, ready, c.data.router.policy.generation, c.data.router.LookupTUNHost, isCampusHost,
+	return tun.Run(ctx, device, options, ready, c.router.policy.generation, c.router.LookupTUNHostWithTTL, c.router.ShouldHandleTUNDNS,
 		func(ctx context.Context, network, host string, dst netip.AddrPort) (net.Conn, error) {
 			allowDeniedFallback := network == "tcp4" && host == "" && IsPublicTUNIPv4(dst.Addr())
-			return c.data.router.dial(ctx, network, host, dst, allowDeniedFallback)
+			return c.router.dial(ctx, network, host, dst, allowDeniedFallback)
 		})
 }
 

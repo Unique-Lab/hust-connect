@@ -9,12 +9,20 @@ package main
 import (
 	"fmt"
 	"os"
+	"runtime"
+	"runtime/debug"
 
 	"github.com/Unique-Lab/hust-connect/internal/log"
 	"github.com/Unique-Lab/hust-connect/internal/platform"
 )
 
 func main() {
+	if _, ok := os.LookupEnv("GOMAXPROCS"); !ok && runtime.GOMAXPROCS(0) > 4 {
+		runtime.GOMAXPROCS(4)
+	}
+	if _, ok := os.LookupEnv("GOMEMLIMIT"); !ok {
+		debug.SetMemoryLimit(16 << 20)
+	}
 	if len(os.Args) == 2 && os.Args[1] == "--protocol-version" {
 		fmt.Println(platform.HelperProtocolVersion)
 		return

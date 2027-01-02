@@ -179,12 +179,9 @@ func (s *Session) performAntiMITMRequestContext(ctx context.Context, data antiMI
 		return fmt.Errorf("aTrust anti-MITM request failed: %w", err)
 	}
 	defer resp.Body.Close()
-	body, err := io.ReadAll(resp.Body)
+	body, err := sessionResponseBody("antiMITMRequest", resp)
 	if err != nil {
 		return fmt.Errorf("aTrust anti-MITM request failed: %w", err)
-	}
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("aTrust anti-MITM request failed with HTTP status %d", resp.StatusCode)
 	}
 
 	var result struct {
@@ -206,7 +203,11 @@ func (s *Session) performAntiMITMRequestContext(ctx context.Context, data antiMI
 		return fmt.Errorf("aTrust anti-MITM request detected a MITM attack")
 	}
 
-	expected := Signature(sangforSignatureKey(data), body)
+	key := s.signKey
+	if len(key) == 0 {
+		key = sangforSignatureKey(data)
+	}
+	expected := Signature(key, body)
 	actual := strings.ToUpper(resp.Header.Get("X-Response-Sig"))
 	if subtle.ConstantTimeCompare([]byte(actual), []byte(expected)) != 1 {
 		return fmt.Errorf("aTrust anti-MITM response signature mismatch")

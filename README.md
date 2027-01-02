@@ -62,6 +62,7 @@ macOS 版未经 Apple 公证。Linux 图形界面需要 GTK 4.14 或更高版本
 
 - **手动代理**提供 HTTP `127.0.0.1:1081` 和 SOCKS5 `127.0.0.1:1080`。命令行监听非回环地址需加 `--allow-lan`。两种代理均无身份验证，请只向可信设备开放。
 - **系统代理**在断开时恢复原设置。若异常退出后代理未恢复，运行 `hust-connect --recover-system-proxy`。Linux 支持 KDE Plasma 6 和 GNOME，macOS 修改设置时需要系统授权。
+- **协议支持范围**：当前版本仅支持 **TCP 隧道和校内 DNS（UDP/53）**，不支持通用 L3 隧道及非 DNS UDP。标记为 L3-only（`enableTCPPrefL3` 且无普通 TCP 规则覆盖）或纯 UDP 的校内资源会返回不支持错误，不会静默降级为直连。
 
 <details>
 <summary>Linux TUN 安装与升级</summary>

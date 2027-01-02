@@ -4,7 +4,7 @@
         <include layout="@layout/panel_heading" />
 
         <Button android:id="@+id/clear_session" style="@style/PanelAction"
-            android:background="@drawable/well"
+            android:background="@drawable/diag_tile"
             android:drawableStart="@drawable/ic_clear"
             android:textColor="@color/vpn_error" android:text="@string/clear_session" />
         <TextView android:id="@+id/clear_session_hint" style="@style/Caption"
@@ -12,7 +12,7 @@
             android:text="@string/clear_session_hint" />
 
         <Button android:id="@+id/notification_settings" style="@style/PanelAction"
-            android:layout_marginTop="10dp" android:background="@drawable/well"
+            android:layout_marginTop="10dp" android:background="@drawable/diag_tile"
             android:drawableStart="@drawable/ic_bell" android:drawableEnd="@drawable/ic_next"
             android:text="@string/notification_settings" />
 
@@ -20,7 +20,7 @@
         <RadioGroup android:id="@+id/appearance"
             android:layout_width="match_parent" android:layout_height="wrap_content"
             android:orientation="horizontal" android:padding="4dp"
-            android:background="@drawable/well">
+            android:background="@drawable/diag_tile">
             <RadioButton android:id="@+id/light" style="@style/Segment" android:text="@string/light" />
             <RadioButton android:id="@+id/dark" style="@style/Segment" android:text="@string/dark" />
             <RadioButton android:id="@+id/system" style="@style/Segment" android:text="@string/system" />

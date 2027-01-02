@@ -29,7 +29,7 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/link/channel"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
-	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
+
 	"gvisor.dev/gvisor/pkg/tcpip/transport/udp"
 )
 
@@ -39,8 +39,6 @@ type virtualCampus struct {
 	http.Handler
 	sid, host, mode string
 	record          func(string)
-	onActive        func(net.Conn)
-	flows           sync.Map // Completed tokens survive L3 transport replacement in this session.
 }
 
 const (
@@ -64,9 +62,8 @@ func (v *virtualCampus) authorize(payload []byte) (l3Flow, string, []byte, error
 	}
 	err := json.Unmarshal(payload, &req)
 	f := req.IP
-	dns := (f.DestAddr == primaryDNS || f.DestAddr == secondaryDNS || f.DestAddr == gatewayDNS) && f.DestPort == 53 && (f.Protocol == 17 || f.Protocol == 6)
-	service := f.DestAddr == serviceIP && f.DestPort == 8090 && f.Protocol == 6
-	if err != nil || req.SID != v.sid || req.AppID != "l3" || req.ConntrackHash == 0 || f.Atype != 2048 || f.SrcAddr != "198.51.100.2" || f.SrcPort == 0 || (!dns && !service) {
+	dns := (f.DestAddr == primaryDNS || f.DestAddr == secondaryDNS || f.DestAddr == gatewayDNS) && f.DestPort == 53 && f.Protocol == 17
+	if err != nil || req.SID != v.sid || req.AppID != "l3" || req.ConntrackHash == 0 || f.Atype != 2048 || f.SrcAddr != "198.51.100.2" || f.SrcPort == 0 || !dns {
 		return f, "", nil, errors.New("unknown L3 flow")
 	}
 	token := fmt.Sprintf("flow-%d", req.ConntrackHash)
@@ -88,11 +85,8 @@ func (v *virtualCampus) ServeL3(c net.Conn) error {
 		}
 		return err
 	}
-	if v.onActive != nil {
-		v.onActive(c)
-	}
 	ctx, cancel := context.WithCancel(context.Background())
-	s := stack.New(stack.Options{NetworkProtocols: []stack.NetworkProtocolFactory{ipv4.NewProtocol}, TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol, udp.NewProtocol}})
+	s := stack.New(stack.Options{NetworkProtocols: []stack.NetworkProtocolFactory{ipv4.NewProtocol}, TransportProtocols: []stack.TransportProtocolFactory{udp.NewProtocol}})
 	link := channel.New(128, 1400, "")
 	var workers sync.WaitGroup
 	defer func() { cancel(); s.Destroy(); link.Close(); workers.Wait() }()
@@ -100,73 +94,21 @@ func (v *virtualCampus) ServeL3(c net.Conn) error {
 		return errors.New(err.String())
 	}
 	s.AddRoute(tcpip.Route{Destination: header.IPv4EmptySubnet, NIC: 1})
-	for _, host := range []string{primaryDNS, secondaryDNS, gatewayDNS, serviceIP} {
+	for _, host := range []string{primaryDNS, secondaryDNS, gatewayDNS} {
 		addr := tcpip.AddrFrom4(netip.MustParseAddr(host).As4())
 		proto := tcpip.ProtocolAddress{Protocol: header.IPv4ProtocolNumber, AddressWithPrefix: tcpip.FullPrefix(addr)}
 		if err := s.AddProtocolAddress(1, proto, stack.AddressProperties{}); err != nil {
 			return errors.New(err.String())
 		}
 		dst := tcpip.FullAddress{Addr: addr, Port: 53}
-		if host == serviceIP {
-			dst.Port = 8090
-		}
-		ln, err := gonet.ListenTCP(s, dst, header.IPv4ProtocolNumber)
-		if err != nil {
-			return err
-		}
-		defer ln.Close()
-		if host == serviceIP && v.mode == "echo" {
-			workers.Go(func() { serveStreams(ln, &workers, v.echo) })
-			continue
-		}
-		if host == serviceIP {
-			srv := &http.Server{Handler: v.Handler, ReadTimeout: 10 * time.Second, WriteTimeout: 10 * time.Second, MaxHeaderBytes: 32 << 10}
-			defer srv.Close()
-			workers.Go(func() {
-				if err := srv.Serve(ln); err != http.ErrServerClosed {
-					v.record("service_error")
-				}
-			})
-			continue
-		}
 		u, err := gonet.DialUDP(s, &dst, nil, header.IPv4ProtocolNumber)
 		if err != nil {
 			return err
 		}
 		defer u.Close()
 		workers.Go(func() { v.serveUDP(u, host) })
-		workers.Go(func() {
-			serveStreams(ln, &workers, func(conn net.Conn) {
-				q, err := readPayload(conn)
-				if err != nil {
-					return
-				}
-				response, err := v.answerDNS(host, "tcp", q)
-				if err != nil {
-					v.record("dns_error")
-					return
-				}
-				if response != nil {
-					conn.Write(append(binary.BigEndian.AppendUint16(nil, uint16(len(response))), response...))
-				}
-			})
-		})
 	}
 	return v.forward(ctx, c, r, link, &workers)
-}
-
-func serveStreams(ln net.Listener, workers *sync.WaitGroup, serve func(net.Conn)) {
-	for {
-		conn, err := ln.Accept()
-		if err != nil {
-			return
-		}
-		workers.Go(func() {
-			defer conn.Close()
-			conn.SetDeadline(time.Now().Add(10 * time.Second))
-			serve(conn)
-		})
-	}
 }
 
 func (v *virtualCampus) echo(c net.Conn) {
@@ -202,6 +144,8 @@ func (v *virtualCampus) serveUDP(conn net.PacketConn, host string) {
 }
 
 func (v *virtualCampus) forward(ctx context.Context, c net.Conn, r *bufio.Reader, link *channel.Endpoint, workers *sync.WaitGroup) error {
+	// Each DNS session starts its own token sequence.
+	flows := make(map[string]l3Flow)
 	send := func(prefix, body []byte) error {
 		msg := binary.BigEndian.AppendUint16(prefix, uint16(len(body)))
 		_, err := c.Write(append(msg, body...))
@@ -235,17 +179,15 @@ func (v *virtualCampus) forward(ctx context.Context, c net.Conn, r *bufio.Reader
 			}
 			flow, token, reply, err := v.authorize(body)
 			if err != nil {
+				v.record("unexpected_flow")
 				return err
 			}
 			if v.mode == "reject" {
 				v.record("session_rejected")
 				return send([]byte{5, 0x93, 1}, []byte(`{"code":10000004}`))
 			}
-			v.flows.Store(token, flow)
+			flows[token] = flow
 			v.record("authorized")
-			if flow.DestAddr == serviceIP {
-				v.record("service_authorized")
-			}
 			if err := send([]byte{5, 0x93, 0}, reply); err != nil {
 				return err
 			}
@@ -258,12 +200,12 @@ func (v *virtualCampus) forward(ctx context.Context, c net.Conn, r *bufio.Reader
 			if _, err := io.ReadFull(r, token); err != nil {
 				return err
 			}
-			flow, ok := v.flows.Load(string(token[:size]))
+			flow, ok := flows[string(token[:size])]
 			if !ok || string(token[size:]) != "\x00\x00\x01" {
 				return errors.New("unknown L3 token")
 			}
 			body, err := readPayload(r)
-			if err != nil || !flow.(l3Flow).matches(header.IPv4(body)) {
+			if err != nil || !flow.matches(header.IPv4(body)) {
 				return errors.New("L3 packet outside authorized flow")
 			}
 			pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(body)})

@@ -39,6 +39,10 @@ type Options struct {
 	// PublicDNS is a reachable DNS server outside the TUN. Its queries use
 	// UnderlayDialer. Required when serving TUN traffic.
 	PublicDNS netip.AddrPort
+	// UpstreamProxy optionally forwards non-campus TCP traffic to an HTTP or
+	// SOCKS5 proxy (e.g. "http://127.0.0.1:7890" or "socks5://127.0.0.1:7890").
+	// Campus resources and gateway/tunnel connections bypass this proxy.
+	UpstreamProxy string
 }
 
 type Connection struct {
@@ -46,10 +50,12 @@ type Connection struct {
 	cancel    context.CancelCauseFunc
 	closeOnce sync.Once
 	control   *atrust.Control
-	data      dataSession
+	transport transportLifecycle
+	router    *Router
+	tunReady  bool
 }
 
-// Connect starts the aTrust session and user-space network stack.
+// Connect starts the aTrust session and routing policy.
 func Connect(ctx context.Context, options Options) (*Connection, error) {
 	host, portText, err := net.SplitHostPort(options.Gateway)
 	if err != nil || host == "" || strings.ContainsAny(host, "/?#@\\ \t\r\n") {
@@ -64,6 +70,15 @@ func Connect(ctx context.Context, options Options) (*Connection, error) {
 	if underlay == nil {
 		underlay = &net.Dialer{}
 	}
+	upstreamBase := underlay.DialContext
+	if isLoopbackUpstream(options.UpstreamProxy) {
+		var localDialer net.Dialer
+		upstreamBase = localDialer.DialContext
+	}
+	upstream, err := newUpstreamDialer(options.UpstreamProxy, upstreamBase)
+	if err != nil {
+		return nil, err
+	}
 	var resolver *net.Resolver
 	if options.PublicDNS.IsValid() {
 		if options.UnderlayDialer == nil || options.PublicDNS.Port() == 0 || options.PublicDNS.Addr().IsUnspecified() {
@@ -73,11 +88,19 @@ func Connect(ctx context.Context, options Options) (*Connection, error) {
 			return underlay.DialContext(ctx, network, options.PublicDNS.String())
 		}}
 	}
-	control, resources, setup, err := startControl(ctx, options, underlay, host, port)
+	control, resources, setup, err := atrust.StartControl(atrust.ControlOptions{
+		Context: ctx, UnderlayDialer: underlay, RootCAs: options.RootCAs, TunnelServerName: options.TunnelServerName,
+	}, atrust.SetupOptions{
+		OnStage: options.OnStage, IssuerCachePath: options.IssuerCachePath,
+		ServerAddress: host, ServerPort: port, LoginMethod: options.LoginMethod,
+		ClientData: options.ClientData, BestNodesRefreshInterval: 5 * time.Minute,
+		ChallengeHandler: options.ChallengeHandler, SessionRefreshInterval: 30 * time.Minute,
+		SaveClientData: options.SaveClientData,
+	})
 	if err != nil {
 		return nil, err
 	}
-	data, err := startData(ctx, resources, setup, underlay, resolver)
+	snapshot, err := compileSessionPolicy(resources)
 	if err != nil {
 		cause := context.Cause(control.Context())
 		control.Close()
@@ -86,7 +109,10 @@ func Connect(ctx context.Context, options Options) (*Connection, error) {
 		}
 		return nil, err
 	}
-	c := joinPlanes(control, data)
+	transport := atrust.NewDataPlane(ctx, setup)
+	router := newSessionRouter(transport, snapshot, underlay.DialContext, resolver)
+	router.upstream = upstream
+	c := joinPlanes(control, transport, router, resolver != nil)
 	if err := c.Err(); err != nil {
 		c.Close()
 		return nil, err
@@ -94,73 +120,28 @@ func Connect(ctx context.Context, options Options) (*Connection, error) {
 	return c, nil
 }
 
-// startControl publishes one consistent resource and transport configuration.
-// Only the control plane owns login, persistence and periodic refreshes.
-func startControl(ctx context.Context, options Options, underlay atrust.UnderlayDialer, host string, port int) (*atrust.Control, *atrust.ClientResource, *atrust.TransportSetup, error) {
-	return atrust.StartControl(atrust.ControlOptions{
-		Context:          ctx,
-		UnderlayDialer:   underlay,
-		RootCAs:          options.RootCAs,
-		TunnelServerName: options.TunnelServerName,
-	}, atrust.SetupOptions{
-		OnStage:                  options.OnStage,
-		IssuerCachePath:          options.IssuerCachePath,
-		ServerAddress:            host,
-		ServerPort:               port,
-		LoginMethod:              options.LoginMethod,
-		ClientData:               options.ClientData,
-		BestNodesRefreshInterval: 5 * time.Minute,
-		ChallengeHandler:         options.ChallengeHandler,
-		SessionRefreshInterval:   30 * time.Minute,
-		SaveClientData:           options.SaveClientData,
-	})
-}
-
-// The data plane consumes a transport setup, never a mutable Control or login options.
-type dataSession struct {
-	stack    packetStack
-	router   *Router
-	tunReady bool
-}
-
-type packetStack interface {
+type transportLifecycle interface {
 	Done() <-chan struct{}
 	Err() error
 	Close()
 	Stats() atrust.TransportStats
 }
 
-func startData(ctx context.Context, resources *atrust.ClientResource, setup *atrust.TransportSetup, underlay atrust.UnderlayDialer, resolver *net.Resolver) (dataSession, error) {
-	snapshot, err := compileSessionPolicy(resources)
-	if err != nil {
-		return dataSession{}, err
-	}
-	transport := atrust.NewDataPlane(ctx, setup)
-	stack, err := newNodeStack(transport, snapshot)
-	if err != nil {
-		transport.Close()
-		return dataSession{}, fmt.Errorf("set up gVisor stack: %w", err)
-	}
-	return dataSession{stack: stack, router: newSessionRouter(stack, snapshot, underlay.DialContext, resolver), tunReady: resolver != nil}, nil
-}
-
-func (d dataSession) close() {
-	d.router.Close()
-	d.stack.Close()
-}
-
 // joinPlanes links terminal events only. Transient probe and refresh failures
 // stay local to Control and must not interrupt active traffic.
-func joinPlanes(control *atrust.Control, data dataSession) *Connection {
+func joinPlanes(control *atrust.Control, transport transportLifecycle, router *Router, tunReady bool) *Connection {
 	lifecycle, cancel := context.WithCancelCause(control.Context())
-	c := &Connection{lifecycle: lifecycle, cancel: cancel, control: control, data: data}
+	c := &Connection{
+		lifecycle: lifecycle, cancel: cancel, control: control,
+		transport: transport, router: router, tunReady: tunReady,
+	}
 	go func() {
 		select {
 		case <-lifecycle.Done():
-		case <-data.stack.Done():
+		case <-transport.Done():
 			cause := context.Cause(control.Context())
 			if cause == nil {
-				cause = fmt.Errorf("read aTrust packets: %w", data.stack.Err())
+				cause = fmt.Errorf("aTrust transport: %w", transport.Err())
 			}
 			cancel(cause)
 		}
@@ -171,7 +152,7 @@ func joinPlanes(control *atrust.Control, data dataSession) *Connection {
 
 // DialContext applies the current gateway's resource and DNS policy.
 func (c *Connection) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
-	ctx = log.StartRouteTrace(ctx, "proxy", c.data.router.policy.generation)
+	ctx = log.StartRouteTrace(ctx, "proxy", c.router.policy.generation)
 	if err := context.Cause(c.lifecycle); err != nil {
 		return nil, err
 	}
@@ -179,10 +160,10 @@ func (c *Connection) DialContext(ctx context.Context, network, address string) (
 	defer cancel()
 	stop := context.AfterFunc(c.lifecycle, cancel)
 	defer stop()
-	return c.data.router.dialContext(dialCtx, network, address)
+	return c.router.dialContext(dialCtx, network, address)
 }
 
-// Done is closed when the session, packet reader, or caller ends the connection.
+// Done is closed when the session, transport, or caller ends the connection.
 func (c *Connection) Done() <-chan struct{} {
 	return c.lifecycle.Done()
 }
@@ -195,7 +176,8 @@ func (c *Connection) Err() error {
 func (c *Connection) Close() {
 	c.closeOnce.Do(func() {
 		c.cancel(context.Canceled)
-		c.data.close()
+		c.router.Close()
+		c.transport.Close()
 		c.control.Close()
 	})
 }

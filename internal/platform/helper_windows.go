@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -189,7 +190,13 @@ func routeConflict(existing netip.Prefix, wanted map[netip.Prefix]bool) bool {
 	return false
 }
 
-func pump(c net.Conn, s wintun.Session) error {
+type adapterSession interface {
+	packetReceiver
+	AllocateSendPacket(int) ([]byte, error)
+	SendPacket([]byte)
+}
+
+func pump(c net.Conn, s adapterSession) error {
 	stop, err := windows.CreateEvent(nil, 1, 0, nil)
 	if err != nil {
 		return err
@@ -201,27 +208,30 @@ func pump(c net.Conn, s wintun.Session) error {
 		c.Close()
 		done <- err
 	}()
-	var b [deviceMTU]byte
+	var reader frameReader
 	for {
-		n, e := readFrame(c, b[:])
+		b, e := reader.peek(c)
 		if e != nil {
-			if !errors.Is(e, io.EOF) && !errors.Is(e, net.ErrClosed) && !errors.Is(e, windows.ERROR_BROKEN_PIPE) {
+			if !pipeClosed(e) {
 				err = e
 			}
 			break
 		}
-		if n < 20 || b[0]>>4 != 4 {
+		if len(b) < 20 || b[0]>>4 != 4 {
+			reader.discard(len(b))
 			continue
 		}
-		packet, e := s.AllocateSendPacket(n)
+		packet, e := s.AllocateSendPacket(len(b))
 		if errors.Is(e, windows.ERROR_BUFFER_OVERFLOW) {
+			reader.discard(len(b))
 			continue
 		}
 		if e != nil {
 			err = e
 			break
 		}
-		copy(packet, b[:n])
+		copy(packet, b)
+		reader.discard(len(b))
 		s.SendPacket(packet)
 	}
 	windows.SetEvent(stop)
@@ -229,26 +239,57 @@ func pump(c net.Conn, s wintun.Session) error {
 	return errors.Join(err, <-done)
 }
 
-func fromAdapter(w io.Writer, s wintun.Session, stop windows.Handle) error {
+func pipeClosed(err error) bool {
+	return errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) ||
+		errors.Is(err, os.ErrClosed) || errors.Is(err, windows.ERROR_BROKEN_PIPE) ||
+		errors.Is(err, windows.ERROR_NO_DATA) || errors.Is(err, windows.ERROR_PIPE_NOT_CONNECTED)
+}
+
+type packetReceiver interface {
+	ReadWaitEvent() windows.Handle
+	ReceivePacket() ([]byte, error)
+	ReleaseReceivePacket([]byte)
+}
+
+func fromAdapter(w io.Writer, s packetReceiver, stop windows.Handle) error {
+	// Drain only packets already queued. Never wait for another packet to fill a batch.
+	const batchSize = pipeBatchSize
+	var buf [batchSize * (deviceMTU + 2)]byte
 	events := []windows.Handle{stop, s.ReadWaitEvent()}
 	for {
-		packet, err := s.ReceivePacket()
-		if errors.Is(err, windows.ERROR_NO_MORE_ITEMS) {
-			index, e := windows.WaitForMultipleObjects(events, false, windows.INFINITE)
-			if e != nil || index == windows.WAIT_OBJECT_0 {
-				return e
+		frames := buf[:0]
+		for i := 0; i < batchSize; i++ {
+			packet, err := s.ReceivePacket()
+			if errors.Is(err, windows.ERROR_NO_MORE_ITEMS) {
+				if len(frames) > 0 {
+					break
+				}
+				index, e := windows.WaitForMultipleObjects(events, false, windows.INFINITE)
+				if e != nil || index == windows.WAIT_OBJECT_0 {
+					return e
+				}
+				break
 			}
+			if err != nil {
+				return err
+			}
+			if len(packet) > 0 && packet[0]>>4 == 4 {
+				frames, err = appendFrame(frames, packet)
+			}
+			// Return the Wintun ring slot before a potentially blocking pipe write.
+			s.ReleaseReceivePacket(packet)
+			if err != nil {
+				return err
+			}
+		}
+		if len(frames) == 0 {
 			continue
 		}
-		if err != nil {
+		if _, err := writeFrames(w, frames); err != nil {
+			if pipeClosed(err) {
+				return nil
+			}
 			return err
-		}
-		if len(packet) > 0 && packet[0]>>4 == 4 {
-			_, err = writeFrame(w, packet)
-		}
-		s.ReleaseReceivePacket(packet)
-		if err != nil {
-			return nil
 		}
 	}
 }

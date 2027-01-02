@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/signal"
 	"runtime"
+	"runtime/debug"
 	"strconv"
 	"syscall"
 	"time"
@@ -29,9 +30,8 @@ import (
 	"github.com/Unique-Lab/hust-connect/internal/platform"
 	"github.com/Unique-Lab/hust-connect/internal/state"
 	"github.com/Unique-Lab/hust-connect/internal/systemproxy"
+	"github.com/Unique-Lab/hust-connect/internal/version"
 )
-
-var version = "dev"
 
 type options struct {
 	controller.Options
@@ -167,8 +167,8 @@ func diagnosticTime(t time.Time) string {
 }
 
 func writeMetrics(diag *stdlog.Logger, h core.HealthSnapshot) {
-	diag.Printf("tracked_flows=%d reconnect_attempts=%d dns_cache_hits=%d dns_cache_misses=%d refreshes=%d last_session_refresh=%s last_node_refresh=%s",
-		h.TrackedFlows, h.ReconnectAttempts, h.DNSCacheHits, h.DNSCacheMisses, h.Refreshes,
+	diag.Printf("tracked_flows=%d dns_cache_hits=%d dns_cache_misses=%d refreshes=%d last_session_refresh=%s last_node_refresh=%s",
+		h.TrackedFlows, h.DNSCacheHits, h.DNSCacheMisses, h.Refreshes,
 		diagnosticTime(h.LastSessionRefresh), diagnosticTime(h.LastNodeRefresh))
 }
 
@@ -188,7 +188,7 @@ func run(ctx context.Context, cfg options) (result error) {
 			diag.Printf("stage=stopped reason=%s online_ms=%d failed_at=%s", d.Reason, d.Online().Milliseconds(), at)
 			writeMetrics(diag, d.Metrics)
 		}
-		diag.Printf("version=%s platform=%s mode=%s verify_node=%t", version, runtime.GOOS, cfg.Mode, cfg.caFile != "" || cfg.TunnelServerName != "")
+		diag.Printf("version=%s platform=%s mode=%s verify_node=%t", version.String(), runtime.GOOS, cfg.Mode, cfg.caFile != "" || cfg.TunnelServerName != "")
 		defer func() { diag.Printf("result=%s", diagnosticResult(result)) }()
 	}
 	if cfg.allowLAN && cfg.Mode == controller.ModeManual {
@@ -228,7 +228,7 @@ func run(ctx context.Context, cfg options) (result error) {
 		if cfg.diagnostics {
 			writeMetrics(diag, h.HealthSnapshot)
 		}
-		diag.Printf("refreshes=%d unavailable_groups=%d refresh_failed=%t dns_failed=%t proxy_changed=%t pool_full=%t store_failed=%t gateway_check_failed=%t", h.Refreshes, h.UnavailableGroups, h.RefreshFailed, h.DNSFailed, h.ProxyChanged, h.DomainFull, h.DomainWriteFailed, h.GatewayCheckFailed)
+		diag.Printf("refreshes=%d refresh_failed=%t dns_failed=%t proxy_changed=%t pool_full=%t store_failed=%t gateway_check_failed=%t", h.Refreshes, h.RefreshFailed, h.DNSFailed, h.ProxyChanged, h.DomainFull, h.DomainWriteFailed, h.GatewayCheckFailed)
 	})
 	if errors.Is(err, atrust.ErrInvalidClientData) {
 		return fmt.Errorf("%w (or use --state-file with a new path)", err)
@@ -236,7 +236,19 @@ func run(ctx context.Context, cfg options) (result error) {
 	return err
 }
 
+func tuneRuntime() {
+	// Cap default GOMAXPROCS on many-core desktops: this client is I/O-bound,
+	// and extra Ps inflate OS threads, stacks, and runtime metadata RSS.
+	if _, ok := os.LookupEnv("GOMAXPROCS"); !ok && runtime.GOMAXPROCS(0) > 4 {
+		runtime.GOMAXPROCS(4)
+	}
+	if _, ok := os.LookupEnv("GOMEMLIMIT"); !ok {
+		debug.SetMemoryLimit(24 << 20)
+	}
+}
+
 func main() {
+	tuneRuntime()
 	cfg, err := parseOptions(os.Args[1:], os.Stderr)
 	if errors.Is(err, flag.ErrHelp) {
 		return
@@ -246,7 +258,7 @@ func main() {
 		os.Exit(2)
 	}
 	if cfg.showVersion {
-		fmt.Printf("hust-connect %s\n", version)
+		fmt.Printf("hust-connect %s\n", version.String())
 		return
 	}
 

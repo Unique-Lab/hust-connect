@@ -380,6 +380,8 @@ jobs:
       - name: Exercise the CLI and helper from the same release
         shell: bash
         run: |
+          # The container user differs from the owner of the mounted checkout.
+          export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0="$PWD"
           kernels=(/boot/vmlinuz-*-amd64)
           [[ ${#kernels[@]} == 1 && -r ${kernels[0]} ]]
           export KERNEL_RELEASE=${kernels[0]#/boot/vmlinuz-}

@@ -58,6 +58,13 @@ type takeoverPolicy interface {
 	allowRetry(current, desired value) bool
 }
 
+// groupTakeoverPolicy allows multi-key desktop backends to retire a stale
+// journal when none of the transaction's proxy endpoints are active anymore,
+// without overwriting settings owned by another proxy tool.
+type groupTakeoverPolicy interface {
+	groupSuperseded(entries []change, current map[string]value) bool
+}
+
 type journal struct {
 	Backend string
 	Changes []change
@@ -282,11 +289,14 @@ func (t *Transaction) restoreJournal(ctx context.Context, keepSupersededJournal 
 	// Inspect all settings before touching any. A changed related setting can
 	// mean another application took control of the whole proxy configuration.
 	var owned []change
+	currentValues := make(map[string]value, len(record.Changes))
+	var conflict bool
 	for _, entry := range record.Changes {
 		current, err := b.Read(ctx, entry.Key)
 		if err != nil {
 			return fmt.Errorf("read system proxy recovery setting %s: %w", entry.Key, err)
 		}
+		currentValues[entry.Key] = current
 		switch current {
 		case entry.Before:
 		case entry.After:
@@ -304,8 +314,14 @@ func (t *Transaction) restoreJournal(ctx context.Context, keepSupersededJournal 
 				}
 				return os.Remove(t.path)
 			}
-			return ErrConflict
+			conflict = true
 		}
+	}
+	if conflict {
+		if policy, ok := b.(groupTakeoverPolicy); ok && policy.groupSuperseded(record.Changes, currentValues) {
+			return os.Remove(t.path)
+		}
+		return ErrConflict
 	}
 	slices.Reverse(owned)
 	if err := commit(ctx, b, owned, false); err != nil {

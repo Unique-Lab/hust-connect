@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"strconv"
 	"strings"
 	"time"
 
@@ -20,7 +21,8 @@ import (
 )
 
 type vpnDialer interface {
-	dialVPN(context.Context, string, netip.AddrPort, routeDecision) (net.Conn, error)
+	DialTCP(context.Context, netip.AddrPort, atrust.TCPRoute) (net.Conn, error)
+	QueryDNS(context.Context, netip.Addr, atrust.L3Route, []byte) ([]byte, error)
 }
 
 func (d *Router) dialContext(ctx context.Context, network, address string) (net.Conn, error) {
@@ -46,17 +48,7 @@ func (d *Router) dialContext(ctx context.Context, network, address string) (net.
 
 // A nonempty name takes precedence over the captured address. A synthetic
 // destination identifies a name only, never an authorized IP route.
-func (d *Router) dial(ctx context.Context, network, host string, dst netip.AddrPort, allowDeniedFallback bool) (_ net.Conn, retErr error) {
-	var exit routeKind
-	var fallback bool
-	if log.RouteTraceEnabled(ctx) {
-		defer func() {
-			if retErr != nil {
-				exit = "none"
-			}
-			log.RouteTracef(ctx, "stage=final exit=%s fallback=%t", exit, fallback)
-		}()
-	}
+func (d *Router) dial(ctx context.Context, network, host string, dst netip.AddrPort, allowDeniedFallback bool) (net.Conn, error) {
 	var protocol string
 	switch network {
 	case "tcp", "tcp4", "tcp6":
@@ -70,27 +62,25 @@ func (d *Router) dial(ctx context.Context, network, host string, dst netip.AddrP
 	if port == 0 {
 		return nil, errors.New("invalid destination port")
 	}
-	if log.RouteTraceEnabled(ctx) {
-		name := host
-		if host == "" {
-			name = dst.Addr().String()
-		}
-		log.RouteTracef(ctx, "stage=flow protocol=%s port=%d host=%s", protocol, port, log.RouteTag(name))
-	}
 	if dst.Addr().Zone() != "" {
-		exit = routeDirect
-		return d.dispatch(ctx, routeDecision{kind: exit, reason: "scoped_address"}, network, dst)
+		return d.dialDirect(ctx, network, dst)
 	}
 	ips := []netip.Addr{dst.Addr()}
 	var selected *DomainResource
 	offset := 0
 	if host != "" {
+		// Forward non-campus hostnames directly to the upstream proxy so its
+		// own domain rules and Fake-IP handling remain intact. Campus hosts
+		// must still resolve so IP/CIDR tunnel rules can match them.
+		selected = d.policy.domain.SelectTunnel(host, protocol, port)
+		if selected == nil && d.upstream != nil && protocol == "tcp" && !isCampusHost(host) {
+			return d.upstream(ctx, network, net.JoinHostPort(host, strconv.Itoa(port)))
+		}
 		var err error
-		ips, selected, err = d.resolve(ctx, host, protocol, port)
+		ips, err = d.resolveHost(ctx, host, selected, false)
 		if err != nil {
 			return nil, err
 		}
-		// Rotate only the iteration order, never the shared DNS answers.
 		if selected != nil && len(selected.Addresses) > 1 {
 			offset = int((selected.cursor.Add(1) - 1) % uint64(len(ips)))
 		}
@@ -104,32 +94,23 @@ func (d *Router) dial(ctx context.Context, network, host string, dst netip.AddrP
 		if (strings.HasSuffix(network, "4") && !ip.Is4()) || (strings.HasSuffix(network, "6") && ip.Is4()) {
 			continue
 		}
-		if len(failures) != 0 && log.RouteTraceEnabled(ctx) {
-			log.RouteTracef(ctx, "stage=retry reason=next_dns_answer")
-		}
 		destination := netip.AddrPortFrom(ip, dst.Port())
-		decision := d.selectRoute(ctx, host, protocol, destination, selected)
-		// Let a second DNS answer get a turn even if the first silently drops SYNs.
-		attempt := ctx
-		cancel := func() {}
-		if i+1 < len(ips) {
-			budget := 5 * time.Second
-			if deadline, ok := ctx.Deadline(); ok {
-				budget = min(budget, time.Until(deadline)/time.Duration(len(ips)-i))
-			}
-			attempt, cancel = context.WithTimeout(ctx, budget)
+		route, hasRoute, err := d.tunnelRoute(host, protocol, destination, selected)
+		if err != nil {
+			failures = append(failures, fmt.Errorf("%s: %w", destination, err))
+			continue
 		}
-		conn, err := d.dispatch(attempt, decision, network, destination)
-		cancel()
+		conn, err := d.dialDestination(ctx, network, destination, route, hasRoute, len(ips)-i)
 		if err == nil {
-			exit = decision.kind
 			return conn, nil
 		}
-		if allowDeniedFallback && decision.kind == routeTCP && errors.Is(err, atrust.ErrTCPTunnelConnectionNotAllowed) {
-			// TUN can capture publicly reachable addresses within a VPN prefix.
-			fallback, exit = true, routeDirect
+		if allowDeniedFallback && hasRoute && errors.Is(err, atrust.ErrTCPTunnelConnectionNotAllowed) {
 			log.RouteTracef(ctx, "stage=fallback initial=tcp-tunnel status=0x02 next=direct")
-			return d.dispatch(ctx, routeDecision{kind: exit, reason: "tun_public_ipv4_denied"}, network, destination)
+			conn, err := d.dialDirect(ctx, network, destination)
+			if err == nil {
+				log.RouteTracef(ctx, "stage=final exit=direct fallback=true")
+			}
+			return conn, err
 		}
 		failures = append(failures, fmt.Errorf("%s: %w", destination, err))
 	}
@@ -142,26 +123,56 @@ func (d *Router) dial(ctx context.Context, network, host string, dst netip.AddrP
 	return nil, errors.Join(failures...)
 }
 
-func (d *Router) selectRoute(ctx context.Context, host, protocol string, destination netip.AddrPort, domain *DomainResource) routeDecision {
-	if domain != nil {
-		decision := domain.vpnDecision(protocol, "domain_rule")
-		decision.resource.Host = host
-		decision.resource.AddrPretend = domain.AddrPretend
-		if !destination.Addr().Is4() {
-			decision.kind = routeReject
-			decision.reason = "vpn_requires_ipv4"
+func (d *Router) dialDestination(ctx context.Context, network string, destination netip.AddrPort, route atrust.TCPRoute, hasRoute bool, remaining int) (net.Conn, error) {
+	if remaining > 1 {
+		budget := 5 * time.Second
+		if deadline, ok := ctx.Deadline(); ok {
+			budget = min(budget, time.Until(deadline)/time.Duration(remaining))
 		}
-		return decision
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, budget)
+		defer cancel()
 	}
-	var report func(Candidate)
-	if log.RouteTraceEnabled(ctx) {
-		var emit func()
-		report, emit = traceCandidates(ctx, "ip", destination.String())
-		defer emit()
+	if !hasRoute {
+		return d.dialDirect(ctx, network, destination)
 	}
-	rule, ok := d.policy.ip.SelectTunnel(destination.Addr(), protocol, int(destination.Port()), report)
-	if !ok {
-		return routeDecision{kind: routeDirect, reason: "no_vpn_resource"}
+	return d.vpn.DialTCP(ctx, destination, route)
+}
+
+func (r *Router) dialDirect(ctx context.Context, network string, dst netip.AddrPort) (net.Conn, error) {
+	if r.upstream != nil && strings.HasPrefix(network, "tcp") {
+		return r.upstream(ctx, network, dst.String())
 	}
-	return rule.vpnDecision(protocol, "ip_rule")
+	return r.direct(ctx, network, dst.String())
+}
+
+// ErrUnsupportedL3Transport prevents sending an L3-only resource directly.
+var ErrUnsupportedL3Transport = errors.New("generic L3 tunnel transport is not supported")
+
+// Only an unmatched destination may return hasRoute=false without an error.
+func (r *Router) tunnelRoute(host, protocol string, dst netip.AddrPort, domain *DomainResource) (atrust.TCPRoute, bool, error) {
+	if domain == nil {
+		rule, ok := r.policy.ip.MatchTunnel(dst.Addr(), protocol, int(dst.Port()))
+		if !ok {
+			return atrust.TCPRoute{}, false, nil
+		}
+		route, err := rule.tcpRoute(protocol)
+		return route, err == nil, err
+	}
+	if !dst.Addr().Is4() {
+		return atrust.TCPRoute{}, false, fmt.Errorf("VPN route for %s requires IPv4", host)
+	}
+	route, err := domain.tcpRoute(protocol)
+	if err != nil {
+		return atrust.TCPRoute{}, false, err
+	}
+	route.Host, route.AddrPretend = host, domain.AddrPretend
+	return route, true, nil
+}
+
+func (rule policyRule) tcpRoute(protocol string) (atrust.TCPRoute, error) {
+	if protocol != "tcp" || rule.EnableTCPPrefL3 {
+		return atrust.TCPRoute{}, ErrUnsupportedL3Transport
+	}
+	return atrust.TCPRoute{AppID: rule.AppID, NodeGroupID: rule.NodeGroupID}, nil
 }

@@ -36,7 +36,9 @@ type Platform struct {
 // Attachment describes the raw packet stream and addresses installed by the platform.
 type Attachment struct {
 	Packets      io.ReadWriteCloser
+	Name         string
 	MTU          uint32
+	LocalAddr    netip.Addr
 	DNS          netip.Addr
 	DomainPrefix netip.Prefix
 }

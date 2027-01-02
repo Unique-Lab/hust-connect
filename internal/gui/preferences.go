@@ -7,25 +7,57 @@ package gui
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 
 	"github.com/Unique-Lab/hust-connect/internal/controller"
 	"github.com/Unique-Lab/hust-connect/internal/state"
 )
 
+const (
+	defaultHTTPPort  = 1081
+	defaultSOCKSPort = 1080
+)
+
 type preferences struct {
-	Login      string          `json:"login-mode"`
-	Browser    string          `json:"browser-executable"`
-	Mode       controller.Mode `json:"network-mode"`
-	Appearance string          `json:"appearance"`
-	path       string
-	broken     []byte
+	Login         string          `json:"login-mode"`
+	Browser       string          `json:"browser-executable"`
+	Mode          controller.Mode `json:"network-mode"`
+	Appearance    string          `json:"appearance"`
+	HTTPPort      int             `json:"http-port,omitempty"`
+	SOCKSPort     int             `json:"socks-port,omitempty"`
+	UpstreamProxy string          `json:"upstream-proxy,omitempty"`
+	path          string
+	broken        []byte
+}
+
+func (p preferences) httpPort() int {
+	if p.HTTPPort >= 1 && p.HTTPPort <= 65535 {
+		return p.HTTPPort
+	}
+	return defaultHTTPPort
+}
+
+func (p preferences) socksPort() int {
+	if p.SOCKSPort >= 1 && p.SOCKSPort <= 65535 {
+		return p.SOCKSPort
+	}
+	return defaultSOCKSPort
+}
+
+func (p preferences) httpAddr() string {
+	return fmt.Sprintf("127.0.0.1:%d", p.httpPort())
+}
+
+func (p preferences) socksAddr() string {
+	return fmt.Sprintf("127.0.0.1:%d", p.socksPort())
 }
 
 func defaultPreferences(path string) preferences {
-	return preferences{path: path, Login: "qr", Mode: controller.ModeSystemProxy, Appearance: "system"}
+	return preferences{path: path, Login: "qr", Mode: controller.ModeSystemProxy, Appearance: "system", HTTPPort: defaultHTTPPort, SOCKSPort: defaultSOCKSPort}
 }
 
 func loadPreferences() (preferences, error) {
@@ -60,6 +92,13 @@ func readPreferences(path string) (preferences, error) {
 	if p.Appearance != "light" && p.Appearance != "dark" {
 		p.Appearance = "system"
 	}
+	p.HTTPPort = p.httpPort()
+	p.SOCKSPort = p.socksPort()
+	if p.HTTPPort == p.SOCKSPort {
+		p.HTTPPort = defaultHTTPPort
+		p.SOCKSPort = defaultSOCKSPort
+	}
+	p.UpstreamProxy = strings.TrimSpace(p.UpstreamProxy)
 	return p, nil
 }
 

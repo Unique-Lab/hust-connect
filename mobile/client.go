@@ -7,6 +7,7 @@ package mobile
 
 import (
 	"context"
+	"crypto/x509"
 	"errors"
 	"os"
 	"sync"
@@ -15,7 +16,11 @@ import (
 	"github.com/Unique-Lab/hust-connect/internal/atrust"
 	"github.com/Unique-Lab/hust-connect/internal/controller"
 	"github.com/Unique-Lab/hust-connect/internal/log"
+	"github.com/Unique-Lab/hust-connect/internal/version"
 )
+
+// BuildVersion returns the unified build version string.
+func BuildVersion() string { return version.String() }
 
 // FormatLog formats a local Android event without enabling private core logs.
 func FormatLog(event string, warning bool) string {
@@ -42,6 +47,13 @@ type Client struct {
 type ClientSnapshot struct {
 	stage, failedAt, reason string
 	onlineMillis            int64
+	trackedFlows            int
+	dnsCacheHits            int64
+	dnsCacheMisses          int64
+	refreshes               int64
+	gatewayCheckFailed      bool
+	dnsFailed               bool
+	refreshFailed           bool
 	attemptID               int64
 	status                  string
 	errorCode               string
@@ -52,6 +64,13 @@ func (s *ClientSnapshot) Stage() string               { return s.stage }
 func (s *ClientSnapshot) FailedAt() string            { return s.failedAt }
 func (s *ClientSnapshot) Reason() string              { return s.reason }
 func (s *ClientSnapshot) OnlineMillis() int64         { return s.onlineMillis }
+func (s *ClientSnapshot) TrackedFlows() int           { return s.trackedFlows }
+func (s *ClientSnapshot) DNSCacheHits() int64         { return s.dnsCacheHits }
+func (s *ClientSnapshot) DNSCacheMisses() int64       { return s.dnsCacheMisses }
+func (s *ClientSnapshot) Refreshes() int64            { return s.refreshes }
+func (s *ClientSnapshot) GatewayCheckFailed() bool    { return s.gatewayCheckFailed }
+func (s *ClientSnapshot) DNSFailed() bool             { return s.dnsFailed }
+func (s *ClientSnapshot) RefreshFailed() bool         { return s.refreshFailed }
 func (s *ClientSnapshot) AttemptID() int64            { return s.attemptID }
 func (s *ClientSnapshot) Status() string              { return s.status }
 func (s *ClientSnapshot) ErrorCode() string           { return s.errorCode }
@@ -89,13 +108,20 @@ func (c *Client) Snapshot() *ClientSnapshot {
 	defer c.loginMu.Unlock()
 	state := c.session.State()
 	view := &ClientSnapshot{
-		stage:        state.Diagnostics.Stage,
-		failedAt:     state.Diagnostics.FailedAt,
-		reason:       state.Diagnostics.Reason,
-		onlineMillis: state.Diagnostics.Online().Milliseconds(),
-		attemptID:    c.attemptID,
-		status:       statusName(state.Status),
-		errorCode:    errorCode(state.Err),
+		stage:              state.Diagnostics.Stage,
+		failedAt:           state.Diagnostics.FailedAt,
+		reason:             state.Diagnostics.Reason,
+		onlineMillis:       state.Diagnostics.Online().Milliseconds(),
+		trackedFlows:       state.Health.TrackedFlows,
+		dnsCacheHits:       int64(state.Health.DNSCacheHits),
+		dnsCacheMisses:     int64(state.Health.DNSCacheMisses),
+		refreshes:          int64(state.Health.Refreshes),
+		gatewayCheckFailed: state.Health.GatewayCheckFailed,
+		dnsFailed:          state.Health.DNSFailed,
+		refreshFailed:      state.Health.RefreshFailed,
+		attemptID:          c.attemptID,
+		status:             statusName(state.Status),
+		errorCode:          errorCode(state.Err),
 	}
 	if state.Status == controller.Connecting {
 		view.login = c.pendingLoginLocked()
@@ -165,11 +191,27 @@ func errorCode(err error) string {
 	case errors.Is(err, errProtect):
 		return "vpn-underlay"
 	case info.Certificate:
-		return "gateway-certificate"
+		return certificateErrorCode(err)
 	case info.Stage != "":
 		return string(info.Stage)
 	default:
 		return "connection"
+	}
+}
+
+func certificateErrorCode(err error) string {
+	var authority x509.UnknownAuthorityError
+	var invalid x509.CertificateInvalidError
+	var hostname x509.HostnameError
+	switch {
+	case errors.As(err, &authority):
+		return "gateway-missing-issuer"
+	case errors.As(err, &invalid):
+		return "gateway-certificate-invalid"
+	case errors.As(err, &hostname):
+		return "gateway-hostname-mismatch"
+	default:
+		return "gateway-certificate"
 	}
 }
 

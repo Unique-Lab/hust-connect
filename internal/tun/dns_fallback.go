@@ -7,72 +7,16 @@ package tun
 import (
 	"bytes"
 	"context"
-	"encoding/binary"
 	"io"
 	"net"
 	"sync"
 	"time"
 
+	"github.com/Unique-Lab/hust-connect/internal/dnsutil"
 	"golang.org/x/net/dns/dnsmessage"
 )
 
 type forwardDNS func(context.Context) (net.Conn, error)
-
-// Reuse full-size upstream read buffers. Copy only the received bytes.
-var dnsBuffers = sync.Pool{New: func() any { return new([65535]byte) }}
-
-func exchangeDNS(ctx context.Context, dial forwardDNS, packet []byte, udp bool) []byte {
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	conn, err := dial(ctx)
-	if err != nil {
-		return nil
-	}
-	defer conn.Close()
-	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
-	defer stop()
-	if writeDNS(conn, packet, udp) != nil {
-		return nil
-	}
-	buf := dnsBuffers.Get().(*[65535]byte)
-	defer dnsBuffers.Put(buf)
-	data, err := readDNS(conn, buf[:], udp)
-	if err != nil || len(data) < 12 || !bytes.Equal(data[:2], packet[:2]) || data[2]&0x80 == 0 {
-		return nil
-	}
-	return bytes.Clone(data)
-}
-
-func readDNS(conn net.Conn, buf []byte, udp bool) ([]byte, error) {
-	if udp {
-		n, err := conn.Read(buf)
-		return buf[:n], err
-	}
-	var frame [2]byte
-	if _, err := io.ReadFull(conn, frame[:]); err != nil {
-		return nil, err
-	}
-	n := int(binary.BigEndian.Uint16(frame[:]))
-	if n > len(buf) {
-		return nil, io.ErrShortBuffer
-	}
-	_, err := io.ReadFull(conn, buf[:n])
-	return buf[:n], err
-}
-
-func writeDNS(conn net.Conn, packet []byte, udp bool) error {
-	if !udp {
-		if len(packet) > 65535 {
-			return io.ErrShortBuffer
-		}
-		packet = append(binary.BigEndian.AppendUint16(nil, uint16(len(packet))), packet...)
-	}
-	n, err := conn.Write(packet)
-	if err == nil && n != len(packet) {
-		return io.ErrShortWrite
-	}
-	return err
-}
 
 // Reserve the last two slots on each connection and sixteen per TUN for
 // campus lookups, even when public resolvers are unresponsive.
@@ -92,25 +36,13 @@ func (dns *tunDNS) admit(active *int, campus, udp bool) bool {
 	if *active >= perConn || len(dns.slots) >= total {
 		return false
 	}
-	if !udp {
-		if !campus && len(dns.tcpSlots) >= dnsTCPBudget-16 {
-			return false
-		}
-		select {
-		case dns.tcpSlots <- struct{}{}:
-		default:
-			return false
-		}
-	}
-	select {
-	case dns.slots <- struct{}{}:
-		(*active)++
-	default:
-		if !udp {
-			<-dns.tcpSlots
-		}
+	if !udp && !campus && len(dns.tcpSlots) >= dnsTCPBudget-16 {
 		return false
 	}
+	if !dns.limits(udp, nil).acquire(nil) {
+		return false
+	}
+	(*active)++
 	return true
 }
 
@@ -128,7 +60,7 @@ func (dns *tunDNS) serveConn(ctx context.Context, network string, conn net.Conn,
 		// when a single TCP peer pipelines requests without reading replies.
 		pending = make(chan struct{}, dnsPerConnection)
 	}
-	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	stop := closeOnCancel(ctx, conn)
 	defer func() {
 		cancel()
 		workers.Wait()
@@ -153,7 +85,7 @@ func (dns *tunDNS) serveConn(ctx context.Context, network string, conn net.Conn,
 	buf := make([]byte, 65535)
 	for ctx.Err() == nil {
 		_ = conn.SetReadDeadline(time.Now().Add(idle))
-		packet, err := readDNS(conn, buf, udp)
+		packet, err := dnsutil.ReadMessage(conn, buf, udp)
 		if err != nil {
 			if !udp && err == io.EOF {
 				// TCP peers may half-close before reading pending replies.
@@ -165,21 +97,21 @@ func (dns *tunDNS) serveConn(ctx context.Context, network string, conn net.Conn,
 			dns.start(ctx, &workers, packet, pending, send)
 			continue
 		}
-		reply, host := dnsReply(packet)
-		if reply == nil {
+		reply, host, ok := dnsReply(packet)
+		if !ok {
 			if !udp {
 				return
 			}
 			continue
 		}
-		if len(reply.Questions) == 0 {
-			send(packDNS(reply, udp))
+		if !reply.hasQuestion {
+			send(packDNS(&reply, udp))
 			continue
 		}
 		campus := dns.isCampusHost(host)
 		if !dns.admit(&active, campus, udp) {
-			reply.RCode = dnsmessage.RCodeServerFailure
-			send(packDNS(reply, udp))
+			reply.header.RCode = dnsmessage.RCodeServerFailure
+			send(packDNS(&reply, udp))
 			continue
 		}
 		// The next read reuses buf. Only a forwarded request needs the wire bytes.
@@ -191,24 +123,18 @@ func (dns *tunDNS) serveConn(ctx context.Context, network string, conn net.Conn,
 			defer func() {
 				dns.mu.Lock()
 				active--
-				<-dns.slots
-				if !udp {
-					<-dns.tcpSlots
-				}
+				dns.limits(udp, nil).release()
 				dns.mu.Unlock()
 			}()
 			if campus {
-				send(dns.answer(ctx, reply, host, udp))
+				send(dns.answer(ctx, &reply, host, udp))
 				return
 			}
-			data := exchangeDNS(ctx, forward, wire, udp)
-			if data == nil {
-				reply.RCode = dnsmessage.RCodeServerFailure
-				send(packDNS(reply, udp))
+			data, err := dnsutil.Forward(ctx, forward, wire, udp)
+			if err != nil {
+				reply.header.RCode = dnsmessage.RCodeServerFailure
+				send(packDNS(&reply, udp))
 				return
-			}
-			if !udp {
-				data = append(binary.BigEndian.AppendUint16(nil, uint16(len(data))), data...)
 			}
 			send(data)
 		})

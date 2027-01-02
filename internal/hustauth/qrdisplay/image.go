@@ -14,9 +14,9 @@ import (
 	"github.com/boombuler/barcode"
 )
 
-const quietZone = 4 // The white border is measured in QR modules.
+const quietZone = 2 // The white border is measured in QR modules.
 
-// Render scales a QR code and adds a white border four modules wide.
+// Render scales a QR code and adds a white border two modules wide.
 func Render(code barcode.Barcode) (image.Image, error) {
 	const pixel = 8
 	const margin = quietZone * pixel

@@ -94,7 +94,7 @@ func TestSingleNodeStartupAndRefresh(t *testing.T) {
 	}
 	before := attempts.Load()
 	c.probeNodes(t.Context(), catalog, config, nodes)
-	if got := attempts.Load() - before; got != nodeProbeAttempts {
+	if got := attempts.Load() - before; got != 1 {
 		t.Fatalf("refresh attempts = %d", got)
 	}
 }

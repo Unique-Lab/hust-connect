@@ -47,6 +47,7 @@ type Options struct {
 	StateFile          string
 	SOCKSAddr          string
 	HTTPAddr           string
+	UpstreamProxy      string
 	RootCAs            *x509.CertPool
 	LoginMethod        auth.LoginMethod
 	ChallengeHandler   authchallenge.Handler
@@ -168,6 +169,15 @@ func runProxySession(ctx context.Context, opts Options, warning error, publish f
 	s.listeners, err = localproxy.Listen(opts.SOCKSAddr, opts.HTTPAddr)
 	if err != nil {
 		return err
+	}
+	if opts.UpstreamProxy != "" {
+		_, upstreamAddr, err := core.ParseUpstreamProxy(opts.UpstreamProxy)
+		if err != nil {
+			return err
+		}
+		if core.MatchesListener(upstreamAddr, s.listeners.HTTPAddr()) || core.MatchesListener(upstreamAddr, s.listeners.SOCKSAddr()) {
+			return errors.New("upstream proxy must not point to hust-connect's own listener")
+		}
 	}
 	if err := opts.progress.advance(ctx, "gateway"); err != nil {
 		return err
@@ -303,6 +313,15 @@ func (status *Snapshot) applyProxy(ctx context.Context, proxy proxyTransaction, 
 }
 
 func connectionOptions(ctx context.Context, opts Options) (core.Options, error) {
+	if opts.UpstreamProxy != "" {
+		_, upstreamAddr, err := core.ParseUpstreamProxy(opts.UpstreamProxy)
+		if err != nil {
+			return core.Options{}, err
+		}
+		if opts.Mode != ModeTUN && (core.MatchesListener(upstreamAddr, opts.HTTPAddr) || core.MatchesListener(upstreamAddr, opts.SOCKSAddr)) {
+			return core.Options{}, errors.New("upstream proxy must not point to hust-connect's own listener")
+		}
+	}
 	clientData, save, err := state.LoadSession(ctx, opts.StateFile)
 	if err != nil {
 		return core.Options{}, fmt.Errorf("load session state: %w", err)
@@ -317,6 +336,7 @@ func connectionOptions(ctx context.Context, opts Options) (core.Options, error) 
 		ChallengeHandler: opts.ChallengeHandler,
 		ClientData:       clientData,
 		SaveClientData:   save,
+		UpstreamProxy:    opts.UpstreamProxy,
 	}, nil
 }
 
@@ -394,8 +414,15 @@ func runTUN(ctx context.Context, opts Options, warning error, publish func(Snaps
 	if err != nil {
 		return desktopOpenError(err)
 	}
-	ownedDevice := desktopPacketDevice{ReadWriteCloser: attachment.Packets, mtu: attachment.MTU}
-	network := core.TUNOptions{DNS: attachment.DNS, DomainPrefix: attachment.DomainPrefix, DomainStateDir: domainDir}
+	base := desktopPacketDevice{ReadWriteCloser: attachment.Packets, name: attachment.Name, mtu: attachment.MTU}
+	var ownedDevice core.PacketDevice = base
+	if writer, ok := attachment.Packets.(tun.PacketBatchWriter); ok {
+		ownedDevice = struct {
+			desktopPacketDevice
+			tun.PacketBatchWriter
+		}{base, writer}
+	}
+	network := core.TUNOptions{LocalAddr: attachment.LocalAddr, DNS: attachment.DNS, DomainPrefix: attachment.DomainPrefix, DomainStateDir: domainDir}
 	var full, writeFailed atomic.Bool
 	network.OnDomainError = func(err error) {
 		if errors.Is(err, tun.ErrDomainCapacity) {
@@ -446,9 +473,11 @@ func (status Snapshot) runMonitoredTUN(ctx context.Context, check func(context.C
 
 type desktopPacketDevice struct {
 	io.ReadWriteCloser
-	mtu uint32
+	name string
+	mtu  uint32
 }
 
+func (d desktopPacketDevice) InterfaceName() string             { return d.name }
 func (d desktopPacketDevice) ReadPacket(p []byte) (int, error)  { return d.Read(p) }
 func (d desktopPacketDevice) WritePacket(p []byte) (int, error) { return d.Write(p) }
 func (d desktopPacketDevice) MTU() uint32                       { return d.mtu }

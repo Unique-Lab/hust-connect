@@ -7,7 +7,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 export GOOS=${1:-} GOARCH=${2:-} GOWORK=off GOTOOLCHAIN=local
-build_id=${3:-dev}
+version=$(bash scripts/version.sh)
+build_id=${3:-$version}
 case "$GOOS/$GOARCH" in
   linux/amd64|linux/arm64|windows/amd64|windows/arm64|darwin/arm64) ;;
   *) echo "Usage: $0 {linux|windows|darwin} {amd64|arm64} [build-id]" >&2; exit 2 ;;
@@ -40,7 +41,8 @@ cp internal/gui/fonts/OFL.txt "$bundle/LICENSES/"
 cli="$bundle/hust-connect"
 gui="$bundle/hust-connect-gui"
 desktop_cgo=0
-gui_linker_flags="-s -w"
+linker_flags="-s -w -X github.com/Unique-Lab/hust-connect/internal/version.override=$version"
+gui_linker_flags="$linker_flags"
 case "$GOOS" in
   windows)
     cli+=.exe
@@ -56,7 +58,7 @@ case "$GOOS" in
 esac
 
 CGO_ENABLED="$desktop_cgo" go build -mod=readonly -trimpath -buildvcs="$buildvcs" \
-  -ldflags "-s -w -X main.version=$build_id" -o "$cli" ./cmd/hust-connect
+  -ldflags "$linker_flags" -o "$cli" ./cmd/hust-connect
 CGO_ENABLED="$desktop_cgo" go build -mod=readonly -trimpath -buildvcs="$buildvcs" \
   -tags mygo_nowebview -ldflags "$gui_linker_flags" -o "$gui" ./cmd/hust-connect-gui
 binaries=("$cli" "$gui")
@@ -109,10 +111,14 @@ LC_ALL=C sort -u "$build_dir/modules" | xargs go list -mod=readonly -m \
     # Debian packages the toolchain notices separately.
     go_license="/usr/share/doc/golang-$(go env GOVERSION | cut -c3- | cut -d. -f1-2)-go/copyright"
   fi
+  if [[ ! -s $go_license ]]; then
+    # Fedora packages the license separately.
+    go_license=/usr/share/licenses/golang/LICENSE
+  fi
   cat "$go_license"
-  while read -r module version dir; do
+  while read -r module module_version dir; do
     [[ -n $dir && -d $dir ]]
-    printf '\n\n%s %s\n' "$module" "$version"
+    printf '\n\n%s %s\n' "$module" "$module_version"
     found=false
     for file in LICENSE LICENSE.txt LICENSE.md COPYING COPYING.txt NOTICE NOTICE.txt; do
       if [[ -s "$dir/$file" ]]; then
@@ -129,13 +135,14 @@ LC_ALL=C sort -u "$build_dir/modules" | xargs go list -mod=readonly -m \
 } > "$bundle/LICENSES/Go-dependencies.txt"
 
 if [[ $GOOS/$GOARCH == "$(go env GOHOSTOS)/$(go env GOHOSTARCH)" ]]; then
-  test "$("$cli" --version)" = "hust-connect $build_id"
+  test "$("$cli" --version)" = "hust-connect $version"
 fi
 
 if [[ $GOOS == darwin ]]; then
-  app_version=0.0.0
-  if [[ $build_id =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-    app_version=${build_id#v}
+  if [[ $version =~ ^v?([0-9]+\.[0-9]+\.[0-9]+) ]]; then
+    app_version=${BASH_REMATCH[1]}
+  else
+    app_version=0.0.0
   fi
   cat > "$app/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>

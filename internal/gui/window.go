@@ -11,8 +11,9 @@ import (
 	"net"
 	"os"
 	"runtime"
-	"runtime/debug"
+	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/egoist/mygo"
@@ -27,6 +28,7 @@ import (
 	"github.com/Unique-Lab/hust-connect/internal/platform"
 	"github.com/Unique-Lab/hust-connect/internal/state"
 	"github.com/Unique-Lab/hust-connect/internal/systemproxy"
+	"github.com/Unique-Lab/hust-connect/internal/version"
 )
 
 const (
@@ -51,15 +53,35 @@ type face struct {
 	interactive, disabled               bool
 }
 
+type logEntry struct {
+	id  uint64
+	raw string
+}
+
+type diagSnapshot struct {
+	status, mode, stage, reason, online    string
+	failedAt                               string
+	trackedFlows                           int
+	dnsHits, dnsMisses, refreshes          uint64
+	gatewayFailed, proxyChanged, dnsFailed bool
+	refreshFailed                          bool
+	connected                              bool
+	build                                  string
+}
+
 type sessionWindow struct {
 	show, hide, exit, minimize func()
 	applyTheme                 func()
 	prefs                      preferences
 	face                       *native.Signal[face]
+	diag                       *native.Signal[diagSnapshot]
 	dark                       *native.Signal[bool]
+	reduceMotion               *native.Signal[bool]
 	page                       *native.Signal[string]
+	diagOpen                   atomic.Bool
 	qr                         *native.Signal[*native.Bitmap]
-	logText                    *native.Signal[string]
+	logEntries                 *native.Signal[[]logEntry]
+	logSeq                     uint64
 	trayItem                   *mygo.MenuItem
 	tray                       *mygo.Tray
 	saveError                  *native.Signal[string]
@@ -147,14 +169,16 @@ func stopOnExit(session sessionController) error {
 func newSessionWindow(ctx context.Context, session sessionController, dispatch func(func())) *sessionWindow {
 	w := &sessionWindow{
 		controller: session, ctx: ctx,
-		face:      native.NewSignal(face{}),
-		page:      native.NewSignal(""),
-		saveError: native.NewSignal(""),
-		dark:      native.NewSignal(false),
-		qrExpired: native.NewSignal(false),
-		qrPending: native.NewSignal(""),
-		qr:        native.NewSignal[*native.Bitmap](nil),
-		logText:   native.NewSignal(""),
+		face:         native.NewSignal(face{}),
+		diag:         native.NewSignal(diagSnapshot{build: version.String()}),
+		page:         native.NewSignal(""),
+		saveError:    native.NewSignal(""),
+		dark:         native.NewSignal(false),
+		reduceMotion: native.NewSignal(false),
+		qrExpired:    native.NewSignal(false),
+		qrPending:    native.NewSignal(""),
+		qr:           native.NewSignal[*native.Bitmap](nil),
+		logEntries:   native.NewSignalFunc([]logEntry(nil), slices.Equal),
 	}
 	w.dispatch = func(update func()) {
 		dispatch(func() {
@@ -163,7 +187,7 @@ func newSessionWindow(ctx context.Context, session sessionController, dispatch f
 			}
 		})
 	}
-	w.log("Desktop ready, build " + buildRevision())
+	w.log("Desktop ready, build " + version.String())
 	w.log("Platform " + runtime.GOOS)
 	w.render()
 	return w
@@ -173,9 +197,13 @@ func (w *sessionWindow) open() *mygo.Window {
 	w.applyTheme = func() {
 		mygo.Theme.SetSource(mygo.ThemeSource(w.prefs.Appearance))
 		w.dark.Set(mygo.Theme.IsDark())
+		w.reduceMotion.Set(mygo.Theme.Preferences().ReduceMotion)
 	}
 	w.applyTheme()
-	mygo.Theme.OnUpdated(func() { w.dark.Set(mygo.Theme.IsDark()) })
+	mygo.Theme.OnUpdated(func() {
+		w.dark.Set(mygo.Theme.IsDark())
+		w.reduceMotion.Set(mygo.Theme.Preferences().ReduceMotion)
+	})
 	win := mygo.NewWindow(mygo.WindowOptions{
 		Title: appTitle, Width: homeWidth, Height: windowHeight,
 		Hidden: true, Frameless: true, Transparent: true, CornerRadius: frameRadius,
@@ -213,18 +241,56 @@ func (w *sessionWindow) open() *mygo.Window {
 		}
 	})
 	mygo.App.OnBeforeQuit(w.beforeQuit)
+	stopKeepRunning := mygo.Power.KeepRunning("Maintaining campus VPN session")
+	offSuspend := mygo.Power.OnSuspend(func() { w.log("System suspended") })
+	offResume := mygo.Power.OnResume(func() {
+		w.log("System resumed")
+		w.dispatch(w.render)
+	})
+	offUnlock := mygo.Power.OnUnlockScreen(func() {
+		w.dispatch(w.render)
+	})
+	offNetwork := mygo.Network.OnChanged(func(status mygo.NetworkStatus) {
+		if status.Online {
+			w.log("Network online")
+		} else {
+			w.log("Network offline")
+		}
+		w.dispatch(w.render)
+	})
 	icon := resource("icons/app.png")
 	_ = win.SetIcon(icon)
 	f := w.face.Peek()
-	tray, err := mygo.NewTray(mygo.TrayOptions{Icon: trayIcon(f.lamp), ToolTip: f.trayTip()})
+	tray, err := mygo.NewTray(mygo.TrayOptions{ID: "main", Icon: trayIcon(f.lamp), ToolTip: f.trayTip()})
 	if err != nil {
 		w.logAt(log.Warn, "System tray unavailable")
+		mygo.App.OnWillQuit(func(*mygo.QuitEvent) {
+			offNetwork()
+			offUnlock()
+			offResume()
+			offSuspend()
+			stopKeepRunning()
+		})
 		return win
 	}
 	w.tray = tray
 	tray.SetMenu(w.trayMenu())
+	tray.OnMenuWillOpen(func() {
+		if w.trayItem != nil {
+			f := w.face.Peek()
+			w.trayItem.SetLabel(f.action)
+			w.trayItem.SetEnabled(!f.disabled)
+		}
+	})
 	tray.OnClick(w.show)
-	mygo.App.OnWillQuit(func(*mygo.QuitEvent) { tray.Destroy() })
+	mygo.App.OnWillQuit(func(*mygo.QuitEvent) {
+		offNetwork()
+		offUnlock()
+		offResume()
+		offSuspend()
+		stopKeepRunning()
+		tray.Destroy()
+	})
 	return win
 }
 
@@ -253,15 +319,82 @@ func (w *sessionWindow) trayMenu() *mygo.Menu {
 	return mygo.NewMenu([]*mygo.MenuItem{item("显示主窗口", w.show), w.trayItem, mygo.Separator(), item("退出", w.quit)})
 }
 
-func buildRevision() string {
-	if info, ok := debug.ReadBuildInfo(); ok {
-		for _, setting := range info.Settings {
-			if setting.Key == "vcs.revision" && setting.Value != "" {
-				return setting.Value
-			}
-		}
+func stageLabel(stage string) string {
+	switch stage {
+	case "", "stopped":
+		return "空闲"
+	case "prepare":
+		return "准备中"
+	case "listen":
+		return "启动本地代理"
+	case "gateway":
+		return "连接网关"
+	case "sign-in":
+		return "身份认证"
+	case "resources":
+		return "加载资源"
+	case "probe":
+		return "选择节点"
+	case "tunnel":
+		return "建立隧道"
+	case "system-proxy":
+		return "设置系统代理"
+	case "tun":
+		return "启用 TUN"
+	case "running":
+		return "运行中"
+	case "cleanup":
+		return "清理中"
+	default:
+		return stage
 	}
-	return "dev"
+}
+
+func formatDuration(d time.Duration) string {
+	elapsed := int(d.Seconds())
+	if elapsed < 0 {
+		elapsed = 0
+	}
+	return fmt.Sprintf("%02d:%02d:%02d", elapsed/3600, elapsed/60%60, elapsed%60)
+}
+
+func (ui *sessionWindow) buildDiagSnapshot(state controller.Snapshot, f face) diagSnapshot {
+	online := "—"
+	if state.Status == controller.Connected {
+		online = formatDuration(state.Diagnostics.Online())
+	}
+	return diagSnapshot{
+		status:        f.status,
+		mode:          f.mode,
+		stage:         stageLabel(state.Diagnostics.Stage),
+		failedAt:      stageLabel(state.Diagnostics.FailedAt),
+		reason:        state.Diagnostics.Reason,
+		online:        online,
+		build:         version.String(),
+		trackedFlows:  state.Health.TrackedFlows,
+		dnsHits:       state.Health.DNSCacheHits,
+		dnsMisses:     state.Health.DNSCacheMisses,
+		refreshes:     state.Health.Refreshes,
+		gatewayFailed: state.Health.GatewayCheckFailed,
+		proxyChanged:  state.Health.ProxyChanged,
+		dnsFailed:     state.Health.DNSFailed,
+		refreshFailed: state.Health.RefreshFailed,
+		connected:     state.Status == controller.Connected,
+	}
+}
+
+func diagPage(open bool) string {
+	if open {
+		return "连接诊断"
+	}
+	return ""
+}
+
+func shouldTick(state controller.Snapshot, page string) bool {
+	if state.Status != controller.Connected {
+		return false
+	}
+	return (state.EffectiveMode != controller.ModeManual && state.Mode != controller.ModeManual) || page == "连接诊断"
 }
 
 func (ui *sessionWindow) watch() {
@@ -269,7 +402,7 @@ func (ui *sessionWindow) watch() {
 		changed := ui.controller.Changed()
 		ui.dispatch(ui.render)
 		var tick <-chan time.Time
-		if state := ui.controller.State(); state.Status == controller.Connected && state.EffectiveMode != controller.ModeManual && state.Mode != controller.ModeManual {
+		if shouldTick(ui.controller.State(), diagPage(ui.diagOpen.Load())) {
 			tick = time.After(time.Second)
 		}
 		select {
@@ -338,8 +471,9 @@ func (ui *sessionWindow) startWith(method string) {
 	}
 	ui.showIssue("")
 	err = ui.controller.Start(ui.ctx, controller.Options{
-		Gateway: controller.DefaultGateway, SOCKSAddr: controller.DefaultSOCKSAddr, HTTPAddr: controller.DefaultHTTPAddr,
-		StateFile: stateFile, LoginMethod: caslogin.LoginMethod(""), ChallengeHandler: handler,
+		Gateway: controller.DefaultGateway, SOCKSAddr: ui.prefs.socksAddr(), HTTPAddr: ui.prefs.httpAddr(),
+		UpstreamProxy: ui.prefs.UpstreamProxy,
+		StateFile:     stateFile, LoginMethod: caslogin.LoginMethod(""), ChallengeHandler: handler,
 		Mode: ui.preferredNetworkMode(), RequireSystemProxy: true, TunnelServerName: ui.tunnelServerName,
 	})
 	if err != nil {
@@ -453,7 +587,7 @@ func (ui *sessionWindow) render() {
 		}
 		// Read-only settings reflect a snapshot. Dismiss it on transition
 		// so a mode change or disconnect cannot leave obsolete ports on screen.
-		if ui.page.Peek() != "连接记录" {
+		if ui.page.Peek() != "连接诊断" {
 			ui.closeSettings()
 		}
 		ui.log(logStatus + " (" + string(mode) + ")")
@@ -489,9 +623,6 @@ func healthMessage(h controller.Health) string {
 	}
 	if h.ProxyChanged {
 		lines = append(lines, "系统代理已更改或不可用，请检查后重新连接")
-	}
-	if h.UnavailableGroups > 0 {
-		lines = append(lines, fmt.Sprintf("正在重新连接 %d 个资源组", h.UnavailableGroups))
 	}
 	if h.DNSFailed {
 		lines = append(lines, "VPN 域名解析失败")
@@ -709,17 +840,54 @@ func (ui *sessionWindow) updateFace(state controller.Snapshot, f face) {
 		}
 	}
 	ui.face.Set(f)
+	ui.diag.Set(ui.buildDiagSnapshot(state, f))
 }
 
 func (ui *sessionWindow) log(event string) { ui.logAt(log.Info, event) }
 
 func (ui *sessionWindow) logAt(level log.Level, event string) {
+	line := log.Line(level, "gui", event)
 	if len(ui.logs) == maxLogLines {
 		copy(ui.logs, ui.logs[1:])
 		ui.logs = ui.logs[:maxLogLines-1]
 	}
-	ui.logs = append(ui.logs, log.Line(level, "gui", event))
-	if ui.page.Peek() == "连接记录" {
-		ui.logText.Set(strings.Join(ui.logs, "\n"))
+	ui.logs = append(ui.logs, line)
+	if ui.page.Peek() == "连接诊断" {
+		ui.syncLogEntries()
 	}
+}
+
+func (ui *sessionWindow) syncLogEntries() {
+	entries := make([]logEntry, len(ui.logs))
+	// Preserve existing IDs when possible so ui.For only creates newly appended rows.
+	prev := ui.logEntries.Peek()
+	if len(prev) > 0 && len(ui.logs) > 0 {
+		matched := 0
+		if len(ui.logs) >= len(prev) {
+			for matched < len(prev) && prev[matched].raw == ui.logs[matched] {
+				entries[matched] = prev[matched]
+				matched++
+			}
+		} else if len(prev) == maxLogLines {
+			// Window rolled forward; find shifted overlap.
+			for offset := 1; offset <= len(prev); offset++ {
+				if offset < len(prev) && prev[offset].raw == ui.logs[0] {
+					copy(entries, prev[offset:])
+					matched = len(prev) - offset
+					break
+				}
+			}
+		}
+		for i := matched; i < len(ui.logs); i++ {
+			ui.logSeq++
+			entries[i] = logEntry{id: ui.logSeq, raw: ui.logs[i]}
+		}
+		ui.logEntries.Set(entries)
+		return
+	}
+	for i, raw := range ui.logs {
+		ui.logSeq++
+		entries[i] = logEntry{id: ui.logSeq, raw: raw}
+	}
+	ui.logEntries.Set(entries)
 }

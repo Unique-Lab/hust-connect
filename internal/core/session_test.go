@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Unique-Lab/hust-connect/internal/atrust"
 )
@@ -61,7 +62,7 @@ func TestPolicySummaryWithoutRouteDebug(t *testing.T) {
 	stack := &capturingStack{}
 	router := newSessionRouter(stack, snapshot, nil, nil)
 	defer router.Close()
-	c := &Connection{data: dataSession{router: router}, lifecycle: t.Context()}
+	c := &Connection{router: router, lifecycle: t.Context()}
 	if _, err := c.DialContext(t.Context(), "tcp", "a.example:443"); err != nil || len(stack.routes) != 1 || stack.routes[0].AppID != "ok" {
 		t.Fatalf("valid route lost: %v %v", stack.routes, err)
 	}
@@ -79,7 +80,7 @@ func TestSharedIPUsesHostnameWhenAvailable(t *testing.T) {
 	stack := &capturingStack{}
 	router := newSessionRouter(stack, mustCompilePolicy(t, r), nil, nil)
 	defer router.Close()
-	c := &Connection{data: dataSession{router: router}, lifecycle: t.Context()}
+	c := &Connection{router: router, lifecycle: t.Context()}
 	for host, want := range map[string]string{"b.example": "b", "192.0.2.8": "a"} {
 		if _, err := c.DialContext(t.Context(), "tcp", host+":443"); err != nil || stack.routes[len(stack.routes)-1].AppID != want {
 			t.Fatalf("%s: %v %v", host, stack.routes, err)
@@ -95,7 +96,7 @@ func TestReconnectReplacesPolicyAndCapture(t *testing.T) {
 		stack := &capturingStack{}
 		router := newSessionRouter(stack, mustCompilePolicy(t, r), nil, nil)
 		defer router.Close()
-		c := &Connection{data: dataSession{router: router}, lifecycle: t.Context()}
+		c := &Connection{router: router, lifecycle: t.Context()}
 		prefixes, domains := c.TUNPrefixes(), c.TUNDomains()
 		slices.Sort(domains)
 		if router.policy.generation <= previous || !slices.Equal(domains, []string{"hust.edu.cn", host, "tjmu.edu.cn"}) || !slices.Equal(prefixes, []netip.Prefix{netip.MustParsePrefix(ip + "/32")}) {
@@ -116,7 +117,7 @@ func TestProxyNeverRetriesDeniedPublicTCPDirect(t *testing.T) {
 	r := policyResponse(t, `{"accessModel":"L3VPN","id":"denied-tcp","addressList":[{"host":"210.42.108.232","protocol":"tcp","port":"443"}]}`)
 	router := newSessionRouter(tunTestVPN{t: t}, mustCompilePolicy(t, r), nil, nil)
 	defer router.Close()
-	c := &Connection{data: dataSession{router: router}, lifecycle: t.Context()}
+	c := &Connection{router: router, lifecycle: t.Context()}
 	if _, err := c.DialContext(t.Context(), "tcp", "210.42.108.232:443"); !errors.Is(err, atrust.ErrTCPTunnelConnectionNotAllowed) {
 		t.Fatalf("denied: %v", err)
 	}
@@ -137,7 +138,7 @@ func TestEmptyAndInvalidPolicies(t *testing.T) {
 		direct := errors.New("direct")
 		router := newSessionRouter(nil, snapshot, func(context.Context, string, string) (net.Conn, error) { return nil, direct }, nil)
 		defer router.Close()
-		c := &Connection{data: dataSession{router: router}, lifecycle: t.Context()}
+		c := &Connection{router: router, lifecycle: t.Context()}
 		if _, err := c.DialContext(t.Context(), "tcp", "192.0.2.1:443"); !errors.Is(err, direct) {
 			t.Fatalf("empty policy: %v", err)
 		}
@@ -175,5 +176,49 @@ func TestMappedIPv4PolicyRange(t *testing.T) {
 	p := mustCompilePolicy(t, raw)
 	if got := p.ip.TUNPrefixes(); !slices.Equal(got, []netip.Prefix{netip.MustParsePrefix("192.0.2.0/24")}) {
 		t.Fatalf("mapped /120 capture: %v", got)
+	}
+}
+
+func TestRunTUNPreservesDeviceErrors(t *testing.T) {
+	readErr := errors.New("device read failed")
+	closeErr := errors.New("device close failed")
+	router := newRouter(nil, nil, nil, nil)
+	defer router.Close()
+	connection := &Connection{lifecycle: t.Context(), router: router, tunReady: true}
+	device := &failedTUNDevice{readErr: readErr, closeErr: closeErr}
+	err := connection.RunTUN(t.Context(), device, TUNOptions{
+		LocalAddr:    netip.MustParseAddr("192.0.2.1"),
+		DNS:          netip.MustParseAddr("192.0.2.53"),
+		DomainPrefix: netip.MustParsePrefix("198.18.0.0/24"),
+	}, nil)
+	var cleanup *TUNCloseError
+	if !errors.As(err, &cleanup) || !errors.Is(cleanup, closeErr) || errors.Is(cleanup, readErr) || !errors.Is(err, readErr) || device.closes != 1 {
+		t.Fatalf("RunTUN returned %v and device closed %d times", err, device.closes)
+	}
+}
+
+type failedTUNDevice struct {
+	PacketDevice
+	readErr, closeErr error
+	closes            int
+}
+
+func (*failedTUNDevice) MTU() uint32                           { return 1400 }
+func (device *failedTUNDevice) ReadPacket([]byte) (int, error) { return 0, device.readErr }
+func (device *failedTUNDevice) Close() error {
+	device.closes++
+	return device.closeErr
+}
+
+func TestRunTUNRejectsEmptyRead(t *testing.T) {
+	router := newRouter(nil, nil, nil, nil)
+	defer router.Close()
+	c := &Connection{lifecycle: t.Context(), router: router, tunReady: true}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	dev := &failedTUNDevice{}
+	err := c.RunTUN(ctx, dev, TUNOptions{LocalAddr: netip.MustParseAddr("192.0.2.1"), DNS: netip.MustParseAddr("192.0.2.53"), DomainPrefix: netip.MustParsePrefix("198.18.0.0/24")}, nil)
+	if err == nil || errors.Is(err, context.DeadlineExceeded) || dev.closes != 1 {
+		t.Fatalf("empty read: err=%v closes=%d", err, dev.closes)
 	}
 }

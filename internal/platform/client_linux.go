@@ -249,7 +249,7 @@ func (Platform) Open(ctx context.Context, prefixes []netip.Prefix, domains []str
 	if err != nil {
 		return Attachment{}, err
 	}
-	return Attachment{Packets: device, MTU: deviceMTU, DNS: dnsAddr, DomainPrefix: domainPrefix}, nil
+	return Attachment{Packets: device, Name: deviceName, MTU: deviceMTU, LocalAddr: linkPrefix.Addr(), DNS: dnsAddr, DomainPrefix: domainPrefix}, nil
 }
 
 type helperProcess struct {

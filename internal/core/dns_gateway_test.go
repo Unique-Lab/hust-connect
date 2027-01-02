@@ -4,7 +4,9 @@ package core
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
+	"io"
 	"net"
 	"net/netip"
 	"slices"
@@ -15,6 +17,7 @@ import (
 
 	"github.com/Unique-Lab/hust-connect/internal/atrust"
 	"github.com/Unique-Lab/hust-connect/internal/dnsutil"
+	"golang.org/x/net/dns/dnsmessage"
 )
 
 type dnsTestStack struct {
@@ -41,8 +44,26 @@ func (s *dnsTestStack) dial(ctx context.Context, ip netip.Addr, port int, route 
 	return testDNSAnswers(netip.MustParseAddr("192.0.2.7"), netip.MustParseAddr("192.0.2.8")), nil
 }
 
-func (s *dnsTestStack) dialVPN(ctx context.Context, _ string, dest netip.AddrPort, d routeDecision) (net.Conn, error) {
-	return s.dial(ctx, dest.Addr(), int(dest.Port()), d.resource)
+func (s *dnsTestStack) DialTCP(ctx context.Context, dest netip.AddrPort, route atrust.TCPRoute) (net.Conn, error) {
+	return s.dial(ctx, dest.Addr(), int(dest.Port()), route)
+}
+
+func (s *dnsTestStack) QueryDNS(ctx context.Context, ip netip.Addr, route atrust.L3Route, query []byte) ([]byte, error) {
+	conn, err := s.dial(ctx, ip, 53, atrust.TCPRoute{AppID: route.AppID, NodeGroupID: route.NodeGroupID})
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Close()
+	if _, err := conn.Write(append(binary.BigEndian.AppendUint16(nil, uint16(len(query))), query...)); err != nil {
+		return nil, err
+	}
+	var frame [2]byte
+	if _, err := io.ReadFull(conn, frame[:]); err != nil {
+		return nil, err
+	}
+	resp := make([]byte, binary.BigEndian.Uint16(frame[:]))
+	_, err = io.ReadFull(conn, resp)
+	return resp, err
 }
 
 func TestGatewayDNSFailoverAndCachedAddressSet(t *testing.T) {
@@ -190,4 +211,123 @@ func TestLookupTUNHostRejectsMultipleTrailingDots(t *testing.T) {
 func dnsResource(server, protocol string) indexedResource {
 	ip := netip.MustParseAddr(server)
 	return testIPRange(ip, ip, policyRule{AppID: server, Protocol: protocol, PortMin: 53, PortMax: 53})
+}
+
+func TestWireLookupMatchesQuestionAndAlias(t *testing.T) {
+	for _, wrong := range []bool{false, true} {
+		lookup := lookupA(func(_ context.Context, b []byte) ([]byte, error) {
+			var m dnsmessage.Message
+			if err := m.Unpack(b); err != nil {
+				return nil, err
+			}
+			m.Response = true
+			alias := dnsmessage.MustNewName("alias.example.")
+			other := dnsmessage.MustNewName("other.example.")
+			m.Answers = []dnsmessage.Resource{
+				{Header: dnsmessage.ResourceHeader{Name: other, Class: dnsmessage.ClassINET}, Body: &dnsmessage.AResource{A: [4]byte{192, 0, 2, 9}}},
+				{Header: dnsmessage.ResourceHeader{Name: m.Questions[0].Name, Class: dnsmessage.ClassINET}, Body: &dnsmessage.CNAMEResource{CNAME: alias}},
+				{Header: dnsmessage.ResourceHeader{Name: alias, Class: dnsmessage.ClassINET}, Body: &dnsmessage.AResource{A: [4]byte{192, 0, 2, 8}}},
+			}
+			if wrong {
+				m.Questions[0].Name = other
+			}
+			return m.Pack()
+		})
+		ips, err := lookup(t.Context(), "host.example.")
+		if wrong {
+			if err == nil || dnsutil.IsNegativeAnswer(err) {
+				t.Fatal("accepted mismatched question")
+			}
+		} else if err != nil || len(ips) != 1 || ips[0].String() != "192.0.2.8" {
+			t.Fatalf("%v %v", ips, err)
+		}
+	}
+}
+
+func (r *Router) resolve(ctx context.Context, host, network string, port int) ([]netip.Addr, *DomainResource, error) {
+	rule := r.policy.domain.SelectTunnel(host, network, port)
+	ips, err := r.resolveHost(ctx, host, rule, false)
+	return ips, rule, err
+}
+
+func TestGatewayDNSConfigAndFailureModes(t *testing.T) {
+	staticIP := netip.MustParseAddr("192.0.2.77")
+	externalIP := netip.MustParseAddr("198.51.100.88")
+	baseRule := policyRule{AppID: "domain", Protocol: "tcp", PortMin: 443, PortMax: 443}
+	domains := DomainResources{
+		"dyn.example":    {{policyRule: baseRule}},
+		"static.example": {{policyRule: baseRule, Addresses: []netip.Addr{staticIP}}},
+	}
+
+	t.Run("empty config fails cleanly without affecting static or external", func(t *testing.T) {
+		r := newRouterWithUnderlay(&dnsTestStack{}, nil, domains, nil, nil, &net.Resolver{
+			PreferGo: true,
+			Dial: func(context.Context, string, string) (net.Conn, error) {
+				return testDNSAnswers(externalIP), nil
+			},
+		})
+		defer r.Close()
+
+		if ips, _, err := r.resolve(t.Context(), "dyn.example", "tcp", 443); err == nil || len(ips) != 0 || !strings.Contains(err.Error(), "no gateway DNS server configured") {
+			t.Fatalf("empty config dyn.example = (%v, %v), want no gateway DNS server configured", ips, err)
+		}
+		if dnsutil.IsNegativeAnswer(nil) {
+			t.Fatal("unexpected negative")
+		}
+		if ips, _, err := r.resolve(t.Context(), "static.example", "tcp", 443); err != nil || len(ips) != 1 || ips[0] != staticIP {
+			t.Fatalf("static.example = (%v, %v), want %s", ips, err, staticIP)
+		}
+		if ips, _, err := r.resolve(t.Context(), "public.example.org", "tcp", 443); err != nil || len(ips) != 1 || ips[0] != externalIP {
+			t.Fatalf("public.example.org = (%v, %v), want %s", ips, err, externalIP)
+		}
+	})
+
+	t.Run("all unauthorized distinguishes ErrResourceNotFound and never dials", func(t *testing.T) {
+		stack := &dnsTestStack{}
+		servers := []string{"192.0.2.53", "192.0.2.54"}
+		r := newRouter(stack, servers, domains, buildIPIndex(nil))
+		defer r.Close()
+
+		_, _, err := r.resolve(t.Context(), "dyn.example", "tcp", 443)
+		if !errors.Is(err, atrust.ErrResourceNotFound) || dnsutil.IsNegativeAnswer(err) {
+			t.Fatalf("err = %v, want ErrResourceNotFound (non-negative)", err)
+		}
+		if !strings.Contains(err.Error(), "192.0.2.53:53") || !strings.Contains(err.Error(), "192.0.2.54:53") {
+			t.Fatalf("err missing server details: %v", err)
+		}
+		stack.mu.Lock()
+		defer stack.mu.Unlock()
+		if len(stack.routes) != 0 {
+			t.Fatalf("unauthorized DNS dialed %d times: %+v", len(stack.routes), stack.routes)
+		}
+	})
+
+	t.Run("udp truncated without tcp auth fails non-negatively without tcp dial", func(t *testing.T) {
+		var tcpDials, udpQueries int
+		lookup := lookupA(func(_ context.Context, q []byte) ([]byte, error) {
+			udpQueries++
+			var m dnsmessage.Message
+			if err := m.Unpack(q); err != nil {
+				return nil, err
+			}
+			m.Response = true
+			m.Truncated = true
+			return m.Pack()
+		})
+		r := newRouter(nil, nil, domains, buildIPIndex(nil))
+		defer r.Close()
+		r.gateways = []gatewayDNS{{server: "192.0.2.53", udp: lookup, tcp: nil}}
+
+		_, _, err := r.resolve(t.Context(), "dyn.example", "tcp", 443)
+		if err == nil || dnsutil.IsNegativeAnswer(err) || !strings.Contains(err.Error(), "invalid DNS reply") {
+			t.Fatalf("truncated reply err = %v, want non-negative invalid DNS reply", err)
+		}
+		if tcpDials != 0 || udpQueries != 1 {
+			t.Fatalf("tcpDials=%d udpQueries=%d, want 0 and 1", tcpDials, udpQueries)
+		}
+		// Must not be negatively cached.
+		if _, exists := r.resolutions["dyn.example"]; exists {
+			t.Fatal("truncated reply error was cached")
+		}
+	})
 }

@@ -130,24 +130,21 @@ func TestWaitForTCPConnectPreservesBufferedDownstreamData(t *testing.T) {
 
 func TestReadSOCKS5ConnectReplyReturnsReuseFlag(t *testing.T) {
 	reply := []byte{0x05, 0x00, 0x01, 0x01, 10, 249, 8, 102, 0x01, 0xBB}
-	status, reuse, err := readSOCKS5ConnectReply(bufio.NewReader(bytes.NewReader(reply)))
+	_, reuse, err := readBound(bufio.NewReader(bytes.NewReader(reply)), false)
 	if err != nil {
-		t.Fatalf("readSOCKS5ConnectReply() error = %v", err)
-	}
-	if status != 0x00 {
-		t.Fatalf("readSOCKS5ConnectReply() status = 0x%02X, want 0x00", status)
+		t.Fatalf("readBound() error = %v", err)
 	}
 	if !reuse {
-		t.Fatal("readSOCKS5ConnectReply() reuse = false, want true")
+		t.Fatal("readBound() reuse = false, want true")
 	}
 
 	reply[2] = 0x00
-	_, reuse, err = readSOCKS5ConnectReply(bufio.NewReader(bytes.NewReader(reply)))
+	_, reuse, err = readBound(bufio.NewReader(bytes.NewReader(reply)), false)
 	if err != nil {
-		t.Fatalf("readSOCKS5ConnectReply(non-reuse) error = %v", err)
+		t.Fatalf("readBound(non-reuse) error = %v", err)
 	}
 	if reuse {
-		t.Fatal("readSOCKS5ConnectReply() reuse = true, want false")
+		t.Fatal("readBound() reuse = true, want false")
 	}
 }
 
@@ -345,7 +342,9 @@ func TestTCPTunnelHandshakeDeadline(t *testing.T) {
 		parent, _ := ctx.Deadline()
 		start := time.Now()
 		dp := &DataPlane{ctx: t.Context(), setup: TransportSetup{
-			gateway: gatewaySnapshot{nodes: nodeSnapshot{addresses: map[string]string{"group": "node:441"}}},
+			current: func() gatewaySnapshot {
+				return gatewaySnapshot{nodes: nodeSnapshot{addresses: map[string]string{"group": "node:441"}}}
+			},
 			dialer: probeDialFunc(func(ctx context.Context, _, _ string) (net.Conn, error) {
 				got, ok := ctx.Deadline()
 				earliest := start.Add(tcpTunnelHandshakeTimeout)
@@ -403,38 +402,31 @@ func TestParseTCPTunnelAuthResponse(t *testing.T) {
 }
 
 func TestMarshalTCPTunnelAuthRequestPreservesSignedJSONBytes(t *testing.T) {
-	request := tcpTunnelAuthRequest{
-		SID:          "sid\"\\\n",
-		AppID:        "app\"\\<>&",
-		URL:          "tcp://host\n:443",
-		DeviceID:     "device",
-		UserName:     "user\"\\\n\u2026",
-		ConnectionID: "connection",
-		ProcHash:     "hash",
-		Lang:         "en-US",
-		DestAddr:     "host:443",
-		DestIP:       "192.0.2.1",
-		Env:          l3AuthEnv,
+	request := authRequest{
+		SID: "sid\"\\\n", AppID: "app\"\\<>&", URL: "tcp://host\n:443",
+		DeviceID: "device", UserName: "user\"\\\n\u2026", ConnectionID: "connection",
+		ProcHash: "hash", Lang: "en-US", DestAddr: "host:443", DestIP: "192.0.2.1",
+		Env: l3AuthEnv,
 	}
 	key := []byte("test-signing-key")
-	data, err := marshalTCPTunnelAuthRequest(request, key)
+	data, err := marshalSignedAuth(request, key)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var signed tcpTunnelAuthRequest
+	var signed authRequest
 	if err := json.Unmarshal(data, &signed); err != nil {
 		t.Fatal(err)
 	}
-	signature := signed.XRequestSig
+	sig := signed.XRequestSig
 	signed.XRequestSig = ""
 	unsigned, err := json.Marshal(signed)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if signature != auth.Signature(key, unsigned) {
+	if sig != auth.Signature(key, unsigned) {
 		t.Fatal("tcp tunnel signature does not cover canonical unsigned JSON")
 	}
-	signed.XRequestSig = signature
+	signed.XRequestSig = sig
 	want, err := json.Marshal(signed)
 	if err != nil {
 		t.Fatal(err)
@@ -445,20 +437,15 @@ func TestMarshalTCPTunnelAuthRequestPreservesSignedJSONBytes(t *testing.T) {
 }
 
 func TestMarshalTCPTunnelAuthRequestEscapesFieldsAndSignsUnsignedJSON(t *testing.T) {
-	request := tcpTunnelAuthRequest{
-		SID:         "sid",
-		AppID:       "app",
-		UserName:    "user\\\"name",
-		DestIP:      "10.75.11.237",
-		XRequestSig: "",
+	request := authRequest{
+		SID: "sid", AppID: "app", UserName: "user\\\"name", DestIP: "10.75.11.237",
 	}
 	signKey := []byte("test-signing-key")
-	data, err := marshalTCPTunnelAuthRequest(request, signKey)
+	data, err := marshalSignedAuth(request, signKey)
 	if err != nil {
-		t.Fatalf("marshalTCPTunnelAuthRequest() error = %v", err)
+		t.Fatalf("marshalSignedAuth() error = %v", err)
 	}
-
-	var decoded tcpTunnelAuthRequest
+	var decoded authRequest
 	if err := json.Unmarshal(data, &decoded); err != nil {
 		t.Fatalf("generated auth request is invalid JSON: %v", err)
 	}
@@ -468,14 +455,14 @@ func TestMarshalTCPTunnelAuthRequestEscapesFieldsAndSignsUnsignedJSON(t *testing
 	if decoded.DestIP != request.DestIP {
 		t.Fatalf("decoded destIP = %q, want %q", decoded.DestIP, request.DestIP)
 	}
-	signature := decoded.XRequestSig
+	sig := decoded.XRequestSig
 	decoded.XRequestSig = ""
 	unsigned, err := json.Marshal(decoded)
 	if err != nil {
 		t.Fatalf("json.Marshal() error = %v", err)
 	}
-	if want := auth.Signature(signKey, unsigned); signature != want {
-		t.Fatalf("signature = %q, want %q", signature, want)
+	if want := auth.Signature(signKey, unsigned); sig != want {
+		t.Fatalf("signature = %q, want %q", sig, want)
 	}
 }
 
@@ -506,7 +493,7 @@ func TestTCPTunnelAuthDestinationsMatchResourceType(t *testing.T) {
 }
 
 func TestTCPTunnelAuthRequestOmitsEmptyDestIP(t *testing.T) {
-	data, err := json.Marshal(tcpTunnelAuthRequest{DestAddr: "10.75.11.237:443"})
+	data, err := json.Marshal(fields{"destAddr": "10.75.11.237:443"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -549,7 +536,7 @@ func TestWriteTCPTunnelInitialMessagesSelectsWireHandshake(t *testing.T) {
 	initMsg := []byte("init")
 	destMsg := []byte("dest")
 	var got bytes.Buffer
-	if err := writeTCPTunnelInitialMessages(&got, initMsg, destMsg); err != nil {
+	if err := writeFull(&got, append(initMsg, destMsg...)); err != nil {
 		t.Fatal(err)
 	}
 	if got.String() != "initdest" {
@@ -792,6 +779,31 @@ func runTCPConnectExchange(t *testing.T, status byte) error {
 	return err
 }
 
+func readTCPConnectReply(_ context.Context, reader *bufio.Reader) (bool, error) {
+	var hello, authHeader [2]byte
+	if _, err := io.ReadFull(reader, hello[:]); err != nil {
+		return false, err
+	}
+	if hello != [2]byte{0x05, 0x81} {
+		return false, fmt.Errorf("unexpected tcp tunnel server hello: %02X %02X", hello[0], hello[1])
+	}
+	if _, err := io.ReadFull(reader, authHeader[:]); err != nil {
+		return false, err
+	}
+	if authHeader != [2]byte{0x53, 0x00} {
+		return false, fmt.Errorf("unexpected tcp tunnel auth response: %02X %02X", authHeader[0], authHeader[1])
+	}
+	resp, err := readSizedPayload(reader)
+	if err != nil {
+		return false, err
+	}
+	if err := parseTunnelAuthResponse("TCP", resp); err != nil {
+		return false, err
+	}
+	_, reuse, err := readBound(reader, false)
+	return reuse, err
+}
+
 func waitForTCPConnect(ctx context.Context, conn net.Conn, reader *bufio.Reader) error {
 	return withHandshakeDeadline(ctx, conn, func() error {
 		_, err := readTCPConnectReply(ctx, reader)
@@ -950,7 +962,8 @@ func TestTCPHandshakeRejectionChecksTarget(t *testing.T) {
 		}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			c := newSessionTestClient()
+			c := NewControl(ControlOptions{})
+			c.setSessionSID("old", nil)
 			defer c.Close()
 			c.publishNodes(nodeSnapshot{addresses: map[string]string{"group": "old.example:441"}})
 			client, peer := net.Pipe()
@@ -969,7 +982,7 @@ func TestTCPHandshakeRejectionChecksTarget(t *testing.T) {
 				_, _ = server.Write(msg)
 			}()
 			dp := NewDataPlane(t.Context(), &TransportSetup{
-				updates: c.updates, tunnelTLS: c.tunnelTLSConfig(),
+				current: c.snapshot, tunnelTLS: c.tunnelTLSConfig(),
 				dialer: probeDialFunc(func(context.Context, string, string) (net.Conn, error) { return client, nil }),
 			})
 			defer dp.Close()
@@ -1139,15 +1152,15 @@ func (w *limitedErrorWriter) Write(p []byte) (int, error) {
 }
 
 func BenchmarkMarshalTCPTunnelAuthRequest(b *testing.B) {
-	request := tcpTunnelAuthRequest{
+	request := authRequest{
 		SID: "sid", AppID: "app", URL: "tcp://192.0.2.1:443", DeviceID: "device",
 		ConnectionID: "connection", ProcHash: "hash", UserName: "user", Lang: "en-US",
-		DestAddr: "192.0.2.1:443", DestIP: "192.0.2.1", Env: tunnelEnv("google-chrome-stable", "/usr/bin/google-chrome-stable"),
+		DestAddr: "192.0.2.1:443", DestIP: "192.0.2.1", Env: chromeTunnelEnv,
 	}
 	key := []byte("0123456789abcdef0123456789abcdef")
 	b.ReportAllocs()
 	for b.Loop() {
-		if _, err := marshalTCPTunnelAuthRequest(request, key); err != nil {
+		if _, err := marshalSignedAuth(request, key); err != nil {
 			b.Fatal(err)
 		}
 	}

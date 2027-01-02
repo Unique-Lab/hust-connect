@@ -30,13 +30,16 @@ if [[ ${HUST_CONNECT_E2E_TUN:-0} == 1 ]]; then
   mkdir -p "$report"
   [[ ! -e $report/summary.json ]]
   echo '{"status":"ERROR","failure_stage":"vm"}' > "$report/summary.json"
+  commit=$(git rev-parse HEAD)
+  [[ -z ${GITHUB_SHA:-} || $commit == "$GITHUB_SHA" ]]
+  version=$(bash scripts/version.sh)
   scripts/e2e/tun-vm.sh "$tmp/$name" | tee "$tmp/console"
-  grep -Fx "hust-connect $BUILD_ID" "$tmp/console"
+  grep -Fx "hust-connect $version" "$tmp/console"
   grep '^--- PASS:' "$tmp/console" > "$report/results.log"
   sed -n 's/^.*EVENT {/{/p' "$tmp/console" | jq -c '{case_id,seq,elapsed_ms,component,event,flow_id,outcome}' > "$report/events.jsonl"
   test -s "$report/events.jsonl"
   elapsed=$(awk '/^--- PASS: TestCLITUN / {gsub(/[^0-9.]/,"",$4); print int($4*1000+0.5)}' "$report/results.log")
-  jq -n -L scripts/e2e --argjson elapsed "$elapsed" --arg commit "$(git rev-parse HEAD)" --arg build "$BUILD_ID" --arg archive "$hash" \
+  jq -n -L scripts/e2e --argjson elapsed "$elapsed" --arg commit "$commit" --arg build "$BUILD_ID" --arg archive "$hash" \
     --arg cli "$(sha256sum "$cli" | cut -d' ' -f1)" --arg helper "$(sha256sum "$tmp/$name/hust-connect-tun" | cut -d' ' -f1)" \
     'include "manifest";
     {status:"PASS",suite:suite_version,seed:null,full:false,platform:"linux",arch:"amd64",isolation:"qemu-no-nic",commit:$commit,

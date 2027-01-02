@@ -165,7 +165,7 @@ func openTUN(ctx context.Context, platform VPNPlatform, campus, local []netip.Pr
 		}
 		return nil, core.TUNOptions{}, err
 	}
-	return tunDevice{file}, core.TUNOptions{DNS: dns, FallbackDNS: fallback, DomainPrefix: domain}, nil
+	return tunDevice{file}, core.TUNOptions{LocalAddr: link.Addr(), DNS: dns, FallbackDNS: fallback, DomainPrefix: domain}, nil
 }
 
 func reservedPrefix(campus, local []netip.Prefix) netip.Prefix {

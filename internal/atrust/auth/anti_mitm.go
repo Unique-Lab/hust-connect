@@ -84,7 +84,7 @@ func verifySangforChallenge(data antiMITMAttackData) error {
 	plainText := pkcs7Pad([]byte(data.Challenge), aes.BlockSize)
 	cipherText := make([]byte, len(plainText))
 	cipher.NewCBCEncrypter(block, material[aes.BlockSize:]).CryptBlocks(cipherText, plainText)
-	actual := strings.ToUpper(hex.EncodeToString(cipherText))
+	actual := upperHex(cipherText)
 
 	if subtle.ConstantTimeCompare([]byte(actual), []byte(data.EncryptedChallenge)) != 1 {
 		return fmt.Errorf("aTrust anti-MITM challenge mismatch")
@@ -119,7 +119,7 @@ func sangforMITMSignature(data antiMITMAttackData) (string, error) {
 
 func sangforSignatureKey(data antiMITMAttackData) []byte {
 	first := sha256.Sum256([]byte(data.DevicePubKeyMod + data.DevicePubKeyExp + sangforSignatureSalt))
-	secondInput := strings.ToUpper(hex.EncodeToString(first[:])) + data.Challenge
+	secondInput := upperHex(first[:]) + data.Challenge
 	second := sha256.Sum256([]byte(secondInput))
 	key := make([]byte, sha256.Size)
 	for i := range key {
@@ -132,7 +132,7 @@ func sangforSignatureKey(data antiMITMAttackData) []byte {
 func Signature(key, message []byte) string {
 	mac := hmac.New(sha256.New, key)
 	_, _ = mac.Write(message)
-	return strings.ToUpper(hex.EncodeToString(mac.Sum(nil)))
+	return upperHex(mac.Sum(nil))
 }
 
 func sangforNonce() string {
@@ -146,7 +146,7 @@ func sangforNonce() string {
 		}
 	}
 	nonce := sangforNonceBytes(&sangforNonceGenerator.state, 32)
-	return strings.ToUpper(hex.EncodeToString(nonce))
+	return upperHex(nonce)
 }
 
 func sangforNonceBytes(state *uint64, size int) []byte {
@@ -255,8 +255,10 @@ func verifySangforCertificateIdentity(peerCertificates []*x509.Certificate, data
 	}
 
 	actual := sangforCertificateDigest(peerCertificates[0].Raw)
-	return fmt.Errorf("aTrust anti-MITM certificate mismatch: got %s", strings.ToUpper(hex.EncodeToString(actual)))
+	return fmt.Errorf("aTrust anti-MITM certificate mismatch: got %s", upperHex(actual))
 }
+
+func upperHex(b []byte) string { return strings.ToUpper(hex.EncodeToString(b)) }
 
 func antiMITMCertificateDigests(data antiMITMAttackData) [][]byte {
 	encodedCertificates := []string{data.RSACert, data.SM2EncCert}

@@ -9,16 +9,13 @@ import (
 	"encoding/json"
 	"strings"
 	"sync/atomic"
-
-	"github.com/Unique-Lab/hust-connect/internal/log"
 )
 
 type ClientResource struct {
-	Generation     uint64   `json:"-"`
-	DNSServers     []string `json:"-"`
-	NodeGroupCount int      `json:"-"`
-	nodes          nodeCatalog
-	Data           struct {
+	Generation uint64   `json:"-"`
+	DNSServers []string `json:"-"`
+	nodes      nodeCatalog
+	Data       struct {
 		AppList struct {
 			Data struct {
 				AppInfo []struct {
@@ -83,7 +80,6 @@ func ParseResource(resource []byte, server string) (*ClientResource, error) {
 	generation := resourceGeneration.Add(1)
 	var clientResource ClientResource
 	if err := json.Unmarshal(resource, &clientResource); err != nil {
-		log.RouteDebugf("stage=policy_parse generation=%d status=failed reason=invalid_json", generation)
 		return nil, err
 	}
 
@@ -98,7 +94,7 @@ func ParseResource(resource []byte, server string) (*ClientResource, error) {
 	}
 	clientResource.Generation = generation
 	clientResource.nodes = clientResource.nodeCatalog(server)
-	clientResource.NodeGroupCount = len(clientResource.nodes.groups)
+
 	return &clientResource, nil
 }
 
@@ -119,7 +115,6 @@ func (r *ClientResource) nodeCatalog(server string) nodeCatalog {
 			}
 			address, ok := normalizeNodeAddress(address)
 			if !ok {
-				log.RouteDebugf("stage=policy_node generation=%d reason=invalid_address", r.Generation)
 				continue
 			}
 			switch strings.ToLower(addressInfo.Type) {
@@ -127,8 +122,6 @@ func (r *ClientResource) nodeCatalog(server string) nodeCatalog {
 				addresses.WAN = append(addresses.WAN, address)
 			case "lan":
 				addresses.LAN = append(addresses.LAN, address)
-			default:
-				log.RouteDebugf("stage=policy_node generation=%d reason=unsupported_type", r.Generation)
 			}
 		}
 		nodes.groups[nodeGroup.ID] = addresses

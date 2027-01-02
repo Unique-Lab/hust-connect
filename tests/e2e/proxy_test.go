@@ -66,7 +66,7 @@ func TestCLIUpgrade(t *testing.T) {
 }
 
 func TestCLIStopSetup(t *testing.T) {
-	for _, phase := range [][2]string{{"gateway", "resume"}, {"gateway", "resources"}, {"node", "probing"}, {"node", "vip_requested"}} {
+	for _, phase := range [][2]string{{"gateway", "resume"}, {"gateway", "resources"}, {"node", "probing"}} {
 		t.Run(phase[1], func(t *testing.T) {
 			l := newLab(t)
 			l.events.pause = phase[0] + "/" + phase[1]

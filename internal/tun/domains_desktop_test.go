@@ -15,8 +15,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"testing"
-
-	"github.com/Unique-Lab/hust-connect/internal/netstack"
 )
 
 func TestPersistentDomainReservations(t *testing.T) {
@@ -115,7 +113,7 @@ func TestDomainStoreCorruptionClosesDevice(t *testing.T) {
 		t.Fatal(err)
 	}
 	err = Run(t.Context(), badStoreDevice{}, opts, func() { t.Fatal("corrupt state accepted") }, 0, nil, nil, nil)
-	var cleanup *netstack.TUNCloseError
+	var cleanup *TUNCloseError
 	if !errors.As(err, &cleanup) || !errors.Is(err, errInvalidStore) {
 		t.Fatalf("startup failure: %v", err)
 	}

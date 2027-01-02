@@ -74,13 +74,6 @@ func enqueueRouteEvent(event string) {
 	}
 }
 
-// RouteDebugf logs policy diagnostics. Arguments must already be redacted.
-func RouteDebugf(format string, args ...any) {
-	if RouteDebugEnabled() {
-		enqueueRouteEvent("route " + fmt.Sprintf(format, args...))
-	}
-}
-
 // StartRouteTrace attaches one correlation ID to a flow and its retries.
 func StartRouteTrace(ctx context.Context, source string, generation uint64) context.Context {
 	if !RouteDebugEnabled() || RouteTraceEnabled(ctx) {

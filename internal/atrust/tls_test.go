@@ -29,7 +29,7 @@ func TestHandshakeCancellationInterruptsInitialWrite(t *testing.T) {
 	go func() {
 		result <- withHandshakeDeadline(ctx, conn, func() error {
 			close(started)
-			return writeTCPTunnelInitialMessages(conn, []byte("auth"), []byte("destination"))
+			return writeFull(conn, append([]byte("auth"), []byte("destination")...))
 		})
 	}()
 	<-started

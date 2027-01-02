@@ -141,8 +141,8 @@ func (s *scenario) connect(t *testing.T) *process {
 	p.ready(t)
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
-	if !s.events.wait(ctx, "node", "vip") || s.events.count("gateway", "resources") == 0 {
-		t.Fatal("missing VIP or resources")
+	if !s.events.wait(ctx, "node", "probe") || s.events.count("gateway", "resources") == 0 {
+		t.Fatal("missing node probe or resources")
 	}
 	return p
 }

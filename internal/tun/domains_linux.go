@@ -13,8 +13,6 @@ import (
 
 const reservationFlags = unix.O_NOFOLLOW | unix.O_NONBLOCK
 
-func lockReservations(f *os.File) error { return unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB) }
-
 func privateStore(info os.FileInfo) bool { return info.Mode().Perm()&0077 == 0 }
 
 func syncStoreDir(dir string) error {

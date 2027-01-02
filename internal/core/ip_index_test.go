@@ -43,27 +43,16 @@ func TestTunnelCandidateReportUsesSelectionRank(t *testing.T) {
 		testIPRange(netip.MustParseAddr("192.0.2.0"), ip, policyRule{AppID: "last-tcp", PortMin: 443, PortMax: 443, Protocol: "tcp"}),
 		testIPRange(netip.MustParseAddr("192.0.2.9"), netip.MustParseAddr("192.0.2.16"), policyRule{AppID: "outside", PortMin: 443, PortMax: 443, Protocol: "tcp"}),
 	})
-	report := map[string]Candidate{}
-	winner, found := index.SelectTunnel(ip, "tcp", 443, func(candidate Candidate) {
-		report[candidate.AppID] = candidate
-	})
+	winner, found := index.MatchTunnel(ip, "tcp", 443)
 	if !found || winner.AppID != "first-tcp" {
 		t.Fatalf("got %q, want first TCP tunnel rule", winner.AppID)
 	}
-	if len(report) != 5 || report["port-mismatch"].Result != "port_mismatch" || report["udp"].Result != "protocol_mismatch" {
-		t.Fatalf("candidate results = %+v", report)
-	}
-	first := report["first-tcp"]
-	if !first.Matched() || first.IPWidth != 9 || first.RuleOrder != 2 ||
-		!first.Rank.Before(report["last-tcp"].Rank) || !report["last-tcp"].Rank.Before(report["l3"].Rank) {
-		t.Fatalf("candidate ranks = %+v", report)
-	}
 }
 
-func TestL3ICMPMatchesAllWithoutPort(t *testing.T) {
+func TestAllRequiresMatchingPort(t *testing.T) {
 	ip := netip.MustParseAddr("192.0.2.1")
 	index := buildIPIndex(IPIndex{testIPRange(ip, ip, policyRule{AppID: "ping", Protocol: "all", PortMin: 80, PortMax: 80})})
-	if route, ok := matchL3IPResource(index, ip, "icmp", -1); !ok || route.AppID != "ping" {
+	if route, ok := index.MatchTunnel(ip, "icmp", -1); ok {
 		t.Fatalf("ICMP route = %+v, matched %v", route, ok)
 	}
 }
@@ -124,29 +113,28 @@ func TestTunnelIndexMatchesLinearGatewayOrder(t *testing.T) {
 	}
 }
 
-func TestIndexReportsEveryCoveringRange(t *testing.T) {
+func TestIndexMatchesFirstCoveringRange(t *testing.T) {
 	// Exercise both ends of IPv4, duplicate intervals and a wide rule hidden
-	// behind shorter, nested ranges. Check all candidates, not only the winner.
+	// behind shorter, nested ranges.
 	const last = ^uint32(0)
 	rules := IPIndex{
-		{start: 0, end: last}, {start: 17, end: 20}, {start: 1, end: 22},
-		{start: 17, end: 20}, {start: 4, end: 9}, {start: last, end: last},
-		{start: 0, end: 0}, {start: 8, end: 17}, {start: 17, end: 19},
+		{policyRule: policyRule{AppID: "a0", Protocol: "tcp", PortMin: 443, PortMax: 443}, start: 0, end: last},
+		{policyRule: policyRule{AppID: "a1", Protocol: "tcp", PortMin: 443, PortMax: 443}, start: 17, end: 20},
+		{policyRule: policyRule{AppID: "a2", Protocol: "tcp", PortMin: 443, PortMax: 443}, start: 1, end: 22},
+		{policyRule: policyRule{AppID: "a3", Protocol: "tcp", PortMin: 443, PortMax: 443}, start: 17, end: 20},
+		{policyRule: policyRule{AppID: "a4", Protocol: "tcp", PortMin: 443, PortMax: 443}, start: 4, end: 9},
+		{policyRule: policyRule{AppID: "a5", Protocol: "tcp", PortMin: 443, PortMax: 443}, start: last, end: last},
+		{policyRule: policyRule{AppID: "a6", Protocol: "tcp", PortMin: 443, PortMax: 443}, start: 0, end: 0},
+		{policyRule: policyRule{AppID: "a7", Protocol: "tcp", PortMin: 443, PortMax: 443}, start: 8, end: 17},
+		{policyRule: policyRule{AppID: "a8", Protocol: "tcp", PortMin: 443, PortMax: 443}, start: 17, end: 19},
 	}
 	index := buildIPIndex(slices.Clone(rules))
 	for _, ip := range []uint32{0, 1, 4, 8, 9, 10, 16, 17, 18, 19, 20, 21, 22, 23, last - 1, last} {
 		var packed [4]byte
 		binary.BigEndian.PutUint32(packed[:], ip)
-		got := make([]int, len(rules))
-		index.SelectTunnel(netip.AddrFrom4(packed), "tcp", 443, func(c Candidate) { got[c.RuleOrder]++ })
-		for j, r := range rules {
-			want := 0
-			if r.start <= ip && ip <= r.end {
-				want = 1
-			}
-			if got[j] != want {
-				t.Fatalf("address %d, rule %d: got %d reports, want %d", ip, j, got[j], want)
-			}
+		got, ok := index.MatchTunnel(netip.AddrFrom4(packed), "tcp", 443)
+		if !ok || got.AppID != "a0" {
+			t.Fatalf("address %d: got (%q, %v), want (\"a0\", true)", ip, got.AppID, ok)
 		}
 	}
 }
@@ -179,4 +167,45 @@ func BenchmarkIndexNestedCover(b *testing.B) {
 			b.Fatal("lost covering rule")
 		}
 	}
+}
+
+// Reproduces the offline baseline scale (~130 IP index records across 16 CIDRs
+// with 7 repeated port groups each) and compares MatchTunnel against a linear scan.
+func BenchmarkIndexBaselineDistribution(b *testing.B) {
+	var rules IPIndex
+	for seg := range 16 {
+		lo := testIPv4(10, byte(seg), 0, 0)
+		hi := testIPv4(10, byte(seg), 255, 255)
+		for g := range 7 {
+			p := uint16(80 + g*100)
+			rules = append(rules, testIPRange(lo, hi, policyRule{
+				AppID: fmt.Sprintf("seg-%d-g-%d", seg, g), Protocol: "tcp", PortMin: p, PortMax: p + 10,
+			}))
+		}
+	}
+	for i := range 18 {
+		ip := testIPv4(192, 0, 2, byte(i+1))
+		rules = append(rules, testIPRange(ip, ip, policyRule{
+			AppID: fmt.Sprintf("host-%d", i), Protocol: "tcp", PortMin: 443, PortMax: 443,
+		}))
+	}
+	index := buildIPIndex(slices.Clone(rules))
+	hit := testIPv4(10, 15, 128, 1)
+	miss := testIPv4(198, 51, 100, 1)
+	b.Run("hit", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			if got, ok := index.MatchTunnel(hit, "tcp", 685); !ok || got.AppID != "seg-15-g-6" {
+				b.Fatalf("hit = (%+v, %t)", got, ok)
+			}
+		}
+	})
+	b.Run("miss", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			if _, ok := index.MatchTunnel(miss, "tcp", 443); ok {
+				b.Fatal("unexpected miss match")
+			}
+		}
+	})
 }

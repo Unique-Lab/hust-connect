@@ -18,7 +18,7 @@ import (
 	"golang.org/x/net/dns/dnsmessage"
 )
 
-const flowRequest = `{"sid":"s","appId":"l3","conntrackHash":17,"ip":{"atype":2048,"srcAddr":"198.51.100.2","srcPort":12345,"destAddr":"192.0.2.20","destPort":8090,"protocol":6}}`
+const flowRequest = `{"sid":"s","appId":"l3","conntrackHash":17,"ip":{"atype":2048,"srcAddr":"198.51.100.2","srcPort":12345,"destAddr":"202.114.0.131","destPort":53,"protocol":17}}`
 
 func TestL3Contract(t *testing.T) {
 	v := &virtualCampus{sid: "s", host: "lab.test", record: func(string) {}}
@@ -29,11 +29,14 @@ func TestL3Contract(t *testing.T) {
 			ConnectToken  string
 		}
 	}
-	if err != nil || json.Unmarshal(reply, &got) != nil || got.Data.ConntrackHash != 17 || got.Data.ConnectToken != token || token == "" || flow.DestPort != 8090 {
+	if err != nil || json.Unmarshal(reply, &got) != nil || got.Data.ConntrackHash != 17 || got.Data.ConnectToken != token || token == "" || flow.DestPort != 53 {
 		t.Fatal("invalid auth reply", err)
 	}
-	if _, _, _, err := v.authorize([]byte(strings.Replace(flowRequest, "192.0.2.20", "192.0.2.99", 1))); err == nil {
+	if _, _, _, err := v.authorize([]byte(strings.Replace(flowRequest, "202.114.0.131", "192.0.2.99", 1))); err == nil {
 		t.Error("unknown destination allowed")
+	}
+	if _, _, _, err := v.authorize([]byte(strings.Replace(flowRequest, `"protocol":17`, `"protocol":6`, 1))); err == nil {
+		t.Fatal("L3 TCP allowed")
 	}
 	query := dnsmessage.Message{Header: dnsmessage.Header{ID: 7}, Questions: []dnsmessage.Question{{Name: dnsmessage.MustNewName("lab.test."), Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET}}}
 	data, err := query.Pack()

@@ -84,8 +84,6 @@ func (e *SetupError) Unwrap() error { return e.Err }
 type Control struct {
 	publicationMu sync.Mutex // serializes the two refresh writers
 	current       atomic.Pointer[gatewaySnapshot]
-	updates       chan gatewaySnapshot
-	nodesChanged  chan struct{}
 
 	lifecycleCtx       context.Context
 	lifecycleCancel    context.CancelCauseFunc
@@ -105,8 +103,7 @@ func NewControl(options ControlOptions) *Control {
 	}
 	lifecycleCtx, lifecycleCancel := context.WithCancelCause(parent)
 	return &Control{
-		updates:          make(chan gatewaySnapshot, 1),
-		nodesChanged:     make(chan struct{}, 1),
+
 		underlayDialer:   options.UnderlayDialer,
 		rootCAs:          options.RootCAs,
 		tunnelServerName: options.TunnelServerName,
@@ -223,15 +220,13 @@ func (c *Control) setup(options SetupOptions) (*ClientResource, *TransportSetup,
 		c.startNodeRefresh(prepared.resources.nodes, tls, options.BestNodesRefreshInterval)
 	}
 	return prepared.resources, &TransportSetup{
-		gateway: initial, updates: c.updates, nodesChanged: c.nodesChanged,
-		vip: prepared.vip, identity: prepared.identity, zeroRTT: zeroRTT, dialer: c.underlayDialer, tunnelTLS: tls,
+		current: c.snapshot, identity: prepared.identity, zeroRTT: zeroRTT, dialer: c.underlayDialer, tunnelTLS: tls,
 	}, nil
 }
 
 type preparedSession struct {
 	resources *ClientResource
 	identity  tunnelIdentity
-	vip       net.IP
 	sid       string
 	nodes     nodeSnapshot
 }
@@ -282,13 +277,9 @@ func (c *Control) loginAndPrepare(ctx context.Context, sess *auth.Session, optio
 	if err := options.report(ctx, SetupTunnel); err != nil {
 		return login, preparedSession{}, err
 	}
-	vip, err := initialVIP(ctx, c.underlayDialer, tunnelTLS, selected, snapshot.SID)
-	if err != nil {
-		return login, preparedSession{}, &SetupError{Stage: SetupTunnel, Err: err}
-	}
 	identity := tunnelIdentity{username: login.Username, deviceID: data.DeviceID, connectionID: buildConnectionID(data.DeviceID)}
 	rand.Read(identity.signKey[:])
-	return login, preparedSession{resources: resources, identity: identity, vip: vip, sid: snapshot.SID, nodes: selected}, nil
+	return login, preparedSession{resources: resources, identity: identity, sid: snapshot.SID, nodes: selected}, nil
 }
 
 func resolveServerVersionInfo(cached, fetched []byte, fetchErr error) ([]byte, error) {
@@ -311,4 +302,108 @@ func randMACAddress() string {
 	rand.Read(mac)
 	mac[0] = mac[0]&0xfe | 0x02 // locally administered, unicast
 	return net.HardwareAddr(mac).String()
+}
+
+type sessionTicket struct {
+	sid        string
+	generation uint64
+}
+
+type gatewaySnapshot struct {
+	ticket     sessionTicket
+	sessionErr error
+	nodes      nodeSnapshot
+}
+
+func (c *Control) snapshot() gatewaySnapshot {
+	if current := c.current.Load(); current != nil {
+		return *current
+	}
+	return gatewaySnapshot{}
+}
+
+func (c *Control) publish(next gatewaySnapshot)                    { c.current.Store(&next) }
+func (s gatewaySnapshot) sessionSID() (sessionTicket, error)       { return s.ticket, s.sessionErr }
+func (c *Control) GatewayCheckFailed() bool                        { return c.gatewayCheckFailed.Load() }
+
+func (c *Control) setSessionSID(sid string, err error) {
+	c.publicationMu.Lock()
+	defer c.publicationMu.Unlock()
+	next := c.snapshot()
+	next.ticket = sessionTicket{sid, next.ticket.generation + 1}
+	next.sessionErr = err
+	c.publish(next)
+}
+
+func (c *Control) startSessionRefresh(refresh func(context.Context) (auth.LoginResult, error), data auth.ClientAuthData, save func([]byte, bool) error, interval time.Duration) {
+	c.workers.Go(func() {
+		timer := time.NewTimer(interval)
+		defer timer.Stop()
+		for {
+			select {
+			case <-c.lifecycleCtx.Done():
+				return
+			case <-timer.C:
+			}
+			ticket := c.snapshot().ticket
+			snapshot, err := refresh(c.lifecycleCtx)
+			if c.lifecycleCtx.Err() != nil {
+				return
+			}
+			if errors.Is(err, auth.ErrSessionInvalid) {
+				cause := fmt.Errorf("aTrust session maintenance: %w", err)
+				c.setSessionSID("", cause)
+				c.lifecycleCancel(cause)
+				return
+			}
+			if err != nil {
+				c.recordRefresh(false)
+				log.Warnf("session", "aTrust session refresh failed, retrying")
+				timer.Reset(min(interval, time.Minute))
+				continue
+			}
+			c.setSessionSID(snapshot.SID, nil)
+			c.recordRefresh(true)
+			log.Infof("session", "aTrust session refreshed (SID changed: %t)", ticket.sid != snapshot.SID)
+			data.Cookies = snapshot.Cookies
+			if err := saveSession(data, save, true); err != nil {
+				log.Warnf("session", "Failed to save refreshed aTrust cookies: %v", err)
+			}
+			timer.Reset(interval)
+		}
+	})
+}
+
+func saveSession(data auth.ClientAuthData, save func([]byte, bool) error, resumed bool) error {
+	if save == nil {
+		return nil
+	}
+	encoded, err := json.Marshal(data)
+	if err != nil {
+		return err
+	}
+	return save(encoded, resumed)
+}
+
+type RefreshSnapshot struct {
+	Count       uint64
+	LastSuccess time.Time
+	Failed      bool
+}
+
+func (c *Control) recordRefresh(success bool) {
+	next := c.SessionRefresh()
+	next.Failed = !success
+	if success {
+		next.Count++
+		next.LastSuccess = time.Now()
+	}
+	c.refresh.Store(&next)
+}
+
+func (c *Control) SessionRefresh() RefreshSnapshot {
+	if s := c.refresh.Load(); s != nil {
+		return *s
+	}
+	return RefreshSnapshot{}
 }

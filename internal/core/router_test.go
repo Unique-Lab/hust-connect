@@ -37,6 +37,10 @@ func TestDialUsesOneDomainRuleAcrossAddresses(t *testing.T) {
 	}
 }
 
+func (s *capturingStack) QueryDNS(context.Context, netip.Addr, atrust.L3Route, []byte) ([]byte, error) {
+	return nil, errors.New("unexpected DNS query")
+}
+
 func TestMatchedVPNDomainCannotDialDirect(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -61,6 +65,15 @@ func TestMatchedVPNDomainCannotDialDirect(t *testing.T) {
 	}
 }
 
+type routeKind string
+
+const (
+	routeDirect routeKind = "direct"
+	routeTCP    routeKind = "atrust_tcp"
+	routeL3     routeKind = "atrust_l3"
+	routeReject routeKind = "reject"
+)
+
 type capturingStack struct {
 	routes        []atrust.TCPRoute
 	ips           []netip.Addr
@@ -68,9 +81,9 @@ type capturingStack struct {
 	failFirst     bool
 }
 
-func (s *capturingStack) dialVPN(_ context.Context, _ string, dest netip.AddrPort, d routeDecision) (net.Conn, error) {
-	s.lastTransport = d.kind
-	ip, route := dest.Addr(), d.resource
+func (s *capturingStack) DialTCP(_ context.Context, dest netip.AddrPort, route atrust.TCPRoute) (net.Conn, error) {
+	s.lastTransport = routeTCP
+	ip := dest.Addr()
 	s.routes = append(s.routes, route)
 	s.ips = append(s.ips, ip)
 	if s.failFirst && len(s.routes) == 1 {
@@ -154,6 +167,12 @@ func TestRouteDispatch(t *testing.T) {
 			defer router.Close()
 			address := net.JoinHostPort(tc.host, strconv.Itoa(tc.port))
 			_, err := router.dialContext(context.Background(), tc.network, address)
+			if tc.want == routeL3 {
+				if !errors.Is(err, ErrUnsupportedL3Transport) || stack.lastTransport != "" {
+					t.Fatalf("unsupported L3 forwarded: %v %v", stack.lastTransport, err)
+				}
+				return
+			}
 			if tc.want == routeReject {
 				if err == nil || !strings.Contains(err.Error(), "requires IPv4") || stack.lastTransport != "" {
 					t.Fatalf("rejection executed %s and returned %v", stack.lastTransport, err)
@@ -185,7 +204,11 @@ func TestDialPreservesScopedIPv6(t *testing.T) {
 
 type discardVPN struct{}
 
-func (discardVPN) dialVPN(context.Context, string, netip.AddrPort, routeDecision) (net.Conn, error) {
+func (discardVPN) DialTCP(context.Context, netip.AddrPort, atrust.TCPRoute) (net.Conn, error) {
+	return nil, nil
+}
+
+func (discardVPN) QueryDNS(context.Context, netip.Addr, atrust.L3Route, []byte) ([]byte, error) {
 	return nil, nil
 }
 
@@ -205,4 +228,70 @@ func BenchmarkRouteDial(b *testing.B) {
 			}
 		})
 	}
+}
+
+func TestRouterDenialFallbackAndUpstreamToggle(t *testing.T) {
+	publicIP := netip.MustParseAddr("198.51.100.10")
+	cidrStart := netip.MustParseAddr("198.51.100.0")
+	cidrEnd := netip.MustParseAddr("198.51.100.255")
+	adjIP := netip.MustParseAddr("198.51.101.0")
+
+	index := buildIPIndex(IPIndex{
+		testIPRange(cidrStart, cidrEnd, policyRule{AppID: "cidr-first", Protocol: "tcp", PortMin: 80, PortMax: 443}),
+		testIPRange(cidrStart, cidrEnd, policyRule{AppID: "cidr-dup", Protocol: "tcp", PortMin: 80, PortMax: 443}),
+	})
+
+	var directCalls, upstreamCalls, vpnCalls int
+	denyVPN := &denyOnceVPN{calls: &vpnCalls}
+	r := newRouterWithUnderlay(denyVPN, nil, nil, index, func(context.Context, string, string) (net.Conn, error) {
+		directCalls++
+		return nil, nil
+	}, nil)
+	defer r.Close()
+
+	// Explicit deny with allowDeniedFallback=true falls back to direct for public IPv4 TCP with empty host.
+	_, err := r.dial(t.Context(), "tcp4", "", netip.AddrPortFrom(publicIP, 443), true)
+	if err != nil || vpnCalls != 1 || directCalls != 1 {
+		t.Fatalf("fallback on deny: err=%v vpn=%d direct=%d, want nil, 1, 1", err, vpnCalls, directCalls)
+	}
+
+	// Explicit deny with allowDeniedFallback=false does NOT fall back.
+	vpnCalls, directCalls = 0, 0
+	_, err = r.dial(t.Context(), "tcp4", "", netip.AddrPortFrom(publicIP, 443), false)
+	if !errors.Is(err, atrust.ErrTCPTunnelConnectionNotAllowed) || vpnCalls != 1 || directCalls != 0 {
+		t.Fatalf("no-fallback on deny: err=%v vpn=%d direct=%d", err, vpnCalls, directCalls)
+	}
+
+	// Adjacent address and port outside CIDR range bypass VPN directly.
+	for _, dst := range []netip.AddrPort{
+		netip.AddrPortFrom(adjIP, 443),
+		netip.AddrPortFrom(cidrStart, 79),
+		netip.AddrPortFrom(cidrEnd, 444),
+	} {
+		vpnCalls, directCalls = 0, 0
+		if _, err := r.dial(t.Context(), "tcp4", "", dst, false); err != nil || vpnCalls != 0 || directCalls != 1 {
+			t.Fatalf("%s: err=%v vpn=%d direct=%d, want direct only", dst, err, vpnCalls, directCalls)
+		}
+	}
+
+	// Upstream proxy intercepts unmatched non-campus TCP hostnames directly.
+	r.upstream = func(context.Context, string, string) (net.Conn, error) {
+		upstreamCalls++
+		return nil, nil
+	}
+	vpnCalls, directCalls, upstreamCalls = 0, 0, 0
+	if _, err := r.dialContext(t.Context(), "tcp", "ordinary.example.org:443"); err != nil || upstreamCalls != 1 || vpnCalls != 0 || directCalls != 0 {
+		t.Fatalf("upstream host: err=%v upstream=%d vpn=%d direct=%d", err, upstreamCalls, vpnCalls, directCalls)
+	}
+}
+
+type denyOnceVPN struct{ calls *int }
+
+func (d *denyOnceVPN) DialTCP(context.Context, netip.AddrPort, atrust.TCPRoute) (net.Conn, error) {
+	*d.calls++
+	return nil, atrust.ErrTCPTunnelConnectionNotAllowed
+}
+
+func (d *denyOnceVPN) QueryDNS(context.Context, netip.Addr, atrust.L3Route, []byte) ([]byte, error) {
+	return nil, errors.New("unexpected DNS")
 }
