@@ -94,7 +94,7 @@ func TestRunTUNPacketFlows(t *testing.T) {
 	defer router.Close()
 	session, disconnect := context.WithCancelCause(ctx)
 	defer disconnect(nil)
-	connection := &Connection{lifecycle: session, data: dataSession{router: router, tunReady: true}}
+	connection := &Connection{lifecycle: session, router: router, tunReady: true}
 
 	device, os := net.Pipe()
 	defer os.Close()
@@ -303,23 +303,6 @@ func assertTUNFallbackTrace(t *testing.T, ctx context.Context, events <-chan str
 	}
 }
 
-func TestRunTUNPreservesDeviceErrors(t *testing.T) {
-	readErr := errors.New("device read failed")
-	closeErr := errors.New("device close failed")
-	router := newRouter(nil, nil, nil, nil)
-	defer router.Close()
-	connection := &Connection{lifecycle: t.Context(), data: dataSession{router: router, tunReady: true}}
-	device := &failedTUNDevice{readErr: readErr, closeErr: closeErr}
-	err := connection.RunTUN(t.Context(), device, TUNOptions{
-		DNS:          netip.MustParseAddr("192.0.2.53"),
-		DomainPrefix: netip.MustParsePrefix("198.18.0.0/24"),
-	}, nil)
-	var cleanup *TUNCloseError
-	if !errors.As(err, &cleanup) || !errors.Is(cleanup, closeErr) || errors.Is(cleanup, readErr) || !errors.Is(err, readErr) || device.closes != 1 {
-		t.Fatalf("RunTUN returned %v and device closed %d times", err, device.closes)
-	}
-}
-
 func TestTUNDNSCampusFailureStaysInCampusView(t *testing.T) {
 	for _, server := range []string{"192.0.2.53", "192.0.2.54"} {
 		t.Run(server, func(t *testing.T) { testCampusFailure(t, netip.MustParseAddr(server)) })
@@ -335,7 +318,7 @@ func testCampusFailure(t *testing.T, server netip.Addr) {
 	defer router.Close()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	connection := &Connection{lifecycle: ctx, data: dataSession{router: router, tunReady: true}}
+	connection := &Connection{lifecycle: ctx, router: router, tunReady: true}
 	device, appLink := net.Pipe()
 	defer appLink.Close()
 	dnsIP := netip.MustParseAddr("192.0.2.53")
@@ -377,18 +360,6 @@ func testCampusFailure(t *testing.T, server netip.Addr) {
 	if reply.RCode != dnsmessage.RCodeServerFailure || len(reply.Answers) != 0 {
 		t.Fatalf("unexpected DNS result for unavailable campus view: %+v", reply)
 	}
-}
-
-type failedTUNDevice struct {
-	tunTestDevice
-	readErr, closeErr error
-	closes            int
-}
-
-func (device *failedTUNDevice) ReadPacket([]byte) (int, error) { return 0, device.readErr }
-func (device *failedTUNDevice) Close() error {
-	device.closes++
-	return device.closeErr
 }
 
 type tunTestDevice struct{ net.Conn }
@@ -487,7 +458,7 @@ func TestTUNDNSQueries(t *testing.T) {
 	started := make(chan struct{}, 2)
 	stopped := make(chan struct{}, 2)
 	server := func(secondary bool) lookupIPFunc {
-		return gatewayLookup(func(ctx context.Context, _ string) (net.Conn, error) {
+		return gatewayLookup(func(ctx context.Context) (net.Conn, error) {
 			return testDNSPeer(func(peer net.Conn, msg *dnsmessage.Message) {
 				switch msg.Questions[0].Name.String() {
 				case "slow-udp.hust.edu.cn.", "slow-tcp.hust.edu.cn.":
@@ -512,7 +483,7 @@ func TestTUNDNSQueries(t *testing.T) {
 	}
 	first, second := server(false), server(true)
 	router.campusDNS = []gatewayDNS{{server: "first", udp: first}, {server: "second", tcp: second}}
-	connection := &Connection{lifecycle: ctx, data: dataSession{router: router, tunReady: true}}
+	connection := &Connection{lifecycle: ctx, router: router, tunReady: true}
 	device, link := net.Pipe()
 	defer link.Close()
 	dnsIP := netip.MustParseAddr("192.0.2.53")

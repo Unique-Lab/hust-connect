@@ -149,12 +149,9 @@ func TestLookupIPWithTCPFallbackHedgesSlowUDP(t *testing.T) {
 	}
 
 	started := time.Now()
-	ips, udpFailed, err := lookupIPWithTCPFallback(context.Background(), "slow.example", udp, tcp, 10*time.Millisecond)
+	ips, err := lookupIPWithTCPFallback(context.Background(), "slow.example", udp, tcp, 10*time.Millisecond)
 	if err != nil {
 		t.Fatalf("lookupIPWithTCPFallback() error = %v", err)
-	}
-	if udpFailed {
-		t.Fatal("slow UDP was hedged, not proven failed")
 	}
 	if len(ips) != 1 || ips[0] != want {
 		t.Fatalf("lookup result = %v, want %s", ips, want)
@@ -180,9 +177,9 @@ func TestLookupIPWithTCPFallbackKeepsFastUDP(t *testing.T) {
 		return nil, errors.New("unexpected TCP lookup")
 	}
 
-	ips, udpFailed, err := lookupIPWithTCPFallback(context.Background(), "fast.example", udp, tcp, time.Second)
-	if err != nil || udpFailed || len(ips) != 1 || ips[0] != want {
-		t.Fatalf("lookup result = %v, udpFailed=%v, err=%v", ips, udpFailed, err)
+	ips, err := lookupIPWithTCPFallback(context.Background(), "fast.example", udp, tcp, time.Second)
+	if err != nil || len(ips) != 1 || ips[0] != want {
+		t.Fatalf("lookup result = %v, err=%v", ips, err)
 	}
 	select {
 	case <-tcpCalled:
@@ -191,7 +188,7 @@ func TestLookupIPWithTCPFallbackKeepsFastUDP(t *testing.T) {
 	}
 }
 
-func TestLookupIPWithTCPFallbackMarksUDPFailure(t *testing.T) {
+func TestLookupIPWithTCPFallbackStartsImmediatelyOnUDPFailure(t *testing.T) {
 	want := netip.MustParseAddr("192.0.2.12")
 	udp := func(context.Context, string) ([]netip.Addr, error) {
 		return nil, errors.New("UDP unavailable")
@@ -200,9 +197,11 @@ func TestLookupIPWithTCPFallbackMarksUDPFailure(t *testing.T) {
 		return []netip.Addr{want}, nil
 	}
 
-	ips, udpFailed, err := lookupIPWithTCPFallback(context.Background(), "failed.example", udp, tcp, time.Second)
-	if err != nil || !udpFailed || len(ips) != 1 || ips[0] != want {
-		t.Fatalf("lookup result = %v, udpFailed=%v, err=%v", ips, udpFailed, err)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	ips, err := lookupIPWithTCPFallback(ctx, "failed.example", udp, tcp, time.Hour)
+	if err != nil || len(ips) != 1 || ips[0] != want {
+		t.Fatalf("lookup result = %v, err=%v", ips, err)
 	}
 }
 
@@ -241,7 +240,7 @@ func TestCloseJoinsResolverAndRejectsLateAnswer(t *testing.T) {
 func TestDNSHealthTracksLiveQueries(t *testing.T) {
 	r := testDNSResolver(failingLookup, nil)
 	defer r.Close()
-	c := &Connection{control: &atrust.Control{}, data: dataSession{router: r, stack: &atrust.DataPlane{}}}
+	c := &Connection{control: &atrust.Control{}, router: r, transport: &atrust.DataPlane{}}
 	lookup := func(name string, want bool) {
 		t.Helper()
 		_, _, err := r.LookupTUNHost(t.Context(), name)
@@ -252,7 +251,7 @@ func TestDNSHealthTracksLiveQueries(t *testing.T) {
 	server := "192.0.2.53"
 	r.policy.ip = buildIPIndex(IPIndex{dnsResource(server, "udp")})
 	live := func(empty bool) {
-		r.stack = &dnsTestStack{noRecords: empty}
+		r.vpn = &dnsTestStack{noRecords: empty}
 		r.gateways = r.newGatewayDNS(server)
 	}
 	live(true)

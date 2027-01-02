@@ -49,10 +49,10 @@ func TestTunnelCandidateReportUsesSelectionRank(t *testing.T) {
 	}
 }
 
-func TestL3ICMPMatchesAllWithoutPort(t *testing.T) {
+func TestAllRequiresMatchingPort(t *testing.T) {
 	ip := netip.MustParseAddr("192.0.2.1")
 	index := buildIPIndex(IPIndex{testIPRange(ip, ip, policyRule{AppID: "ping", Protocol: "all", PortMin: 80, PortMax: 80})})
-	if route, ok := index.MatchTunnel(ip, "icmp", -1); !ok || route.AppID != "ping" {
+	if route, ok := index.MatchTunnel(ip, "icmp", -1); ok {
 		t.Fatalf("ICMP route = %+v, matched %v", route, ok)
 	}
 }

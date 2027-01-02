@@ -10,8 +10,10 @@ import (
 	"encoding/binary"
 	"io"
 	"net"
+	"net/http"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestParseUpstreamProxy(t *testing.T) {
@@ -177,5 +179,36 @@ func TestRouterForwardsNonCampusHostToUpstreamWithoutDNS(t *testing.T) {
 	}
 	if upstreamTarget != "" {
 		t.Fatalf("campus host bypassed DNS/IP policy and went to upstream: %q", upstreamTarget)
+	}
+}
+
+func TestUpstreamHTTPConnectCancellation(t *testing.T) {
+	client, proxy := net.Pipe()
+	defer proxy.Close()
+	proxy.SetReadDeadline(time.Now().Add(2 * time.Second))
+	dial, err := newUpstreamDialer("http://127.0.0.1:7890", func(context.Context, string, string) (net.Conn, error) {
+		return client, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := dial(ctx, "tcp", "example.test:443")
+		done <- err
+	}()
+	if _, err := http.ReadRequest(bufio.NewReader(proxy)); err != nil {
+		t.Fatal(err)
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if err != context.Canceled {
+			t.Fatalf("CONNECT cancellation: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("cancel did not interrupt CONNECT")
 	}
 }

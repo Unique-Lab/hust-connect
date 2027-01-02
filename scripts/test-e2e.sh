@@ -55,6 +55,10 @@ if [[ -n ${HUST_CONNECT_E2E_ARCHIVE:-} ]]; then
   archive=$(sha256sum "$HUST_CONNECT_E2E_ARCHIVE" | cut -d' ' -f1)
 fi
 commit=$(git rev-parse HEAD 2>/dev/null || echo unknown)
+expected_version=
+if [[ -n ${BUILD_ID:-} ]]; then
+  expected_version=$(bash scripts/version.sh)
+fi
 metadata=$(go version -m "$tmp/cli")
 grep -Fq GOARCH=amd64 <<<"$metadata"
 grep -Fq GOOS=linux <<<"$metadata"
@@ -116,7 +120,7 @@ offline() {
     --ro-bind "$tmp/resolv.conf" /etc/resolv.conf --setenv HOME /tmp/home \
     --setenv HUST_CONNECT_E2E_BINARY /cli --setenv HUST_CONNECT_E2E_SEED "$seed" \
     --setenv HUST_CONNECT_E2E_NIGHTLY "$nightly" \
-    --setenv EXPECTED_BUILD "${BUILD_ID:-}" \
+    --setenv EXPECTED_VERSION "$expected_version" \
     -- bash --noprofile --norc -ec '
       echo "PREFLIGHT identity"
       [[ $EUID != 0 && ! -e /run && ! -e /var/run ]]
@@ -131,8 +135,8 @@ offline() {
       echo "PREFLIGHT version"
       version=$(/cli --version)
       [[ $version =~ ^hust-connect[[:space:]][a-zA-Z0-9._-]+$ ]]
-      echo "PREFLIGHT build-id"
-      [[ -z $EXPECTED_BUILD || $version == "hust-connect $EXPECTED_BUILD" ]]
+      echo "PREFLIGHT display-version"
+      [[ -z $EXPECTED_VERSION || $version == "hust-connect $EXPECTED_VERSION" ]]
       echo "$version"
       if [[ $HUST_CONNECT_E2E_DESKTOP == 1 ]]; then
         echo "PREFLIGHT desktop-tools"
@@ -161,7 +165,7 @@ jq -c -L scripts/e2e '
   | .case_id as $name
   | .case_id = (((scenarios + desktop_cases + gui_cases)[] | select(.name == ($name | split("/")[0])) | .id) // $name)
 ' "$tmp/raw.jsonl" > "$report/events.jsonl"
-jq -s -L scripts/e2e --arg build "$build" --arg commit "$commit" --arg binary "$binary" \
+jq -s -L scripts/e2e --arg build "${BUILD_ID:-$build}" --arg commit "$commit" --arg binary "$binary" \
   --arg archive "$archive" --arg seed "$seed" --arg nightly "$nightly" --arg run "$run" \
   --arg gui_hash "$gui_hash" --arg desktop "$desktop" --argjson exit "$status" --argjson full "$full" --argjson count "$count" \
   -f scripts/e2e/report.jq "$tmp/raw.jsonl" > "$tmp/summary.json"

@@ -634,6 +634,19 @@ func (c sheetColors) primary(name string, action func()) ui.Element {
 	return ui.ButtonBase().Label(name).Style(c.key(nil), s.Height(44), centered, titleFont).OnClick(action).Children(func() { ui.Text(name) })
 }
 
+func (c sheetColors) advanced(advanced *ui.Signal[bool], summary func() string) {
+	ui.ButtonBase().Label("高级设置").Expanded(advanced.Get).Style(s.Height(30), s.Direction(s.Horizontal), s.Align(s.Center), s.TextColor(c.dim), s.FontSize(14)).OnClick(func() { advanced.Set(!advanced.Peek()) }).Children(func() {
+		ui.Text(summary)
+		ui.Spacer()
+		ui.Text(func() string {
+			if advanced.Get() {
+				return "收起"
+			}
+			return "高级设置 ›"
+		})
+	})
+}
+
 func (w *sessionWindow) login(c sheetColors) {
 	locked := !w.editable()
 	method, path := ui.NewSignal(w.prefs.Login), ui.NewSignal(w.prefs.Browser)
@@ -651,26 +664,17 @@ func (w *sessionWindow) login(c sheetColors) {
 	advanced := ui.NewSignal(path.Peek() != "")
 	ui.Show(func() bool { return method.Get() == "browser" }, func() {
 		name, exe := hustauth.DetectBrowser()
-		ui.ButtonBase().Label("高级设置").Expanded(advanced.Get).Style(s.Height(30), s.Direction(s.Horizontal), s.Align(s.Center), s.TextColor(c.dim), s.FontSize(14)).OnClick(func() { advanced.Set(!advanced.Peek()) }).Children(func() {
-			ui.Text(func() string {
-				if path.Get() == "" {
-					if exe != "" {
-						return "自动使用 " + name
-					}
-					if name != "" {
-						return "仅找到 " + name
-					}
-					return "未找到可用浏览器"
+		c.advanced(advanced, func() string {
+			if path.Get() == "" {
+				if exe != "" {
+					return "自动使用 " + name
 				}
-				return "自定义浏览器路径"
-			})
-			ui.Spacer()
-			ui.Text(func() string {
-				if advanced.Get() {
-					return "收起"
+				if name != "" {
+					return "仅找到 " + name
 				}
-				return "高级设置 ›"
-			})
+				return "未找到可用浏览器"
+			}
+			return "自定义浏览器路径"
 		})
 		if exe == "" {
 			ui.Show(func() bool { return path.Get() == "" && message.Get() == "" }, func() {
@@ -738,20 +742,11 @@ func (w *sessionWindow) ports(c sheetColors) {
 	}
 	field("HTTP 端口", strconv.Itoa(defaultHTTPPort), httpText)
 	field("SOCKS5 端口", strconv.Itoa(defaultSOCKSPort), socksText)
-	ui.ButtonBase().Label("高级设置").Expanded(advanced.Get).Style(s.Height(30), s.Direction(s.Horizontal), s.Align(s.Center), s.TextColor(c.dim), s.FontSize(14)).OnClick(func() { advanced.Set(!advanced.Peek()) }).Children(func() {
-		ui.Text(func() string {
-			if strings.TrimSpace(upstreamText.Get()) != "" {
-				return "已设置上游"
-			}
-			return "直连（无上游）"
-		})
-		ui.Spacer()
-		ui.Text(func() string {
-			if advanced.Get() {
-				return "收起"
-			}
-			return "高级设置 ›"
-		})
+	c.advanced(advanced, func() string {
+		if strings.TrimSpace(upstreamText.Get()) != "" {
+			return "已设置上游"
+		}
+		return "直连（无上游）"
 	})
 	ui.Show(advanced.Get, func() {
 		field("上游代理", "留空直连，如 http://127.0.0.1:7890", upstreamText)

@@ -16,7 +16,7 @@ import (
 	"testing"
 )
 
-const l3Policy = `{"id":"l3","nodeGroupId":"major","accessModel":"L3VPN","enableTCPPrefL3":true,"addressList":[
+const l3Policy = `{"id":"l3","nodeGroupId":"major","accessModel":"L3VPN","addrPretend":false,"enableTCPPrefL3":false,"addressList":[
  {"protocol":"all","host":"202.114.0.131","port":"53"},
  {"protocol":"all","host":"202.114.0.242","port":"53"},
  {"protocol":"all","host":"192.0.2.53","port":"53"},
@@ -37,7 +37,7 @@ func l3Scenario(t *testing.T, mode string) (*scenario, string) {
 	s := setup(t, l, false, v)
 	s.g.setPolicy(l3Policy, gatewayDNS)
 	t.Cleanup(func() {
-		if l.dns.count(host) != 0 || l.events.count("node", "node_error") != 0 || l.events.count("l3", "dns_error") != 0 || l.events.count("l3", "service_error") != 0 {
+		if l.dns.count(host) != 0 || l.events.count("node", "node_error") != 0 || l.events.count("l3", "dns_error") != 0 || l.events.count("l3", "unexpected_flow") != 0 {
 			t.Error("unexpected DNS leak or peer error")
 		}
 	})
@@ -85,7 +85,7 @@ func TestCLIDNSViews(t *testing.T) {
 			if mode == "gateway" {
 				want, wrong = wrong, want
 			}
-			if l.events.count("l3", want+"/udp") != 1 || l.events.count("l3", wrong+"/udp")+l.events.count("l3", wrong+"/tcp") != 0 || l.events.count("service", "hit") != 2 || l.events.count("node", "tcp") != 1 || l.dns.count("portal.campus.test") != 0 {
+			if l.events.count("l3", want+"/udp") != 1 || l.events.count("l3", wrong+"/udp")+l.events.count("l3", wrong+"/tcp") != 0 || l.events.count("service", "hit") != 2 || l.events.count("node", "tcp") != 2 || l.dns.count("portal.campus.test") != 0 {
 				t.Fatal("incorrect DNS view or route")
 			}
 		})
@@ -149,7 +149,7 @@ func TestCLIDNSMulti(t *testing.T) {
 	s.stop(t, p)
 	// Keep the service route but revoke the DNS resources before resuming.
 	// A stale cached answer would still reach the HTTP endpoint.
-	s.g.setPolicy(`{"id":"l3","nodeGroupId":"major","accessModel":"L3VPN","enableTCPPrefL3":true,"addressList":[{"protocol":"tcp","host":"192.0.2.20","port":"8090"}]}`, "")
+	s.g.setPolicy(`{"id":"l3","nodeGroupId":"major","accessModel":"L3VPN","enableTCPPrefL3":false,"addressList":[{"protocol":"tcp","host":"192.0.2.20","port":"8090"}]}`, "")
 	p = s.connect(t)
 	client := proxyClient(l.http)
 	defer client.CloseIdleConnections()
@@ -166,19 +166,16 @@ func TestCLIDNSMulti(t *testing.T) {
 
 func TestCLIRouting(t *testing.T) {
 	l, _ := l3Lab(t, "gateway")
-	for _, tc := range []struct {
-		target, path string
-		tcp, l3      int
-	}{
-		{"192.0.2.10:8080", "/tcp", 1, 0},
-		{"192.0.2.20:8090", "/l3", 0, 1},
-		{"a.dynamic.test:8090", "/wildcard", 0, 1},
+	for _, tc := range []struct{ target, path string }{
+		{"192.0.2.10:8080", "/tcp"},
+		{"192.0.2.20:8090", "/ip"},
+		{"a.dynamic.test:8090", "/wildcard"},
 	} {
-		beforeTCP, beforeL3 := l.events.count("node", "tcp"), l.events.count("l3", "service_authorized")
+		before := l.events.count("node", "tcp")
 		if err := l3Fetch(l, tc.target, tc.path); err != nil {
 			t.Fatal(err)
 		}
-		if l.events.count("node", "tcp")-beforeTCP != tc.tcp || l.events.count("l3", "service_authorized")-beforeL3 != tc.l3 {
+		if l.events.count("node", "tcp") != before+1 {
 			t.Fatalf("wrong transport for %s", tc.target)
 		}
 	}
@@ -201,10 +198,10 @@ func TestCLIRouting(t *testing.T) {
 			t.Fatalf("wrong direct route for %s", host)
 		}
 	}
-	if l.events.count("public", "hit") != 3 || l.events.count("l3", "service_authorized") != 2 {
-		t.Fatal("unexpected direct or L3 flow count")
+	if l.events.count("public", "hit") != 3 {
+		t.Fatal("unexpected direct flow count")
 	}
-	if l.dns.count("public.test") == 0 || l.events.count("node", "tcp") != 1 || l.events.count("service", "hit") != 3 || l.events.count("l3", gatewayDNS+"/udp") != 1 {
+	if l.dns.count("public.test") == 0 || l.events.count("node", "tcp") != 3 || l.events.count("service", "hit") != 3 || l.events.count("l3", gatewayDNS+"/udp") != 1 {
 		t.Fatal("incorrect routing")
 	}
 }

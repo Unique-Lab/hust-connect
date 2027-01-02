@@ -135,7 +135,7 @@ func TestL3TunnelAcceptsTCPOnlyWhenResourcePrefersL3(t *testing.T) {
 		testIPRange(destination, destination, policyRule{PortMin: 443, PortMax: 443, Protocol: "tcp", AppID: "l3-app", EnableTCPPrefL3: true}),
 	}
 	resource, ok := buildIPIndex(resources[1:]).MatchTunnel(destination, "tcp", 443)
-	if !ok || resource.AppID != "l3-app" || resource.vpnDecision("tcp").kind != routeL3 {
+	if !ok || resource.AppID != "l3-app" || !resource.EnableTCPPrefL3 {
 		t.Fatalf("L3 match = (%#v, %t), want l3-app", resource, ok)
 	}
 }

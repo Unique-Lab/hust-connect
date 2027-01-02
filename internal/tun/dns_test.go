@@ -14,6 +14,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/Unique-Lab/hust-connect/internal/dnsutil"
 	"golang.org/x/net/dns/dnsmessage"
 )
 
@@ -113,13 +114,13 @@ func TestDNSBlockedPublicQueries(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if err := writeDNS(client, packet, udp); err != nil {
+				if err := dnsutil.WriteMessage(client, packet, udp); err != nil {
 					t.Fatal(err)
 				}
 			}
 			check := func(id uint16, code dnsmessage.RCode, answers int) {
 				t.Helper()
-				packet, err := readDNS(client, make([]byte, 512), udp)
+				packet, err := dnsutil.ReadMessage(client, make([]byte, 512), udp)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -189,13 +190,13 @@ func TestDNSServeConnTCPHalfClose(t *testing.T) {
 				dns.serveConn(ctx, "tcp", server, forward)
 			}()
 			_ = client.SetDeadline(time.Now().Add(2 * time.Second))
-			if err := writeDNS(client, pressureQuery(t, campus+"."), false); err != nil {
+			if err := dnsutil.WriteMessage(client, pressureQuery(t, campus+"."), false); err != nil {
 				t.Fatal(err)
 			}
 			if err := client.(*net.TCPConn).CloseWrite(); err != nil {
 				t.Fatal(err)
 			}
-			packet, err := readDNS(client, make([]byte, 512), false)
+			packet, err := dnsutil.ReadMessage(client, make([]byte, 512), false)
 			if err != nil {
 				t.Fatal(err)
 			}

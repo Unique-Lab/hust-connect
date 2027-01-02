@@ -33,7 +33,7 @@ func TestPlaneTermination(t *testing.T) {
 				defer cancel(nil)
 				control := atrust.NewControl(atrust.ControlOptions{Context: parent})
 				packets := &failingPackets{done: make(chan struct{}), cause: errors.New("reader")}
-				c := joinPlanes(control, dataSession{stack: packets, router: &Router{}})
+				c := joinPlanes(control, packets, &Router{}, false)
 				if c.Health().TrackedFlows != 3 {
 					t.Fatal("missing data metrics")
 				}

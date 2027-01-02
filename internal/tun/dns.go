@@ -207,29 +207,54 @@ func (dns *tunDNS) answerA(ctx context.Context, reply *dnsmessage.Message, quest
 	}
 }
 
-// Acquire narrow limits first so blocked TCP readers cannot occupy UDP
-// capacity. A nil per-connection limit denotes a datagram.
-func (dns *tunDNS) start(ctx context.Context, workers *sync.WaitGroup, packet []byte, pending chan struct{}, send func([]byte)) {
-	limits := []chan struct{}{dns.slots}
-	if pending != nil {
-		limits = []chan struct{}{pending, dns.tcpSlots, dns.slots}
+type dnsLimits []chan struct{}
+
+func (dns *tunDNS) limits(udp bool, pending chan struct{}) dnsLimits {
+	if udp {
+		return dnsLimits{dns.slots}
 	}
-	release := func(held []chan struct{}) {
-		for _, slot := range held {
-			<-slot
-		}
+	if pending == nil {
+		return dnsLimits{dns.tcpSlots, dns.slots}
 	}
+	return dnsLimits{pending, dns.tcpSlots, dns.slots}
+}
+
+// Acquire narrow limits first. A nil cancellation channel requests immediate admission.
+func (limits dnsLimits) acquire(done <-chan struct{}) bool {
 	for i, slot := range limits {
-		select {
-		case slot <- struct{}{}:
-		case <-ctx.Done():
-			release(limits[:i])
-			return
+		if done == nil {
+			select {
+			case slot <- struct{}{}:
+				continue
+			default:
+			}
+		} else {
+			select {
+			case slot <- struct{}{}:
+				continue
+			case <-done:
+			}
 		}
+		limits[:i].release()
+		return false
+	}
+	return true
+}
+
+func (limits dnsLimits) release() {
+	for _, slot := range limits {
+		<-slot
+	}
+}
+
+func (dns *tunDNS) start(ctx context.Context, workers *sync.WaitGroup, packet []byte, pending chan struct{}, send func([]byte)) {
+	limits := dns.limits(pending == nil, pending)
+	if !limits.acquire(ctx.Done()) {
+		return
 	}
 	reply, host := dnsReply(packet)
 	workers.Go(func() {
-		defer release(limits)
+		defer limits.release()
 		send(dns.answer(ctx, reply, host, pending == nil))
 	})
 }

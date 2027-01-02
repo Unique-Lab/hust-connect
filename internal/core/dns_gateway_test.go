@@ -243,3 +243,9 @@ func TestWireLookupMatchesQuestionAndAlias(t *testing.T) {
 		}
 	}
 }
+
+func (r *Router) resolve(ctx context.Context, host, network string, port int) ([]netip.Addr, *DomainResource, error) {
+	rule := r.policy.domain.SelectTunnel(host, network, port)
+	ips, err := r.resolveHost(ctx, host, rule, false)
+	return ips, rule, err
+}

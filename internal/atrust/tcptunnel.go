@@ -110,6 +110,10 @@ func (c *tcpTunnelConn) Read(b []byte) (int, error) {
 	if c.raw {
 		return c.reader.Read(b)
 	}
+	return c.readFrame(b)
+}
+
+func (c *tcpTunnelConn) readFrame(b []byte) (int, error) {
 	rem, err := c.nextFrame()
 	if err != nil {
 		return 0, err
@@ -120,6 +124,12 @@ func (c *tcpTunnelConn) Read(b []byte) (int, error) {
 		err = io.ErrUnexpectedEOF
 	}
 	return n, err
+}
+
+func (c *tcpTunnelConn) writeFrame(frame []byte) error {
+	frame[0], frame[1] = 1, 0
+	binary.BigEndian.PutUint16(frame[2:4], uint16(len(frame)-4))
+	return writeFull(c.Conn, frame)
 }
 
 func (c *tcpTunnelConn) Write(b []byte) (int, error) {
@@ -137,10 +147,8 @@ func (c *tcpTunnelConn) Write(b []byte) (int, error) {
 	for written < len(b) {
 		chunkSize := min(len(b)-written, 0xFFFF)
 		frame := buf.payload[:4+chunkSize]
-		frame[0], frame[1] = 1, 0
-		binary.BigEndian.PutUint16(frame[2:4], uint16(chunkSize))
 		copy(frame[4:], b[written:written+chunkSize])
-		if err := writeFull(c.Conn, frame); err != nil {
+		if err := c.writeFrame(frame); err != nil {
 			return written, err
 		}
 		written += chunkSize
@@ -158,15 +166,7 @@ func (c *tcpTunnelConn) WriteTo(w io.Writer) (int64, error) {
 	defer framePool.Put(buf)
 	var total int64
 	for {
-		rem, err := c.nextFrame()
-		if err != nil {
-			if err == io.EOF {
-				return total, nil
-			}
-			return total, err
-		}
-		n, readErr := c.reader.Read(buf.payload[:min(rem, len(buf.payload))])
-		c.remaining -= n
+		n, readErr := c.readFrame(buf.payload)
 		for written := 0; written < n; {
 			m, err := w.Write(buf.payload[written:n])
 			if m > 0 {
@@ -181,9 +181,6 @@ func (c *tcpTunnelConn) WriteTo(w io.Writer) (int64, error) {
 			}
 		}
 		if readErr != nil {
-			if c.remaining > 0 && readErr == io.EOF {
-				return total, io.ErrUnexpectedEOF
-			}
 			if readErr == io.EOF {
 				return total, nil
 			}
@@ -205,10 +202,8 @@ func (c *tcpTunnelConn) ReadFrom(r io.Reader) (int64, error) {
 		n, readErr := r.Read(buf.payload[4:])
 		if n > 0 {
 			frame := buf.payload[:4+n]
-			frame[0], frame[1] = 1, 0
-			binary.BigEndian.PutUint16(frame[2:4], uint16(n))
 			c.writeMu.Lock()
-			err := writeFull(c.Conn, frame)
+			err := c.writeFrame(frame)
 			c.writeMu.Unlock()
 			if err != nil {
 				return total, err

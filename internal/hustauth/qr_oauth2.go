@@ -20,6 +20,7 @@ import (
 
 	"github.com/Unique-Lab/hust-connect/internal/authchallenge"
 	"github.com/Unique-Lab/hust-connect/internal/hustauth/caslogin"
+	"github.com/Unique-Lab/hust-connect/internal/version"
 	"github.com/boombuler/barcode/qr"
 )
 
@@ -215,7 +216,7 @@ func (s *hustQRSession) get(ctx context.Context, address string, poll bool) (*ht
 	if err != nil {
 		return nil, errors.New("invalid HUST QR login request")
 	}
-	req.Header.Set("User-Agent", "hust-connect/dev")
+	req.Header.Set("User-Agent", "hust-connect/"+version.String())
 	if poll {
 		req.Header.Set("Referer", s.login.String())
 		req.Header.Set("X-Requested-With", "XMLHttpRequest")

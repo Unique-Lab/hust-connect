@@ -12,8 +12,12 @@ android {
         applicationId = "io.github.uniquelab.hustconnect"
         minSdk = 26
         targetSdk = 36
-        versionCode = 5
-        versionName = "0.3.0"
+        versionCode = 6
+        versionName = providers.environmentVariable("VERSION").orNull
+            ?: providers.exec {
+                workingDir(rootProject.projectDir.parentFile)
+                commandLine("bash", "scripts/version.sh")
+            }.standardOutput.asText.get().trim()
 
         ndk {
             abiFilters += "arm64-v8a"

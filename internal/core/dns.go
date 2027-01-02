@@ -18,7 +18,6 @@ import (
 
 	"github.com/Unique-Lab/hust-connect/internal/atrust"
 	"github.com/Unique-Lab/hust-connect/internal/dnsutil"
-	"github.com/Unique-Lab/hust-connect/internal/tun"
 	"golang.org/x/net/dns/dnsmessage"
 )
 
@@ -35,45 +34,44 @@ var (
 
 type lookupIPFunc func(context.Context, string) ([]netip.Addr, error)
 
-func lookupIPWithTCPFallback(ctx context.Context, host string, udpLookup, tcpLookup lookupIPFunc, fallbackDelay time.Duration) ([]netip.Addr, bool, error) {
+func lookupIPWithTCPFallback(ctx context.Context, host string, udpLookup, tcpLookup lookupIPFunc, fallbackDelay time.Duration) ([]netip.Addr, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	type result struct {
 		ips []netip.Addr
 		err error
-		udp bool
 	}
 	results := make(chan result, 2)
-	lookup := func(fn lookupIPFunc, udp bool) {
+	lookup := func(fn lookupIPFunc) {
 		ips, err := fn(ctx, host)
-		results <- result{ips, err, udp}
+		results <- result{ips, err}
 	}
-	go lookup(udpLookup, true)
+	go lookup(udpLookup)
 	timer := time.NewTimer(fallbackDelay)
 	defer timer.Stop()
 	var first result
 	select {
 	case first = <-results:
 		if first.err == nil {
-			return first.ips, false, nil
+			return first.ips, nil
 		}
 	case <-timer.C:
 	case <-ctx.Done():
-		return nil, false, ctx.Err()
+		return nil, ctx.Err()
 	}
-	go lookup(tcpLookup, false)
+	go lookup(tcpLookup)
 	for {
 		select {
 		case next := <-results:
 			if next.err == nil {
-				return next.ips, first.udp, nil
+				return next.ips, nil
 			}
 			if first.err != nil {
-				return nil, true, errors.Join(first.err, next.err)
+				return nil, errors.Join(first.err, next.err)
 			}
 			first = next
 		case <-ctx.Done():
-			return nil, false, ctx.Err()
+			return nil, ctx.Err()
 		}
 	}
 }
@@ -135,9 +133,9 @@ func lookupA(exchange func(context.Context, []byte) ([]byte, error)) lookupIPFun
 	}
 }
 
-func gatewayLookup(dial func(context.Context, string) (net.Conn, error)) lookupIPFunc {
+func gatewayLookup(dial func(context.Context) (net.Conn, error)) lookupIPFunc {
 	return lookupA(func(ctx context.Context, q []byte) ([]byte, error) {
-		return tun.ExchangeDNS(ctx, func(ctx context.Context) (net.Conn, error) { return dial(ctx, "tcp") }, q, false)
+		return dnsutil.ExchangeTCP(ctx, dial, q)
 	})
 }
 
@@ -156,15 +154,14 @@ func (g *gatewayDNS) lookup(ctx context.Context, host string) ([]netip.Addr, err
 	if g.udp == nil {
 		return g.tcp(ctx, host)
 	}
-	ips, _, err := lookupIPWithTCPFallback(ctx, host, g.udp, g.tcp, remoteDNSTCPFallbackDelay)
-	return ips, err
+	return lookupIPWithTCPFallback(ctx, host, g.udp, g.tcp, remoteDNSTCPFallbackDelay)
 }
 
-func newSessionRouter(stack vpnDialer, snapshot policySnapshot, dial func(context.Context, string, string) (net.Conn, error), resolver *net.Resolver) *Router {
+func newSessionRouter(vpn vpnDialer, snapshot policySnapshot, dial func(context.Context, string, string) (net.Conn, error), resolver *net.Resolver) *Router {
 	if resolver == nil {
 		resolver = net.DefaultResolver
 	}
-	router := &Router{stack: stack, policy: snapshot, direct: dial, system: resolver}
+	router := &Router{vpn: vpn, policy: snapshot, direct: dial, system: resolver}
 	router.gateways = router.newGatewayDNS(snapshot.dnsServers...)
 	router.campusDNS = router.newGatewayDNS(campusDNSServers...)
 	return router
@@ -183,13 +180,17 @@ func (r *Router) newGatewayDNS(servers ...string) []gatewayDNS {
 		tcp, tcpAllowed := r.policy.ip.MatchTunnel(ip, "tcp", 53)
 
 		address := netip.AddrPortFrom(ip, 53)
-		if udpAllowed && r.stack != nil {
+		if udpAllowed && r.vpn != nil {
 			route := atrust.L3Route{AppID: udp.AppID, NodeGroupID: udp.NodeGroupID}
-			dns.udp = lookupA(func(ctx context.Context, q []byte) ([]byte, error) { return r.stack.QueryDNS(ctx, ip, route, q) })
+			dns.udp = lookupA(func(ctx context.Context, q []byte) ([]byte, error) { return r.vpn.QueryDNS(ctx, ip, route, q) })
 		}
 		if tcpAllowed {
-			dns.tcp = gatewayLookup(func(ctx context.Context, _ string) (net.Conn, error) {
-				return r.dispatch(ctx, tcp.vpnDecision("tcp"), "tcp", address)
+			route, err := tcp.tcpRoute("tcp")
+			dns.tcp = gatewayLookup(func(ctx context.Context) (net.Conn, error) {
+				if err != nil {
+					return nil, err
+				}
+				return r.vpn.DialTCP(ctx, address, *route)
 			})
 		}
 	}

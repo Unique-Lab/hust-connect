@@ -7,7 +7,6 @@ package tun
 import (
 	"bytes"
 	"context"
-	"encoding/binary"
 	"io"
 	"net"
 	"sync"
@@ -18,62 +17,6 @@ import (
 )
 
 type forwardDNS func(context.Context) (net.Conn, error)
-
-// Reuse full-size upstream read buffers. Copy only the received bytes.
-var dnsBuffers = sync.Pool{New: func() any { return new([65535]byte) }}
-
-// ExchangeDNS exchanges one DNS message over a dedicated connection.
-func ExchangeDNS(ctx context.Context, dial func(context.Context) (net.Conn, error), packet []byte, udp bool) ([]byte, error) {
-	return exchangeDNS(ctx, dial, packet, udp, false)
-}
-
-func exchangeDNS(ctx context.Context, dial func(context.Context) (net.Conn, error), packet []byte, udp, keepFrame bool) ([]byte, error) {
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	conn, err := dial(ctx)
-	if err != nil {
-		return nil, err
-	}
-	defer conn.Close()
-	defer closeOnCancel(ctx, conn)()
-	if err := writeDNS(conn, packet, udp); err != nil {
-		return nil, err
-	}
-	buf := dnsBuffers.Get().(*[65535]byte)
-	defer dnsBuffers.Put(buf)
-	data, err := readDNS(conn, buf[:], udp)
-	if err != nil {
-		return nil, err
-	}
-	if len(data) < 12 || !bytes.Equal(data[:2], packet[:2]) || data[2]&0x80 == 0 {
-		return nil, io.ErrUnexpectedEOF
-	}
-	if !udp && keepFrame {
-		out := make([]byte, 2+len(data))
-		binary.BigEndian.PutUint16(out, uint16(len(data)))
-		copy(out[2:], data)
-		return out, nil
-	}
-	return bytes.Clone(data), nil
-}
-
-func readDNS(conn net.Conn, buf []byte, udp bool) ([]byte, error) {
-	if udp {
-		n, err := conn.Read(buf)
-		return buf[:n], err
-	}
-	return dnsutil.ReadTCPFrame(conn, buf)
-}
-
-func writeDNS(conn net.Conn, packet []byte, udp bool) error {
-	if !udp {
-		if len(packet) > 65535 {
-			return io.ErrShortBuffer
-		}
-		packet = append(binary.BigEndian.AppendUint16(nil, uint16(len(packet))), packet...)
-	}
-	return dnsutil.WriteFull(conn, packet)
-}
 
 // Reserve the last two slots on each connection and sixteen per TUN for
 // campus lookups, even when public resolvers are unresponsive.
@@ -93,25 +36,13 @@ func (dns *tunDNS) admit(active *int, campus, udp bool) bool {
 	if *active >= perConn || len(dns.slots) >= total {
 		return false
 	}
-	if !udp {
-		if !campus && len(dns.tcpSlots) >= dnsTCPBudget-16 {
-			return false
-		}
-		select {
-		case dns.tcpSlots <- struct{}{}:
-		default:
-			return false
-		}
-	}
-	select {
-	case dns.slots <- struct{}{}:
-		(*active)++
-	default:
-		if !udp {
-			<-dns.tcpSlots
-		}
+	if !udp && !campus && len(dns.tcpSlots) >= dnsTCPBudget-16 {
 		return false
 	}
+	if !dns.limits(udp, nil).acquire(nil) {
+		return false
+	}
+	(*active)++
 	return true
 }
 
@@ -154,7 +85,7 @@ func (dns *tunDNS) serveConn(ctx context.Context, network string, conn net.Conn,
 	buf := make([]byte, 65535)
 	for ctx.Err() == nil {
 		_ = conn.SetReadDeadline(time.Now().Add(idle))
-		packet, err := readDNS(conn, buf, udp)
+		packet, err := dnsutil.ReadMessage(conn, buf, udp)
 		if err != nil {
 			if !udp && err == io.EOF {
 				// TCP peers may half-close before reading pending replies.
@@ -192,17 +123,14 @@ func (dns *tunDNS) serveConn(ctx context.Context, network string, conn net.Conn,
 			defer func() {
 				dns.mu.Lock()
 				active--
-				<-dns.slots
-				if !udp {
-					<-dns.tcpSlots
-				}
+				dns.limits(udp, nil).release()
 				dns.mu.Unlock()
 			}()
 			if campus {
 				send(dns.answer(ctx, reply, host, udp))
 				return
 			}
-			data, err := exchangeDNS(ctx, forward, wire, udp, true)
+			data, err := dnsutil.Forward(ctx, forward, wire, udp)
 			if err != nil {
 				reply.RCode = dnsmessage.RCodeServerFailure
 				send(packDNS(reply, udp))

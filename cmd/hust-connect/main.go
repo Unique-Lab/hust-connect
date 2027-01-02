@@ -29,9 +29,8 @@ import (
 	"github.com/Unique-Lab/hust-connect/internal/platform"
 	"github.com/Unique-Lab/hust-connect/internal/state"
 	"github.com/Unique-Lab/hust-connect/internal/systemproxy"
+	"github.com/Unique-Lab/hust-connect/internal/version"
 )
-
-var version = "dev"
 
 type options struct {
 	controller.Options
@@ -188,7 +187,7 @@ func run(ctx context.Context, cfg options) (result error) {
 			diag.Printf("stage=stopped reason=%s online_ms=%d failed_at=%s", d.Reason, d.Online().Milliseconds(), at)
 			writeMetrics(diag, d.Metrics)
 		}
-		diag.Printf("version=%s platform=%s mode=%s verify_node=%t", version, runtime.GOOS, cfg.Mode, cfg.caFile != "" || cfg.TunnelServerName != "")
+		diag.Printf("version=%s platform=%s mode=%s verify_node=%t", version.String(), runtime.GOOS, cfg.Mode, cfg.caFile != "" || cfg.TunnelServerName != "")
 		defer func() { diag.Printf("result=%s", diagnosticResult(result)) }()
 	}
 	if cfg.allowLAN && cfg.Mode == controller.ModeManual {
@@ -246,7 +245,7 @@ func main() {
 		os.Exit(2)
 	}
 	if cfg.showVersion {
-		fmt.Printf("hust-connect %s\n", version)
+		fmt.Printf("hust-connect %s\n", version.String())
 		return
 	}
 

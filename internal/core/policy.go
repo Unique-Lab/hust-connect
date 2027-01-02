@@ -30,7 +30,7 @@ type DomainResource struct {
 type DomainResources map[string][]*DomainResource
 
 func (r policyRule) matches(network string, port int) bool {
-	return matchProtocolPort(r.Protocol, int(r.PortMin), int(r.PortMax), network, port)
+	return (r.Protocol == network || r.Protocol == "all") && port >= int(r.PortMin) && port <= int(r.PortMax)
 }
 
 // Match already yields rules in suffix and gateway order. Only a normal
@@ -49,14 +49,4 @@ func (i DomainIndex) SelectTunnel(host, network string, port int) *DomainResourc
 		}
 	}
 	return first
-}
-
-func matchProtocolPort(protocol string, minPort, maxPort int, network string, port int) bool {
-	if protocol != network && protocol != "all" {
-		return false
-	}
-	if network != "icmp" && (port < minPort || port > maxPort) {
-		return false
-	}
-	return true
 }

@@ -59,15 +59,20 @@
 
         <Space android:layout_width="1dp" android:layout_height="14dp" android:layout_weight="1.35" />
 
-        <TextView
-            android:id="@+id/system_vpn"
+        <LinearLayout android:id="@+id/system_vpn"
             android:layout_width="match_parent" android:layout_height="wrap_content" android:minHeight="62dp"
-            android:paddingHorizontal="18dp" android:gravity="start|center_vertical"
+            android:orientation="horizontal" android:gravity="center_vertical" android:paddingHorizontal="18dp"
             android:background="@drawable/panel_mode" android:foreground="?android:attr/selectableItemBackground"
-            android:drawableStart="@drawable/ic_network" android:drawableEnd="@drawable/ic_next"
-            android:drawablePadding="10dp" android:drawableTint="@color/vpn_text"
-            android:text="@string/system_vpn" android:textColor="@color/vpn_text" android:textSize="14sp"
-            android:focusable="true" />
+            android:focusable="true">
+            <TextView android:layout_width="0dp" android:layout_weight="1" android:layout_height="wrap_content"
+                android:drawableStart="@drawable/ic_network" android:drawablePadding="8dp"
+                android:drawableTint="@color/vpn_text" android:gravity="center_vertical"
+                android:text="@string/network_mode" android:textColor="@color/vpn_text" android:textSize="14sp" />
+            <TextView android:layout_width="wrap_content" android:layout_height="wrap_content"
+                android:drawableEnd="@drawable/ic_next" android:drawablePadding="6dp"
+                android:drawableTint="@color/vpn_muted" android:gravity="center_vertical"
+                android:text="@string/system_vpn" android:textColor="@color/vpn_muted" android:textSize="14sp" />
+        </LinearLayout>
 
         <LinearLayout android:orientation="horizontal" android:gravity="center_vertical"
             android:layout_width="match_parent" android:layout_height="52dp"

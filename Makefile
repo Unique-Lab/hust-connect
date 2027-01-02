@@ -5,19 +5,19 @@
 .DEFAULT_GOAL := help
 
 DIST_DIR ?= dist
-VERSION  ?= dev
+BUILD_VERSION = $(shell bash scripts/version.sh)
 GO       ?= go
 GOARCH   ?= amd64
 DARWIN_ARCH ?= arm64
 
 GOENV   := GOWORK=off GOTOOLCHAIN=local
 GOFLAGS := -mod=readonly -trimpath
-CLI_LDFLAGS     := -s -w -X main.version=$(VERSION)
-GUI_LDFLAGS     := -s -w
-WIN_GUI_LDFLAGS := -s -w -H=windowsgui
+CLI_LDFLAGS     = -s -w -X github.com/Unique-Lab/hust-connect/internal/version.override=$(BUILD_VERSION)
+GUI_LDFLAGS     = $(CLI_LDFLAGS)
+WIN_GUI_LDFLAGS = $(GUI_LDFLAGS) -H=windowsgui
 
 .PHONY: help \
-	cli gui tun \
+	cli gui tun android \
 	linux-cli linux-gui linux-tun linux-all \
 	linux-arm64-cli linux-arm64-gui linux-arm64-tun \
 	windows-cli windows-gui windows-tun windows-all \
@@ -97,15 +97,20 @@ darwin-gui: $(DIST_DIR) ## 构建 macOS GUI (arm64，需 macOS 环境)
 
 darwin-all: darwin-cli darwin-gui ## 构建 macOS 全部组件
 
+android: $(DIST_DIR) ## 构建 Android arm64 调试版和未签名发布版 APK，可用 ANDROID_ENV 指定环境脚本
+	./scripts/build-android.sh all
+	cp android/app/build/outputs/apk/debug/app-debug.apk "$(DIST_DIR)/hust-connect-android-arm64-debug.apk"
+	cp android/app/build/outputs/apk/release/app-release-unsigned.apk "$(DIST_DIR)/hust-connect-android-arm64-unsigned.apk"
+
 # Release archives via scripts/build-desktop.sh
 package-linux: ## 打包 Linux 发布压缩包
-	./scripts/build-desktop.sh linux $(GOARCH) $(VERSION)
+	./scripts/build-desktop.sh linux $(GOARCH)
 
 package-windows: ## 打包 Windows 发布压缩包
-	./scripts/build-desktop.sh windows $(GOARCH) $(VERSION)
+	./scripts/build-desktop.sh windows $(GOARCH)
 
 package-darwin: ## 打包 macOS 发布压缩包
-	./scripts/build-desktop.sh darwin $(DARWIN_ARCH) $(VERSION)
+	./scripts/build-desktop.sh darwin $(DARWIN_ARCH)
 
 # Test & Clean
 test-gui: ## 运行 GUI 单元测试

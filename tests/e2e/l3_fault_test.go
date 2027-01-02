@@ -9,15 +9,14 @@ package e2e
 import (
 	"bufio"
 	"bytes"
-	"context"
-	"errors"
+
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
-	"sync/atomic"
+
 	"testing"
 	"time"
 )
@@ -133,7 +132,7 @@ func echoTransfer(l *lab, host string, id byte) error {
 	return nil
 }
 
-func TestCLIL3Transfer(t *testing.T) {
+func TestCLITunnelTransfer(t *testing.T) {
 	l, host := l3Lab(t, "echo")
 	errs := make(chan error, 2)
 	for i := range 2 {
@@ -144,94 +143,28 @@ func TestCLIL3Transfer(t *testing.T) {
 			t.Error(err)
 		}
 	}
-	if l.events.count("l3", "authorized") < 3 || l.events.count("l3", primaryDNS+"/udp") == 0 || l.events.count("l3", "echo_eof") != 2 || l.events.count("node", "tcp") != 0 {
+	if l.events.count("l3", "authorized") != 1 || l.events.count("l3", primaryDNS+"/udp") == 0 || l.events.count("l3", "echo_eof") != 2 || l.events.count("node", "tcp") != 2 {
 		t.Fatal("missing L3 UDP DNS, TCP data or half-close")
 	}
 }
 
-// Both VIP setup and the operational stream negotiate the same VIP. Expose
-// the current TLS connection only for this deliberate EOF fault.
-type disconnectPeer struct {
-	*virtualCampus
-	fault   atomic.Bool
-	current chan net.Conn
-	resumed chan struct{}
-}
-
-func (d *disconnectPeer) ServeL3(c net.Conn) error {
-	if d.fault.CompareAndSwap(true, false) {
-		close(d.resumed)
+func TestCLIUnsupportedL3(t *testing.T) {
+	l := newLab(t)
+	addr := publicOrigin(t, l)
+	_, port, _ := net.SplitHostPort(addr)
+	s := setup(t, l, false, campusHandler(l))
+	s.g.setPolicy(fmt.Sprintf(`{"id":"l3","nodeGroupId":"major","accessModel":"L3VPN","enableTCPPrefL3":true,"addressList":[{"protocol":"tcp","host":"public.test","port":%q,"ip":["127.0.0.1"]}]}`, port), "")
+	p := s.connect(t)
+	client := proxyClient(l.http)
+	defer client.CloseIdleConnections()
+	r, err := client.Get("http://public.test:" + port + "/unsupported")
+	if err != nil {
+		t.Fatal(err)
 	}
-	return d.virtualCampus.ServeL3(c)
-}
-
-func TestCLIL3Disconnect(t *testing.T) {
-	for _, mode := range []string{"echo", "reject"} {
-		t.Run(mode, func(t *testing.T) {
-			l := newLab(t)
-			v := &virtualCampus{Handler: campusHandler(l), sid: l.sid, mode: mode, record: func(event string) { l.events.add("l3", event, "", "ok") }}
-			d := &disconnectPeer{virtualCampus: v, current: make(chan net.Conn, 1), resumed: make(chan struct{})}
-			v.onActive = func(c net.Conn) {
-				select {
-				case d.current <- c:
-				default:
-				}
-			}
-			s := setup(t, l, false, d)
-			s.g.setPolicy(l3Policy, gatewayDNS)
-			p := s.connect(t)
-			if mode == "reject" {
-				result := make(chan error, 1)
-				go func() { result <- l3Fetch(l, serviceIP+":8090", "/reject") }()
-				p.failed(t)
-				if err := <-result; err == nil || errors.Is(err, context.DeadlineExceeded) || l.events.count("l3", "session_rejected") != 1 || l.events.count("service", "hit") != 0 {
-					t.Fatal("session rejection not observed")
-				}
-				assertFree(t, l.http, l.socks)
-				return
-			}
-			c, r, err := echoConn(l, serviceIP)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer c.Close()
-			if _, err = c.Write([]byte{1}); err != nil {
-				t.Fatal(err)
-			}
-			if b, err := r.ReadByte(); err != nil || b != 1 {
-				t.Fatal("initial echo failed", err)
-			}
-			var conn net.Conn
-			select {
-			case conn = <-d.current:
-			case <-time.After(time.Second):
-				t.Fatal("missing operational stream")
-			}
-			d.fault.Store(true)
-			if err := conn.(interface{ CloseWrite() error }).CloseWrite(); err != nil {
-				t.Fatal(err)
-			}
-			l.events.add("fault", "eof", "", "ok")
-			select {
-			case <-d.resumed:
-			case <-time.After(10 * time.Second):
-				t.Fatal("no new L3 session after EOF")
-			}
-			// The new peer has no TCP state. An old flow cannot deliver a new byte.
-			c.SetDeadline(time.Now().Add(3 * time.Second))
-			if _, err = c.Write([]byte{2}); err == nil {
-				_, err = r.ReadByte()
-			}
-			if ne, ok := err.(net.Error); err == nil || ok && ne.Timeout() {
-				t.Fatal("stale flow survived reconnect or timed out", err)
-			}
-			if err := echoTransfer(l, serviceIP, 3); err != nil {
-				t.Fatal(err)
-			}
-			s.stop(t, p)
-			if l.events.count("l3", "echo_interrupted") != 1 || l.events.count("node", "vip") != 3 || l.events.count("l3", "echo_eof") != 1 {
-				t.Fatal("missing replacement flow")
-			}
-		})
+	r.Body.Close()
+	if r.StatusCode != http.StatusBadGateway || l.events.count("public", "hit") != 0 || l.events.count("node", "tcp") != 0 || l.events.count("node", "vip") != 0 || l.dns.count("public.test") != 0 {
+		t.Fatal("unsupported L3 route did not fail closed")
 	}
+	s.fetch(t, "/after", 200)
+	s.stop(t, p)
 }

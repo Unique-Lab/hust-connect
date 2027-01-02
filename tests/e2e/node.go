@@ -98,7 +98,22 @@ func (n *node) serve(c *tls.Conn) error {
 	}
 	n.record(event)
 	switch event {
+	case primaryDNS, secondaryDNS, gatewayDNS:
+		q, err := readPayload(c)
+		if err != nil {
+			return err
+		}
+		answer, err := n.handler.(*virtualCampus).answerDNS(event, "tcp", q)
+		if err != nil || answer == nil {
+			return err
+		}
+		_, err = c.Write(append(binary.BigEndian.AppendUint16(nil, uint16(len(answer))), answer...))
+		return err
 	case "tcp":
+		if v, ok := n.handler.(*virtualCampus); ok && v.mode == "echo" {
+			v.echo(c)
+			return nil
+		}
 		if h, ok := n.handler.(interface{ ServeTunnel(net.Conn) }); ok {
 			h.ServeTunnel(c)
 			return nil
@@ -153,9 +168,6 @@ func (n *node) handshake(r io.Reader, w io.Writer) (string, error) {
 		if dst != [10]byte{5, 4, 0, 1} {
 			return "", errors.New("invalid VIP request")
 		}
-		if n.record != nil {
-			n.record("vip_requested")
-		}
 		event = "vip"
 		reply = [10]byte{5, 0, 0, 1, 198, 51, 100, 2}
 	case [5]byte{5, 1, 0x81, 0x53, 3}:
@@ -170,6 +182,20 @@ func (n *node) handshake(r io.Reader, w io.Writer) (string, error) {
 			expected = "alias"
 		}
 		wire := [10]byte{5, 1, 0, 1, 192, 0, 2, 10, 0x1f, 0x90}
+		if v, ok := n.handler.(*virtualCampus); ok && req.AppID == "l3" {
+			expected = "l3"
+			domain = req.DestAddr == v.host+":8090" && req.DestIP == serviceIP
+			ip = req.DestAddr == serviceIP+":8090" && req.DestIP == ""
+			wire = [10]byte{5, 1, 0, 1, 192, 0, 2, 20, 0x1f, 0x9a}
+			for _, server := range []string{primaryDNS, secondaryDNS, gatewayDNS} {
+				if req.DestAddr == server+":53" && req.DestIP == "" {
+					ip = true
+					wire = [10]byte{5, 1, 0, 1, 0, 0, 0, 0, 0, 53}
+					copy(wire[4:8], netip.MustParseAddr(server).AsSlice())
+					event = server
+				}
+			}
+		}
 		if origin, ok := n.handler.(denyDirectOrigin); ok && n.deny {
 			port := origin.target.Port()
 			expected = "denied"
@@ -188,7 +214,9 @@ func (n *node) handshake(r io.Reader, w io.Writer) (string, error) {
 		if shared {
 			n.record("resource_" + expected)
 		}
-		event = "tcp"
+		if event == "" {
+			event = "tcp"
+		}
 		reply = [10]byte{5, 0, 0, 1}
 		if n.deny {
 			event = "denied"

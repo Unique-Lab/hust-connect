@@ -9,7 +9,6 @@ package tun
 import (
 	"context"
 	"encoding/binary"
-	"errors"
 	"fmt"
 	"net"
 	"net/netip"
@@ -61,13 +60,7 @@ type tcpPort struct {
 // runPlatformTUN routes IPv4 TCP traffic through kernel TCP listeners via
 // address/port reflection and serves UDP/53 DNS directly via PacketDevice.
 // No gVisor stack is linked on Linux.
-func runPlatformTUN(ctx context.Context, device PacketDevice, _ uint32, ready func(), dns netip.Addr, fallbackDNS []netip.Addr, resolver *tunDNS, handle func(context.Context, string, netip.AddrPort, net.Conn)) error {
-	ctx, cancel := context.WithCancelCause(ctx)
-	defer cancel(nil)
-	deviceClosed := make(chan error, 1)
-	context.AfterFunc(ctx, func() {
-		deviceClosed <- CloseTUNDevice(device)
-	})
+func runPlatformTUN(ctx context.Context, cancel context.CancelCauseFunc, device PacketDevice, _ uint32, ready func(), options Options, resolver *tunDNS, handle flowHandler) {
 	var writeMu sync.Mutex
 	writeDev := func(b []byte) error {
 		writeMu.Lock()
@@ -77,7 +70,6 @@ func runPlatformTUN(ctx context.Context, device PacketDevice, _ uint32, ready fu
 	}
 
 	var local netip.Addr
-	const maxFlows = 256
 	var flows sync.WaitGroup
 	ports, back := map[uint16]*tcpPort{}, map[uint16]*tcpPort{}
 	var tick uint64
@@ -122,8 +114,7 @@ func runPlatformTUN(ctx context.Context, device PacketDevice, _ uint32, ready fu
 					}
 					flows.Go(func() {
 						defer p.active.Add(-1)
-						defer func() { <-slots; _ = c.Close() }()
-						defer closeOnCancel(ctx, c)()
+						defer func() { <-slots }()
 						handle(ctx, "tcp", netip.AddrPortFrom(dstAddr, service), c)
 					})
 				default:
@@ -134,54 +125,43 @@ func runPlatformTUN(ctx context.Context, device PacketDevice, _ uint32, ready fu
 		return nil
 	}
 
-	if ready != nil && ctx.Err() == nil {
-		ready()
-	}
-
-	buf := make([]byte, 65535)
-	for ctx.Err() == nil {
-		n, err := device.ReadPacket(buf)
-		if err != nil {
-			cancel(fmt.Errorf("read TUN packet: %w", err))
-			break
-		}
-		b := buf[:n]
+	readPackets(ctx, cancel, device, ready, func(b []byte) error {
+		n := len(b)
 		if n < 28 || b[0] != 0x45 || int(binary.BigEndian.Uint16(b[2:])) != n {
-			continue
+			return nil
 		}
 		srcIP, ok1 := netip.AddrFromSlice(b[12:16])
 		dstIP, ok2 := netip.AddrFromSlice(b[16:20])
 		if !ok1 || !ok2 {
-			continue
+			return nil
 		}
 		if !local.IsValid() {
 			local = srcIP
 		}
 		if srcIP != local {
-			continue
+			return nil
 		}
 		switch b[9] {
 		case 17:
 			_, _, srcPort, dstPort, payload, ok := dnsutil.DecodeUDPIPv4(b)
-			if !ok || dstPort != 53 || (dstIP != dns && !slices.Contains(fallbackDNS, dstIP)) {
-				continue
+			if !ok || dstPort != 53 || (dstIP != options.DNS && !slices.Contains(options.FallbackDNS, dstIP)) {
+				return nil
 			}
-			select {
-			case resolver.slots <- struct{}{}:
+			limits := resolver.limits(true, nil)
+			if limits.acquire(nil) {
 				reply, host := dnsReply(payload)
 				flows.Go(func() {
-					defer func() { <-resolver.slots }()
+					defer limits.release()
 					if data := resolver.answer(ctx, reply, host, true); len(data) > 0 && ctx.Err() == nil {
 						if err := writeDev(dnsutil.EncodeUDPIPv4(dstIP, srcIP, 53, srcPort, data)); err != nil {
 							cancel(err)
 						}
 					}
 				})
-			default:
 			}
 		case 6:
 			if n < 40 {
-				continue
+				return nil
 			}
 			srcPort, service := binary.BigEndian.Uint16(b[20:]), binary.BigEndian.Uint16(b[22:])
 			p := ports[service]
@@ -189,7 +169,7 @@ func runPlatformTUN(ctx context.Context, device PacketDevice, _ uint32, ready fu
 				p = reverse
 			} else if p == nil {
 				if service == 0 || b[33]&0x12 != 2 || binary.BigEndian.Uint16(b[6:])&0x3fff != 0 {
-					continue
+					return nil
 				}
 				if len(ports) >= 128 {
 					// Reserve the oldest idle port before closing it. Accept may race eviction.
@@ -200,34 +180,30 @@ func runPlatformTUN(ctx context.Context, device PacketDevice, _ uint32, ready fu
 						}
 					}
 					if oldest == nil || !oldest.active.CompareAndSwap(0, -1) {
-						continue
+						return nil
 					}
 					oldest.Close()
 					delete(ports, oldest.service)
 					delete(back, oldest.port)
 				}
 				if err := listen(local.AsSlice(), service); err != nil {
-					cancel(fmt.Errorf("listen TUN TCP port %d: %w", service, err))
-					break
+					return fmt.Errorf("listen TUN TCP port %d: %w", service, err)
 				}
 				p = ports[service]
 			}
 			tick++
 			p.used = tick
 			if !reflectTCP(b, net.IP(b[12:16]), net.IP(b[16:20]), p.service, p.port) {
-				continue
+				return nil
 			}
 			if err := writeDev(b); err != nil {
-				cancel(fmt.Errorf("write TUN packet: %w", err))
-				break
+				return fmt.Errorf("write TUN packet: %w", err)
 			}
 		}
-	}
-
-	closeErr := <-deviceClosed
+		return nil
+	})
 	for _, ln := range ports {
 		_ = ln.Close()
 	}
 	flows.Wait()
-	return errors.Join(context.Cause(ctx), closeErr)
 }

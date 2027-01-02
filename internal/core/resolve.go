@@ -21,7 +21,7 @@ import (
 )
 
 type Router struct {
-	stack     vpnDialer
+	vpn       vpnDialer
 	policy    policySnapshot
 	direct    func(context.Context, string, string) (net.Conn, error)
 	upstream  func(context.Context, string, string) (net.Conn, error)
@@ -45,12 +45,6 @@ type sharedResolution struct {
 	expiresAt time.Time
 	ips       []netip.Addr
 	err       error
-}
-
-func (r *Router) resolve(ctx context.Context, host, network string, port int) ([]netip.Addr, *DomainResource, error) {
-	rule := r.policy.domain.SelectTunnel(host, network, port)
-	ips, err := r.resolveHost(ctx, host, rule, false)
-	return ips, rule, err
 }
 
 // LookupTUNHost resolves before the client selects a transport or port. The
@@ -102,36 +96,40 @@ func (r *Router) resolveHost(ctx context.Context, host string, rule *DomainResou
 		return r.system.LookupNetIP(ctx, "ip", host)
 	}
 	ips, err := r.resolveCoordinated(ctx, host, func(ctx context.Context) ([]netip.Addr, error) {
-		if len(servers) == 0 {
-			return nil, fmt.Errorf("no %s server configured", source)
-		}
-		var failures []error
-		for i := range servers {
-			gateway := &servers[i]
-			attempt := ctx
-			cancel := func() {}
-			if i+1 < len(servers) {
-				attempt, cancel = context.WithTimeout(ctx, gatewayDNSFailoverDelay)
-			}
-			ips, err := gateway.lookup(attempt, host+".")
-			cancel()
-			if len(ips) != 0 && err == nil {
-				return ips, nil
-			}
-			if ctx.Err() != nil {
-				return nil, ctx.Err()
-			}
-			if err == nil {
-				err = errors.New("no IPv4 addresses")
-			}
-			failures = append(failures, fmt.Errorf("%s: %w", gateway.server, err))
-		}
-		return nil, errors.Join(failures...)
+		return lookupServers(ctx, host+".", source, servers)
 	})
 	if err != nil {
 		return nil, fmt.Errorf("resolve %s via %s: %w", host, source, err)
 	}
 	return ips, nil
+}
+
+func lookupServers(ctx context.Context, host, source string, servers []gatewayDNS) ([]netip.Addr, error) {
+	if len(servers) == 0 {
+		return nil, fmt.Errorf("no %s server configured", source)
+	}
+	var failures []error
+	for i := range servers {
+		gateway := &servers[i]
+		attempt := ctx
+		cancel := func() {}
+		if i+1 < len(servers) {
+			attempt, cancel = context.WithTimeout(ctx, gatewayDNSFailoverDelay)
+		}
+		ips, err := gateway.lookup(attempt, host)
+		cancel()
+		if len(ips) != 0 && err == nil {
+			return ips, nil
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if err == nil {
+			err = errors.New("no IPv4 addresses")
+		}
+		failures = append(failures, fmt.Errorf("%s: %w", gateway.server, err))
+	}
+	return nil, errors.Join(failures...)
 }
 
 func (r *Router) resolveCoordinated(ctx context.Context, host string, lookup func(context.Context) ([]netip.Addr, error)) ([]netip.Addr, error) {

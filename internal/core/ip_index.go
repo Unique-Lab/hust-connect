@@ -43,11 +43,6 @@ func (i IPIndex) TUNPrefixes() []netip.Prefix {
 	haveRange := false
 	for j := range i {
 		r := &i[j]
-		switch r.Protocol {
-		case "tcp", "udp", "all":
-		default:
-			continue
-		}
 		if haveRange && uint64(r.start) <= end+1 {
 			end = max(end, uint64(r.end))
 			continue
@@ -63,7 +58,7 @@ func (i IPIndex) TUNPrefixes() []netip.Prefix {
 	return prefixes
 }
 
-// buildIPIndex consumes the rules in gateway order and sorts them in place.
+// buildIPIndex consumes only parser-approved TCP, UDP and all rules in gateway order and sorts them in place.
 func buildIPIndex(indexed IPIndex) IPIndex {
 	for j := range indexed {
 		indexed[j].order = j

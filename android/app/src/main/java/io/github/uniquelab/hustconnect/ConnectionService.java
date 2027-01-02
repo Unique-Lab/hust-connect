@@ -341,6 +341,14 @@ public final class ConnectionService extends VpnService {
 
     View view() { return current; }
 
+    String networkSummary() {
+        int network = !watchingNetwork ? R.string.not_checked
+                : availableNetwork == null ? R.string.unavailable : R.string.available;
+        int dns = !watchingNetwork ? R.string.not_checked
+                : uplink == null ? R.string.unavailable : R.string.configured;
+        return getString(R.string.diagnostic_network, getString(network), getString(dns));
+    }
+
     private View view(ClientSnapshot snapshot) {
         ConnectionPlan.State state = plan.status(snapshot.status(), uplink != null);
         // Anchor once per connection so elapsedRealtime includes device sleep.

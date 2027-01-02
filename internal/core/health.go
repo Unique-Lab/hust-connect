@@ -17,22 +17,17 @@ type HealthSnapshot struct {
 }
 
 func (c *Connection) Health() HealthSnapshot {
-	h := c.data.health()
 	refresh := c.control.SessionRefresh()
-	h.Refreshes, h.RefreshFailed = refresh.Count, refresh.Failed
-	h.LastSessionRefresh = refresh.LastSuccess
-	h.LastNodeRefresh = c.control.LastNodeRefresh()
-	h.GatewayCheckFailed = c.control.GatewayCheckFailed()
-	return h
-}
-
-func (d dataSession) health() HealthSnapshot {
-	stats := d.stack.Stats()
-	hits, misses := d.router.dnsStats()
+	hits, misses := c.router.dnsStats()
 	return HealthSnapshot{
-		TrackedFlows:   stats.TrackedFlows,
-		DNSCacheHits:   hits,
-		DNSCacheMisses: misses,
-		DNSFailed:      d.router.dnsFailed.Load(),
+		LastSessionRefresh: refresh.LastSuccess,
+		LastNodeRefresh:    c.control.LastNodeRefresh(),
+		Refreshes:          refresh.Count,
+		RefreshFailed:      refresh.Failed,
+		GatewayCheckFailed: c.control.GatewayCheckFailed(),
+		TrackedFlows:       c.transport.Stats().TrackedFlows,
+		DNSCacheHits:       hits,
+		DNSCacheMisses:     misses,
+		DNSFailed:          c.router.dnsFailed.Load(),
 	}
 }

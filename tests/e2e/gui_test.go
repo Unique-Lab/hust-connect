@@ -43,7 +43,7 @@ func TestGUI(t *testing.T) {
 	}
 	win.waitIdle()
 	win.click()
-	if !l.events.wait(ctx, "node", "vip") {
+	if !l.events.wait(ctx, "node", "probe") {
 		t.Fatal("GUI never established session")
 	}
 	win.waitColor(true)

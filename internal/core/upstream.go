@@ -67,14 +67,15 @@ func newUpstreamDialer(raw string, base func(context.Context, string, string) (n
 		default:
 			return nil, fmt.Errorf("upstream proxy does not support %s", network)
 		}
-		conn, err := base(ctx, "tcp", proxyAddr)
+		rawConn, err := base(ctx, "tcp", proxyAddr)
 		if err != nil {
 			return nil, fmt.Errorf("dial upstream proxy %s: %w", proxyAddr, err)
 		}
-		stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+		stop := context.AfterFunc(ctx, func() { _ = rawConn.Close() })
 		defer stop()
+		conn := rawConn
 		if scheme == "http" {
-			conn, err = dialHTTPConnect(conn, target)
+			conn, err = dialHTTPConnect(rawConn, target)
 		} else {
 			err = dialSOCKS5Connect(conn, target)
 		}

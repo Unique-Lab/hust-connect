@@ -20,6 +20,7 @@ import (
 
 	"github.com/Unique-Lab/hust-connect/internal/authchallenge"
 	"github.com/Unique-Lab/hust-connect/internal/hustauth/caslogin"
+	"github.com/Unique-Lab/hust-connect/internal/version"
 	"github.com/boombuler/barcode/qr"
 )
 
@@ -50,7 +51,7 @@ func TestHUSTQRCallbackHandoff(t *testing.T) {
 			},
 			Transport: qrRoundTripFunc(func(req *http.Request) (*http.Response, error) {
 				requests++
-				if req.Header.Get("User-Agent") != "hust-connect/dev" {
+				if req.Header.Get("User-Agent") != "hust-connect/"+version.String() {
 					t.Fatal("QR requests must identify the client")
 				}
 				if !caslogin.IsCAS(req.URL) {

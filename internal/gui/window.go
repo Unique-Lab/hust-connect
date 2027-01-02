@@ -11,7 +11,6 @@ import (
 	"net"
 	"os"
 	"runtime"
-	"runtime/debug"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -29,6 +28,7 @@ import (
 	"github.com/Unique-Lab/hust-connect/internal/platform"
 	"github.com/Unique-Lab/hust-connect/internal/state"
 	"github.com/Unique-Lab/hust-connect/internal/systemproxy"
+	"github.com/Unique-Lab/hust-connect/internal/version"
 )
 
 const (
@@ -59,14 +59,14 @@ type logEntry struct {
 }
 
 type diagSnapshot struct {
-	status, mode, stage, reason, online, version string
-	failedAt                                     string
-	trackedFlows                                 int
-	dnsHits, dnsMisses, refreshes                uint64
-	gatewayFailed, proxyChanged, dnsFailed       bool
-	refreshFailed                                bool
-	connected                                    bool
-	build                                        string
+	status, mode, stage, reason, online    string
+	failedAt                               string
+	trackedFlows                           int
+	dnsHits, dnsMisses, refreshes          uint64
+	gatewayFailed, proxyChanged, dnsFailed bool
+	refreshFailed                          bool
+	connected                              bool
+	build                                  string
 }
 
 type sessionWindow struct {
@@ -170,15 +170,15 @@ func newSessionWindow(ctx context.Context, session sessionController, dispatch f
 	w := &sessionWindow{
 		controller: session, ctx: ctx,
 		face:         native.NewSignal(face{}),
-		diag:         native.NewSignal(diagSnapshot{build: shortBuildRevision()}),
+		diag:         native.NewSignal(diagSnapshot{build: version.String()}),
 		page:         native.NewSignal(""),
-		saveError: native.NewSignal(""),
-		dark:       native.NewSignal(false),
+		saveError:    native.NewSignal(""),
+		dark:         native.NewSignal(false),
 		reduceMotion: native.NewSignal(false),
-		qrExpired:  native.NewSignal(false),
-		qrPending: native.NewSignal(""),
-		qr:         native.NewSignal[*native.Bitmap](nil),
-		logEntries: native.NewSignalFunc([]logEntry(nil), slices.Equal),
+		qrExpired:    native.NewSignal(false),
+		qrPending:    native.NewSignal(""),
+		qr:           native.NewSignal[*native.Bitmap](nil),
+		logEntries:   native.NewSignalFunc([]logEntry(nil), slices.Equal),
 	}
 	w.dispatch = func(update func()) {
 		dispatch(func() {
@@ -187,7 +187,7 @@ func newSessionWindow(ctx context.Context, session sessionController, dispatch f
 			}
 		})
 	}
-	w.log("Desktop ready, build " + buildRevision())
+	w.log("Desktop ready, build " + version.String())
 	w.log("Platform " + runtime.GOOS)
 	w.render()
 	return w
@@ -319,25 +319,6 @@ func (w *sessionWindow) trayMenu() *mygo.Menu {
 	return mygo.NewMenu([]*mygo.MenuItem{item("显示主窗口", w.show), w.trayItem, mygo.Separator(), item("退出", w.quit)})
 }
 
-func buildRevision() string {
-	if info, ok := debug.ReadBuildInfo(); ok {
-		for _, setting := range info.Settings {
-			if setting.Key == "vcs.revision" && setting.Value != "" {
-				return setting.Value
-			}
-		}
-	}
-	return "dev"
-}
-
-func shortBuildRevision() string {
-	rev := buildRevision()
-	if len(rev) == 40 {
-		return rev[:8]
-	}
-	return rev
-}
-
 func stageLabel(stage string) string {
 	switch stage {
 	case "", "stopped":
@@ -389,8 +370,7 @@ func (ui *sessionWindow) buildDiagSnapshot(state controller.Snapshot, f face) di
 		failedAt:      stageLabel(state.Diagnostics.FailedAt),
 		reason:        state.Diagnostics.Reason,
 		online:        online,
-		version:       shortBuildRevision(),
-		build:         shortBuildRevision(),
+		build:         version.String(),
 		trackedFlows:  state.Health.TrackedFlows,
 		dnsHits:       state.Health.DNSCacheHits,
 		dnsMisses:     state.Health.DNSCacheMisses,

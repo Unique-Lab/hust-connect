@@ -196,7 +196,7 @@ func TestCLINodeFailover(t *testing.T) {
 			g.mu.Unlock()
 			if scenario == "backup" {
 				checkGatewaySession(t, l, g, n)
-				if l.events.count("node", "vip") != 1 || l.events.count("node", "tcp") != 1 {
+				if l.events.count("node", "vip") != 0 || l.events.count("node", "tcp") != 1 {
 					t.Fatal("backup node did not serve the tunnel")
 				}
 			} else {

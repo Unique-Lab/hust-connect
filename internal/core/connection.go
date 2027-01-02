@@ -50,7 +50,9 @@ type Connection struct {
 	cancel    context.CancelCauseFunc
 	closeOnce sync.Once
 	control   *atrust.Control
-	data      dataSession
+	transport transportLifecycle
+	router    *Router
+	tunReady  bool
 }
 
 // Connect starts the aTrust session and routing policy.
@@ -105,8 +107,7 @@ func Connect(ctx context.Context, options Options) (*Connection, error) {
 	transport := atrust.NewDataPlane(ctx, setup)
 	router := newSessionRouter(transport, snapshot, underlay.DialContext, resolver)
 	router.upstream = upstream
-	data := dataSession{stack: transport, router: router, tunReady: resolver != nil}
-	c := joinPlanes(control, data)
+	c := joinPlanes(control, transport, router, resolver != nil)
 	if err := c.Err(); err != nil {
 		c.Close()
 		return nil, err
@@ -114,37 +115,28 @@ func Connect(ctx context.Context, options Options) (*Connection, error) {
 	return c, nil
 }
 
-// The data plane consumes a transport setup, never a mutable Control or login options.
-type dataSession struct {
-	stack    packetStack
-	router   *Router
-	tunReady bool
-}
-
-type packetStack interface {
+type transportLifecycle interface {
 	Done() <-chan struct{}
 	Err() error
 	Close()
 	Stats() atrust.TransportStats
 }
 
-func (d dataSession) close() {
-	d.router.Close()
-	d.stack.Close()
-}
-
 // joinPlanes links terminal events only. Transient probe and refresh failures
 // stay local to Control and must not interrupt active traffic.
-func joinPlanes(control *atrust.Control, data dataSession) *Connection {
+func joinPlanes(control *atrust.Control, transport transportLifecycle, router *Router, tunReady bool) *Connection {
 	lifecycle, cancel := context.WithCancelCause(control.Context())
-	c := &Connection{lifecycle: lifecycle, cancel: cancel, control: control, data: data}
+	c := &Connection{
+		lifecycle: lifecycle, cancel: cancel, control: control,
+		transport: transport, router: router, tunReady: tunReady,
+	}
 	go func() {
 		select {
 		case <-lifecycle.Done():
-		case <-data.stack.Done():
+		case <-transport.Done():
 			cause := context.Cause(control.Context())
 			if cause == nil {
-				cause = fmt.Errorf("aTrust transport: %w", data.stack.Err())
+				cause = fmt.Errorf("aTrust transport: %w", transport.Err())
 			}
 			cancel(cause)
 		}
@@ -155,7 +147,7 @@ func joinPlanes(control *atrust.Control, data dataSession) *Connection {
 
 // DialContext applies the current gateway's resource and DNS policy.
 func (c *Connection) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
-	ctx = log.StartRouteTrace(ctx, "proxy", c.data.router.policy.generation)
+	ctx = log.StartRouteTrace(ctx, "proxy", c.router.policy.generation)
 	if err := context.Cause(c.lifecycle); err != nil {
 		return nil, err
 	}
@@ -163,7 +155,7 @@ func (c *Connection) DialContext(ctx context.Context, network, address string) (
 	defer cancel()
 	stop := context.AfterFunc(c.lifecycle, cancel)
 	defer stop()
-	return c.data.router.dialContext(dialCtx, network, address)
+	return c.router.dialContext(dialCtx, network, address)
 }
 
 // Done is closed when the session, transport, or caller ends the connection.
@@ -179,7 +171,8 @@ func (c *Connection) Err() error {
 func (c *Connection) Close() {
 	c.closeOnce.Do(func() {
 		c.cancel(context.Canceled)
-		c.data.close()
+		c.router.Close()
+		c.transport.Close()
 		c.control.Close()
 	})
 }

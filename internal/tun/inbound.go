@@ -7,6 +7,7 @@ package tun
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/netip"
@@ -68,7 +69,13 @@ func Run(ctx context.Context, device PacketDevice, options Options, ready func()
 		}
 		defer closeStore()
 	}
-	return runPlatformTUN(ctx, device, mtu, ready, options.DNS, options.FallbackDNS, dns, func(ctx context.Context, network string, destination netip.AddrPort, client net.Conn) {
+	ctx, cancel := context.WithCancelCause(ctx)
+	closed := make(chan error, 1)
+	context.AfterFunc(ctx, func() { closed <- CloseTUNDevice(device) })
+
+	handle := func(ctx context.Context, network string, destination netip.AddrPort, client net.Conn) {
+		defer client.Close()
+		defer closeOnCancel(ctx, client)()
 		if destination.Addr() == options.DNS && destination.Port() == 53 {
 			dns.serveConn(ctx, "tcp", client, nil)
 			return
@@ -104,7 +111,40 @@ func Run(ctx context.Context, device PacketDevice, options Options, ready func()
 		} else {
 			relayTUNUDP(client, upstream)
 		}
-	})
+	}
+	runPlatformTUN(ctx, cancel, device, mtu, ready, options, dns, handle)
+	cancel(nil)
+	if err := <-closed; err != nil {
+		return errors.Join(context.Cause(ctx), err)
+	}
+	return context.Cause(ctx)
+}
+
+const maxFlows = 256
+
+type flowHandler func(context.Context, string, netip.AddrPort, net.Conn)
+
+// Both backends finish setup before announcing readiness. Cancellation closes
+// the device to unblock reads, then the backend drains its outstanding flows.
+func readPackets(ctx context.Context, cancel context.CancelCauseFunc, device PacketDevice, ready func(), receive func([]byte) error) {
+	if ready != nil && ctx.Err() == nil {
+		ready()
+	}
+	buf := make([]byte, 65535)
+	for ctx.Err() == nil {
+		n, err := device.ReadPacket(buf)
+		if err == nil && (n <= 0 || n > len(buf)) {
+			err = fmt.Errorf("invalid packet size %d", n)
+		}
+		if err != nil {
+			cancel(fmt.Errorf("read TUN packet: %w", err))
+			return
+		}
+		if err := receive(buf[:n]); err != nil {
+			cancel(err)
+			return
+		}
+	}
 }
 
 func closeOnCancel(ctx context.Context, c io.Closer) func() bool {

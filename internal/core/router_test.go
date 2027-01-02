@@ -65,6 +65,15 @@ func TestMatchedVPNDomainCannotDialDirect(t *testing.T) {
 	}
 }
 
+type routeKind string
+
+const (
+	routeDirect routeKind = "direct"
+	routeTCP    routeKind = "atrust_tcp"
+	routeL3     routeKind = "atrust_l3"
+	routeReject routeKind = "reject"
+)
+
 type capturingStack struct {
 	routes        []atrust.TCPRoute
 	ips           []netip.Addr

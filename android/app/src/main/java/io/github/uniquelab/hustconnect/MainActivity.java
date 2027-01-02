@@ -61,7 +61,6 @@ public final class MainActivity extends Activity {
     private LoginPage login;
     private Dialog settingsDialog;
     private Dialog logsDialog;
-    private ScrollView logScroll;
     private ConnectionService.LogEvent lastEvent;
     private Button clearSession;
     private TextView sessionHint;
@@ -309,11 +308,9 @@ public final class MainActivity extends Activity {
     private void showLogs() {
         Dialog dialog = panel(R.layout.connection_logs, R.string.logs);
         logsDialog = dialog;
-        logScroll = dialog.findViewById(R.id.log_scroll);
         dialog.setOnDismissListener(window -> {
             logsDialog = null;
             lastEvent = null;
-            logScroll = null;
         });
         Button copy = dialog.findViewById(R.id.copy_logs);
         copy.setOnClickListener(view -> {
@@ -321,7 +318,7 @@ public final class MainActivity extends Activity {
                 return;
             }
             getSystemService(ClipboardManager.class).setPrimaryClip(
-                    ClipData.newPlainText("HUST Connect logs", service.connectionLog()));
+                    ClipData.newPlainText(getString(R.string.logs), diagnosticText()));
             copy.setText(R.string.copied);
             copy.postDelayed(() -> copy.setText(R.string.copy_logs), 1500);
         });
@@ -332,26 +329,42 @@ public final class MainActivity extends Activity {
             }
         });
         dialog.show();
-        renderLogs();
+        render();
     }
 
-    private void renderLogs() {
+    private String diagnosticText() {
+        StringBuilder text = new StringBuilder();
+        for (int id : new int[]{R.id.diagnostic_status, R.id.diagnostic_detail, R.id.diagnostic_network}) {
+            TextView line = logsDialog.findViewById(id);
+            if (line.getVisibility() == View.VISIBLE) text.append(line.getText()).append('\n');
+        }
+        return text.append(service.connectionLog()).toString();
+    }
+
+    private void renderLogs(String heading, String subtitle, boolean failed) {
         if (logsDialog == null) {
             return;
         }
+        TextView title = logsDialog.findViewById(R.id.diagnostic_status);
+        title.setText(getString(R.string.diagnostic_status, heading));
+        TextView info = logsDialog.findViewById(R.id.diagnostic_detail);
+        info.setVisibility(subtitle.isEmpty() ? View.GONE : View.VISIBLE);
+        info.setText(subtitle);
+        info.setTextColor(getColor(failed ? R.color.vpn_error : R.color.vpn_muted));
+        TextView network = logsDialog.findViewById(R.id.diagnostic_network);
+        network.setText(service == null ? "" : service.networkSummary());
+        Button copy = logsDialog.findViewById(R.id.copy_logs);
+        copy.setEnabled(service != null);
         LinearLayout rows = logsDialog.findViewById(R.id.log_events);
         ConnectionService.LogEvent latest = service == null ? null : service.latestEvent();
         if (latest == lastEvent && rows.getChildCount() > 0) {
             return;
         }
         lastEvent = latest;
-        boolean atBottom = !logScroll.canScrollVertically(1);
         rows.removeAllViews();
-        for (int id : new int[]{R.id.copy_logs, R.id.clear_logs}) {
-            View button = logsDialog.findViewById(id);
-            button.setEnabled(latest != null);
-            button.setAlpha(latest == null ? 0.45f : 1f);
-        }
+        View clear = logsDialog.findViewById(R.id.clear_logs);
+        clear.setEnabled(latest != null);
+        clear.setAlpha(latest == null ? 0.45f : 1f);
         if (latest == null) {
             TextView empty = new TextView(this);
             empty.setText(R.string.no_logs);
@@ -372,11 +385,7 @@ public final class MainActivity extends Activity {
             if (event.warning()) {
                 message.setTextColor(getColor(R.color.vpn_error));
             }
-            rows.addView(row);
-        }
-        if (atBottom) {
-            ScrollView scroll = logScroll;
-            scroll.post(() -> scroll.fullScroll(View.FOCUS_DOWN));
+            rows.addView(row, 0);
         }
     }
 
@@ -618,7 +627,7 @@ public final class MainActivity extends Activity {
             sessionHint.setVisibility(canClear ? View.GONE : View.VISIBLE);
         }
 
-        renderLogs();
+        renderLogs(heading, failed ? getString(issue) : subtitle, failed);
     }
 
     private void closeLogin() {
