@@ -17,20 +17,21 @@ import (
 
 func TestPipePackets(t *testing.T) {
 	var b bytes.Buffer
+	d := pipeDevice{conn: frameConn{r: &b, w: &b}}
 	for _, s := range []string{"first", "second"} {
-		if _, err := writeFrame(&b, []byte(s)); err != nil {
+		if _, err := d.Write([]byte(s)); err != nil {
 			t.Fatal(err)
 		}
 	}
 	for _, s := range []string{"first", "second"} {
 		p := make([]byte, 1400)
-		n, err := readFrame(&b, p)
+		n, err := d.Read(p)
 		if err != nil || string(p[:n]) != s {
 			t.Fatal(n, err)
 		}
 	}
 	for _, p := range [][]byte{{0, 0}, {255, 255}, {0, 2, 1}} {
-		if _, err := readFrame(bytes.NewReader(p), make([]byte, 1400)); err == nil {
+		if _, err := new(frameReader).read(bytes.NewReader(p), make([]byte, 1400)); err == nil {
 			t.Fatal("accepted invalid packet")
 		}
 	}

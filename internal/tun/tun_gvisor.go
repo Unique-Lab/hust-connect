@@ -28,19 +28,55 @@ import (
 
 const nicID tcpip.NICID = 1
 
-func writePacket(packet *stack.PacketBuffer, write func([]byte) (int, error)) error {
-	size := packet.Size()
-	if size == 0 {
-		return nil
+// Only the first packet may block. Retain the views through the synchronous
+// write, then release them even on a short write or disconnect.
+func writeQueued(ctx context.Context, link *channel.Endpoint, device PacketDevice) error {
+	writer, batch := device.(PacketBatchWriter)
+	limit := 1
+	if batch {
+		limit = max(1, writer.BatchSize())
 	}
-	view := packet.ToView()
-	defer view.Release()
-	n, err := write(view.AsSlice())
-	if err != nil {
-		return err
-	}
-	if n != size {
-		return io.ErrShortWrite
+	views := make([]*buffer.View, limit)
+	data := make([][]byte, limit)
+	for ctx.Err() == nil {
+		packet := link.ReadContext(ctx)
+		if packet == nil {
+			return nil
+		}
+		n := 0
+		for {
+			if packet.Size() != 0 {
+				views[n] = packet.ToView()
+				data[n] = views[n].AsSlice()
+				n++
+			}
+			packet.DecRef()
+			if n == limit || ctx.Err() != nil {
+				break
+			}
+			packet = link.Read()
+			if packet == nil {
+				break
+			}
+		}
+		var err error
+		if n == 1 {
+			var written int
+			written, err = device.WritePacket(data[0])
+			if err == nil && written != len(data[0]) {
+				err = io.ErrShortWrite
+			}
+		} else if n > 1 {
+			err = writer.WritePackets(data[:n])
+		}
+		for i := 0; i < n; i++ {
+			views[i].Release()
+			views[i] = nil
+			data[i] = nil
+		}
+		if err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -136,17 +172,8 @@ func runPlatformTUN(ctx context.Context, cancel context.CancelCauseFunc, device 
 	s.SetTransportProtocolHandler(udp.ProtocolNumber, udpForwarder.HandlePacket)
 
 	flows.Go(func() {
-		for ctx.Err() == nil {
-			packet := link.ReadContext(ctx)
-			if packet == nil {
-				return
-			}
-			err := writePacket(packet, device.WritePacket)
-			packet.DecRef()
-			if err != nil {
-				cancel(fmt.Errorf("write TUN packet: %w", err))
-				return
-			}
+		if err := writeQueued(ctx, link, device); err != nil {
+			cancel(fmt.Errorf("write TUN packet: %w", err))
 		}
 	})
 

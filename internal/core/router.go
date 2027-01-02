@@ -95,16 +95,16 @@ func (d *Router) dial(ctx context.Context, network, host string, dst netip.AddrP
 			continue
 		}
 		destination := netip.AddrPortFrom(ip, dst.Port())
-		route, err := d.tunnelRoute(host, protocol, destination, selected)
+		route, hasRoute, err := d.tunnelRoute(host, protocol, destination, selected)
 		if err != nil {
 			failures = append(failures, fmt.Errorf("%s: %w", destination, err))
 			continue
 		}
-		conn, err := d.dialDestination(ctx, network, destination, route, len(ips)-i)
+		conn, err := d.dialDestination(ctx, network, destination, route, hasRoute, len(ips)-i)
 		if err == nil {
 			return conn, nil
 		}
-		if allowDeniedFallback && route != nil && errors.Is(err, atrust.ErrTCPTunnelConnectionNotAllowed) {
+		if allowDeniedFallback && hasRoute && errors.Is(err, atrust.ErrTCPTunnelConnectionNotAllowed) {
 			log.RouteTracef(ctx, "stage=fallback initial=tcp-tunnel status=0x02 next=direct")
 			conn, err := d.dialDirect(ctx, network, destination)
 			if err == nil {
@@ -123,8 +123,8 @@ func (d *Router) dial(ctx context.Context, network, host string, dst netip.AddrP
 	return nil, errors.Join(failures...)
 }
 
-func (d *Router) dialDestination(ctx context.Context, network string, destination netip.AddrPort, route *atrust.TCPRoute, remaining int) (net.Conn, error) {
-		if remaining > 1 {
+func (d *Router) dialDestination(ctx context.Context, network string, destination netip.AddrPort, route atrust.TCPRoute, hasRoute bool, remaining int) (net.Conn, error) {
+	if remaining > 1 {
 		budget := 5 * time.Second
 		if deadline, ok := ctx.Deadline(); ok {
 			budget = min(budget, time.Until(deadline)/time.Duration(remaining))
@@ -133,10 +133,10 @@ func (d *Router) dialDestination(ctx context.Context, network string, destinatio
 		ctx, cancel = context.WithTimeout(ctx, budget)
 		defer cancel()
 	}
-	if route == nil {
+	if !hasRoute {
 		return d.dialDirect(ctx, network, destination)
 	}
-	return d.vpn.DialTCP(ctx, destination, *route)
+	return d.vpn.DialTCP(ctx, destination, route)
 }
 
 func (r *Router) dialDirect(ctx context.Context, network string, dst netip.AddrPort) (net.Conn, error) {
@@ -149,29 +149,30 @@ func (r *Router) dialDirect(ctx context.Context, network string, dst netip.AddrP
 // ErrUnsupportedL3Transport prevents sending an L3-only resource directly.
 var ErrUnsupportedL3Transport = errors.New("generic L3 tunnel transport is not supported")
 
-// Only an unmatched destination may return a nil route without an error.
-func (r *Router) tunnelRoute(host, protocol string, dst netip.AddrPort, domain *DomainResource) (*atrust.TCPRoute, error) {
+// Only an unmatched destination may return hasRoute=false without an error.
+func (r *Router) tunnelRoute(host, protocol string, dst netip.AddrPort, domain *DomainResource) (atrust.TCPRoute, bool, error) {
 	if domain == nil {
 		rule, ok := r.policy.ip.MatchTunnel(dst.Addr(), protocol, int(dst.Port()))
 		if !ok {
-			return nil, nil
+			return atrust.TCPRoute{}, false, nil
 		}
-		return rule.tcpRoute(protocol)
+		route, err := rule.tcpRoute(protocol)
+		return route, err == nil, err
 	}
 	if !dst.Addr().Is4() {
-		return nil, fmt.Errorf("VPN route for %s requires IPv4", host)
+		return atrust.TCPRoute{}, false, fmt.Errorf("VPN route for %s requires IPv4", host)
 	}
 	route, err := domain.tcpRoute(protocol)
 	if err != nil {
-		return nil, err
+		return atrust.TCPRoute{}, false, err
 	}
 	route.Host, route.AddrPretend = host, domain.AddrPretend
-	return route, nil
+	return route, true, nil
 }
 
-func (rule policyRule) tcpRoute(protocol string) (*atrust.TCPRoute, error) {
+func (rule policyRule) tcpRoute(protocol string) (atrust.TCPRoute, error) {
 	if protocol != "tcp" || rule.EnableTCPPrefL3 {
-		return nil, ErrUnsupportedL3Transport
+		return atrust.TCPRoute{}, ErrUnsupportedL3Transport
 	}
-	return &atrust.TCPRoute{AppID: rule.AppID, NodeGroupID: rule.NodeGroupID}, nil
+	return atrust.TCPRoute{AppID: rule.AppID, NodeGroupID: rule.NodeGroupID}, nil
 }

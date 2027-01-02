@@ -102,7 +102,7 @@ func runPlatformTUN(ctx context.Context, cancel context.CancelCauseFunc, device 
 		}
 		return writeDev(dnsutil.EncodeUDPIPv4(srcIP, dstIP, srcPort, dstPort, payload))
 	}
-	writeUDPDNSReply := func(srcIP, dstIP netip.Addr, srcPort, dstPort uint16, reply *dnsmessage.Message) error {
+	writeUDPDNSReply := func(srcIP, dstIP netip.Addr, srcPort, dstPort uint16, reply *dnsResponse) error {
 		writeMu.Lock()
 		defer writeMu.Unlock()
 		payload := packDNSInto(udpPkt[28:28], reply, true)
@@ -217,8 +217,8 @@ func runPlatformTUN(ctx context.Context, cancel context.CancelCauseFunc, device 
 			if !ok || dstPort != 53 || (dstIP != options.DNS && !slices.Contains(options.FallbackDNS, dstIP)) {
 				return nil
 			}
-			reply, host := dnsReply(payload)
-			if reply == nil {
+			reply, host, ok := dnsReply(payload)
+			if !ok {
 				return nil
 			}
 			sendUDP := func(data []byte) {
@@ -228,7 +228,7 @@ func runPlatformTUN(ctx context.Context, cancel context.CancelCauseFunc, device 
 					}
 				}
 			}
-			sendReply := func(r *dnsmessage.Message) {
+			sendReply := func(r *dnsResponse) {
 				if r != nil && ctx.Err() == nil {
 					if err := writeUDPDNSReply(dstIP, srcIP, 53, srcPort, r); err != nil {
 						cancel(err)
@@ -237,8 +237,8 @@ func runPlatformTUN(ctx context.Context, cancel context.CancelCauseFunc, device 
 			}
 			isFallback := dstIP != options.DNS
 			campus := !isFallback || (resolver.isCampusHost != nil && resolver.isCampusHost(host))
-			if isFallback && len(reply.Questions) == 0 {
-				sendReply(reply)
+			if isFallback && !reply.hasQuestion {
+				sendReply(&reply)
 				return nil
 			}
 			if isFallback && !campus && resolver.forwardUDP != nil {
@@ -250,8 +250,8 @@ func runPlatformTUN(ctx context.Context, cancel context.CancelCauseFunc, device 
 				}
 				resolver.mu.Unlock()
 				if !acquired {
-					reply.RCode = dnsmessage.RCodeServerFailure
-					sendReply(reply)
+					reply.header.RCode = dnsmessage.RCodeServerFailure
+					sendReply(&reply)
 					return nil
 				}
 				wire := bytes.Clone(payload)
@@ -262,8 +262,8 @@ func runPlatformTUN(ctx context.Context, cancel context.CancelCauseFunc, device 
 						return resolver.forwardUDP(ctx, server)
 					}, wire, true)
 					if err != nil {
-						reply.RCode = dnsmessage.RCodeServerFailure
-						sendReply(reply)
+						reply.header.RCode = dnsmessage.RCodeServerFailure
+						sendReply(&reply)
 						return
 					}
 					sendUDP(data)
@@ -274,7 +274,7 @@ func runPlatformTUN(ctx context.Context, cancel context.CancelCauseFunc, device 
 			if limits.acquire(nil) {
 				flows.Go(func() {
 					defer limits.release()
-					sendReply(resolver.answerUDPMessage(ctx, reply, host))
+					sendReply(resolver.answerUDPMessage(ctx, &reply, host))
 				})
 			}
 		case 6:

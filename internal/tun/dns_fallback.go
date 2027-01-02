@@ -97,21 +97,21 @@ func (dns *tunDNS) serveConn(ctx context.Context, network string, conn net.Conn,
 			dns.start(ctx, &workers, packet, pending, send)
 			continue
 		}
-		reply, host := dnsReply(packet)
-		if reply == nil {
+		reply, host, ok := dnsReply(packet)
+		if !ok {
 			if !udp {
 				return
 			}
 			continue
 		}
-		if len(reply.Questions) == 0 {
-			send(packDNS(reply, udp))
+		if !reply.hasQuestion {
+			send(packDNS(&reply, udp))
 			continue
 		}
 		campus := dns.isCampusHost(host)
 		if !dns.admit(&active, campus, udp) {
-			reply.RCode = dnsmessage.RCodeServerFailure
-			send(packDNS(reply, udp))
+			reply.header.RCode = dnsmessage.RCodeServerFailure
+			send(packDNS(&reply, udp))
 			continue
 		}
 		// The next read reuses buf. Only a forwarded request needs the wire bytes.
@@ -127,13 +127,13 @@ func (dns *tunDNS) serveConn(ctx context.Context, network string, conn net.Conn,
 				dns.mu.Unlock()
 			}()
 			if campus {
-				send(dns.answer(ctx, reply, host, udp))
+				send(dns.answer(ctx, &reply, host, udp))
 				return
 			}
 			data, err := dnsutil.Forward(ctx, forward, wire, udp)
 			if err != nil {
-				reply.RCode = dnsmessage.RCodeServerFailure
-				send(packDNS(reply, udp))
+				reply.header.RCode = dnsmessage.RCodeServerFailure
+				send(packDNS(&reply, udp))
 				return
 			}
 			send(data)

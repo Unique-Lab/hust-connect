@@ -5,6 +5,7 @@
 package platform
 
 import (
+	"bufio"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -264,21 +265,62 @@ func listenHelper(name string) (net.Listener, error) {
 	if err != nil {
 		return nil, err
 	}
-	return winio.ListenPipe(name, &winio.PipeConfig{SecurityDescriptor: "D:P(A;;GA;;;" + user.User.Sid.String() + ")(A;;GA;;;BA)", InputBufferSize: 262144, OutputBufferSize: 262144})
+	return winio.ListenPipe(name, &winio.PipeConfig{SecurityDescriptor: "D:P(A;;GA;;;" + user.User.Sid.String() + ")(A;;GA;;;BA)", InputBufferSize: 64 << 10, OutputBufferSize: 64 << 10})
 }
 
 func pipeHandle(c net.Conn) windows.Handle { return windows.Handle(c.(interface{ Fd() uintptr }).Fd()) }
 
+// Bound a full batch below the pipe quota. Larger pipe queues inflated
+// latency for small packets behind bulk transfers.
+const pipeBatchSize = 32
+
 type pipeDevice struct {
+	reader  frameReader
+	writeMu sync.Mutex
+	frame   [pipeBatchSize * (deviceMTU + 2)]byte
 	conn    net.Conn
 	process windows.Handle
 	once    sync.Once
 	err     error
 }
 
-func (d *pipeDevice) Read(b []byte) (int, error) { return readFrame(d.conn, b) }
+func (d *pipeDevice) Read(b []byte) (int, error) { return d.reader.read(d.conn, b) }
 
-func (d *pipeDevice) Write(b []byte) (int, error) { return writeFrame(d.conn, b) }
+func (d *pipeDevice) Write(b []byte) (int, error) {
+	d.writeMu.Lock()
+	defer d.writeMu.Unlock()
+	frame, err := appendFrame(d.frame[:0], b)
+	if err != nil {
+		return 0, err
+	}
+	n, err := writeFrames(d.conn, frame)
+	return max(0, n-2), err
+}
+
+func (*pipeDevice) BatchSize() int { return pipeBatchSize }
+
+// WritePackets preserves the wire format. A failed write ends the session;
+// retrying a partial batch would duplicate packets.
+func (d *pipeDevice) WritePackets(packets [][]byte) error {
+	d.writeMu.Lock()
+	defer d.writeMu.Unlock()
+	frames := d.frame[:0]
+	for _, p := range packets {
+		if len(p) > cap(frames)-len(frames)-2 {
+			return ErrTUNHelperProtocol
+		}
+		var err error
+		frames, err = appendFrame(frames, p)
+		if err != nil {
+			return err
+		}
+	}
+	if len(frames) == 0 {
+		return nil
+	}
+	_, err := writeFrames(d.conn, frames)
+	return err
+}
 
 func (d *pipeDevice) Close() error {
 	d.once.Do(func() {
@@ -293,28 +335,62 @@ func (d *pipeDevice) Close() error {
 	return d.err
 }
 
-func readFrame(r io.Reader, b []byte) (int, error) {
-	var h [2]byte
-	if _, err := io.ReadFull(r, h[:]); err != nil {
-		return 0, err
+type frameReader struct{ input *bufio.Reader }
+
+// peek borrows a complete payload until discard. Never reserve a Wintun
+// send slot while waiting for the rest of a fragmented frame.
+func (f *frameReader) peek(r io.Reader) ([]byte, error) {
+	if f.input == nil {
+		f.input = bufio.NewReaderSize(r, 64<<10)
 	}
-	n := int(binary.BigEndian.Uint16(h[:]))
-	if n == 0 || n > deviceMTU || n > len(b) {
-		return 0, ErrTUNHelperProtocol
+	h, err := f.input.Peek(2)
+	if err != nil {
+		if err == io.EOF && len(h) > 0 {
+			err = io.ErrUnexpectedEOF
+		}
+		return nil, err
 	}
-	return io.ReadFull(r, b[:n])
+	n := int(binary.BigEndian.Uint16(h))
+	if n == 0 || n > deviceMTU {
+		return nil, ErrTUNHelperProtocol
+	}
+	frame, err := f.input.Peek(n + 2)
+	if err == io.EOF {
+		err = io.ErrUnexpectedEOF
+	}
+	if err != nil {
+		return nil, err
+	}
+	return frame[2:], nil
 }
 
-func writeFrame(w io.Writer, b []byte) (int, error) {
-	if len(b) == 0 || len(b) > deviceMTU {
+func (f *frameReader) discard(n int) { f.input.Discard(n + 2) }
+
+func (f *frameReader) read(r io.Reader, b []byte) (int, error) {
+	p, err := f.peek(r)
+	if err != nil {
+		return 0, err
+	}
+	if len(p) > len(b) {
 		return 0, ErrTUNHelperProtocol
 	}
-	frame := make([]byte, len(b)+2)
-	binary.BigEndian.PutUint16(frame, uint16(len(b)))
-	copy(frame[2:], b)
+	n := copy(b, p)
+	f.discard(n)
+	return n, nil
+}
+
+func appendFrame(dst, b []byte) ([]byte, error) {
+	if len(b) == 0 || len(b) > deviceMTU {
+		return dst, ErrTUNHelperProtocol
+	}
+	dst = binary.BigEndian.AppendUint16(dst, uint16(len(b)))
+	return append(dst, b...), nil
+}
+
+func writeFrames(w io.Writer, frame []byte) (int, error) {
 	n, err := w.Write(frame)
 	if err == nil && n != len(frame) {
 		err = io.ErrShortWrite
 	}
-	return max(0, n-2), err
+	return n, err
 }

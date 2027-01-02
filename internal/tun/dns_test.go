@@ -381,9 +381,11 @@ func TestTUNRealAnswerTTLRespectsRemainingValidity(t *testing.T) {
 		{"synth.example", 0},
 		{"zero.hust.edu.cn", 0},
 	} {
-		q := dnsmessage.Message{Header: dnsmessage.Header{ID: 1}, Questions: []dnsmessage.Question{{
-			Name: dnsmessage.MustNewName(tc.host + "."), Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET,
-		}}}
+		q := dnsResponse{
+			header:      dnsmessage.Header{ID: 1, Response: true},
+			question:    dnsmessage.Question{Name: dnsmessage.MustNewName(tc.host + "."), Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET},
+			hasQuestion: true,
+		}
 		replyWire := dns.answer(t.Context(), &q, tc.host, true)
 		var reply dnsmessage.Message
 		if err := reply.Unpack(replyWire); err != nil || len(reply.Answers) != 1 {

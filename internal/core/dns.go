@@ -247,7 +247,7 @@ func (r *Router) newGatewayDNS(servers ...string) []gatewayDNS {
 				if err != nil {
 					return nil, err
 				}
-				return r.vpn.DialTCP(ctx, address, *route)
+				return r.vpn.DialTCP(ctx, address, route)
 			})
 			dns.tcp = func(ctx context.Context, host string) ([]netip.Addr, error) {
 				ans, err := dns.tcpTTL(ctx, host)

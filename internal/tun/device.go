@@ -14,6 +14,13 @@ type PacketDevice interface {
 	Close() error
 }
 
+// PacketBatchWriter optionally writes up to BatchSize queued packets in order.
+// It must not retain the slices after returning.
+type PacketBatchWriter interface {
+	BatchSize() int
+	WritePackets([][]byte) error
+}
+
 // TUNCloseError separates platform cleanup from the event that stopped I/O.
 type TUNCloseError struct{ Err error }
 

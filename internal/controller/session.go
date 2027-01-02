@@ -414,7 +414,14 @@ func runTUN(ctx context.Context, opts Options, warning error, publish func(Snaps
 	if err != nil {
 		return desktopOpenError(err)
 	}
-	ownedDevice := desktopPacketDevice{ReadWriteCloser: attachment.Packets, name: attachment.Name, mtu: attachment.MTU}
+	base := desktopPacketDevice{ReadWriteCloser: attachment.Packets, name: attachment.Name, mtu: attachment.MTU}
+	var ownedDevice core.PacketDevice = base
+	if writer, ok := attachment.Packets.(tun.PacketBatchWriter); ok {
+		ownedDevice = struct {
+			desktopPacketDevice
+			tun.PacketBatchWriter
+		}{base, writer}
+	}
 	network := core.TUNOptions{LocalAddr: attachment.LocalAddr, DNS: attachment.DNS, DomainPrefix: attachment.DomainPrefix, DomainStateDir: domainDir}
 	var full, writeFailed atomic.Bool
 	network.OnDomainError = func(err error) {
@@ -470,7 +477,7 @@ type desktopPacketDevice struct {
 	mtu  uint32
 }
 
-func (d desktopPacketDevice) InterfaceName() string            { return d.name }
-func (d desktopPacketDevice) ReadPacket(p []byte) (int, error) { return d.Read(p) }
+func (d desktopPacketDevice) InterfaceName() string             { return d.name }
+func (d desktopPacketDevice) ReadPacket(p []byte) (int, error)  { return d.Read(p) }
 func (d desktopPacketDevice) WritePacket(p []byte) (int, error) { return d.Write(p) }
-func (d desktopPacketDevice) MTU() uint32                      { return d.mtu }
+func (d desktopPacketDevice) MTU() uint32                       { return d.mtu }

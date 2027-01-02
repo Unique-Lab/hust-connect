@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/signal"
 	"runtime"
+	"runtime/debug"
 	"strconv"
 	"syscall"
 	"time"
@@ -235,7 +236,19 @@ func run(ctx context.Context, cfg options) (result error) {
 	return err
 }
 
+func tuneRuntime() {
+	// Cap default GOMAXPROCS on many-core desktops: this client is I/O-bound,
+	// and extra Ps inflate OS threads, stacks, and runtime metadata RSS.
+	if _, ok := os.LookupEnv("GOMAXPROCS"); !ok && runtime.GOMAXPROCS(0) > 4 {
+		runtime.GOMAXPROCS(4)
+	}
+	if _, ok := os.LookupEnv("GOMEMLIMIT"); !ok {
+		debug.SetMemoryLimit(24 << 20)
+	}
+}
+
 func main() {
+	tuneRuntime()
 	cfg, err := parseOptions(os.Args[1:], os.Stderr)
 	if errors.Is(err, flag.ErrHelp) {
 		return

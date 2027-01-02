@@ -88,66 +88,149 @@ func (dns *tunDNS) domainIP(host string) netip.Addr {
 	return ip
 }
 
-// Decode before handing off to a worker. The question owns its name, so
-// the reader can reuse the wire buffer immediately.
-func dnsReply(packet []byte) (*dnsmessage.Message, string) {
-	var query dnsmessage.Message
-	err := query.Unpack(packet)
-	if len(packet) < 12 || query.Response {
-		return nil, ""
-	}
-	reply := &dnsmessage.Message{Header: dnsmessage.Header{
-		ID: query.ID, Response: true, OpCode: query.OpCode,
-		RecursionDesired: query.RecursionDesired, RecursionAvailable: true,
-	}}
-	host := ""
-	switch {
-	case err != nil || len(query.Questions) != 1:
-		reply.RCode = dnsmessage.RCodeFormatError
-	case query.OpCode != 0 || query.Questions[0].Class != dnsmessage.ClassINET:
-		reply.RCode = dnsmessage.RCodeNotImplemented
-	default:
-		reply.Questions = query.Questions
-		host = dnsutil.NormalizeHostname(query.Questions[0].Name.String())
-	}
-	return reply, host
+type dnsARecord struct {
+	addr [4]byte
+	ttl  uint32
 }
 
-func (dns *tunDNS) answer(ctx context.Context, reply *dnsmessage.Message, host string, udp bool) []byte {
+type dnsResponse struct {
+	header      dnsmessage.Header
+	question    dnsmessage.Question
+	hasQuestion bool
+	inlineA     [4]dnsARecord
+	numInlineA  int
+	extraA      []dnsARecord
+}
+
+func (r *dnsResponse) addA(addr [4]byte, ttl uint32) {
+	rec := dnsARecord{addr: addr, ttl: ttl}
+	if r.numInlineA < len(r.inlineA) {
+		r.inlineA[r.numInlineA] = rec
+		r.numInlineA++
+		return
+	}
+	r.extraA = append(r.extraA, rec)
+}
+
+func (r *dnsResponse) clearAnswers() {
+	r.numInlineA = 0
+	r.extraA = r.extraA[:0]
+}
+
+// Decode before handing off to a worker. The question owns its name bytes, so
+// the reader can reuse the wire buffer immediately.
+func dnsReply(packet []byte) (dnsResponse, string, bool) {
+	if len(packet) < 12 {
+		return dnsResponse{}, "", false
+	}
+	var p dnsmessage.Parser
+	header, err := p.Start(packet)
+	if header.Response {
+		return dnsResponse{}, "", false
+	}
+	reply := dnsResponse{header: dnsmessage.Header{
+		ID: header.ID, Response: true, OpCode: header.OpCode,
+		RecursionDesired: header.RecursionDesired, RecursionAvailable: true,
+	}}
+	if err != nil {
+		reply.header.RCode = dnsmessage.RCodeFormatError
+		return reply, "", true
+	}
+	q, err := p.Question()
+	if err != nil {
+		reply.header.RCode = dnsmessage.RCodeFormatError
+		return reply, "", true
+	}
+	if _, err := p.Question(); err != dnsmessage.ErrSectionDone {
+		reply.header.RCode = dnsmessage.RCodeFormatError
+		return reply, "", true
+	}
+	if err := p.SkipAllAnswers(); err != nil {
+		reply.header.RCode = dnsmessage.RCodeFormatError
+		return reply, "", true
+	}
+	if err := p.SkipAllAuthorities(); err != nil {
+		reply.header.RCode = dnsmessage.RCodeFormatError
+		return reply, "", true
+	}
+	if err := p.SkipAllAdditionals(); err != nil {
+		reply.header.RCode = dnsmessage.RCodeFormatError
+		return reply, "", true
+	}
+	if header.OpCode != 0 || q.Class != dnsmessage.ClassINET {
+		reply.header.RCode = dnsmessage.RCodeNotImplemented
+		return reply, "", true
+	}
+	reply.question = q
+	reply.hasQuestion = true
+	return reply, dnsutil.NormalizeHostname(q.Name.String()), true
+}
+
+func (dns *tunDNS) answer(ctx context.Context, reply *dnsResponse, host string, udp bool) []byte {
 	if reply == nil {
 		return nil
 	}
-	if len(reply.Questions) != 0 {
-		question := reply.Questions[0]
-		switch question.Type {
+	if reply.hasQuestion {
+		switch reply.question.Type {
 		case dnsmessage.TypeA:
-			dns.answerA(ctx, reply, question, host)
+			dns.answerA(ctx, reply, host)
 		case dnsmessage.TypeAAAA: // IPv4-only attachment.
 		default:
-			reply.RCode = dnsmessage.RCodeNotImplemented
+			reply.header.RCode = dnsmessage.RCodeNotImplemented
 		}
 	}
 	return packDNS(reply, udp)
 }
 
-func (dns *tunDNS) answerUDPMessage(ctx context.Context, reply *dnsmessage.Message, host string) *dnsmessage.Message {
+func (dns *tunDNS) answerUDPMessage(ctx context.Context, reply *dnsResponse, host string) *dnsResponse {
 	if reply == nil {
 		return nil
 	}
-	if len(reply.Questions) != 0 {
-		question := reply.Questions[0]
-		switch question.Type {
+	if reply.hasQuestion {
+		switch reply.question.Type {
 		case dnsmessage.TypeA:
-			dns.answerA(ctx, reply, question, host)
+			dns.answerA(ctx, reply, host)
 		case dnsmessage.TypeAAAA: // IPv4-only attachment.
 		default:
-			reply.RCode = dnsmessage.RCodeNotImplemented
+			reply.header.RCode = dnsmessage.RCodeNotImplemented
 		}
 	}
 	return reply
 }
 
-func packDNSInto(dst []byte, reply *dnsmessage.Message, udp bool) []byte {
+func buildDNSInto(dst []byte, reply *dnsResponse, includeAnswers bool) ([]byte, error) {
+	b := dnsmessage.NewBuilder(dst, reply.header)
+	if reply.hasQuestion {
+		if err := b.StartQuestions(); err != nil {
+			return nil, err
+		}
+		if err := b.Question(reply.question); err != nil {
+			return nil, err
+		}
+	}
+	if includeAnswers && reply.numInlineA > 0 {
+		if err := b.StartAnswers(); err != nil {
+			return nil, err
+		}
+		hdr := dnsmessage.ResourceHeader{Name: reply.question.Name, Class: dnsmessage.ClassINET}
+		for i := range reply.numInlineA {
+			rec := reply.inlineA[i]
+			hdr.TTL = rec.ttl
+			if err := b.AResource(hdr, dnsmessage.AResource{A: rec.addr}); err != nil {
+				return nil, err
+			}
+		}
+		for _, rec := range reply.extraA {
+			hdr.TTL = rec.ttl
+			if err := b.AResource(hdr, dnsmessage.AResource{A: rec.addr}); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return b.Finish()
+}
+
+func packDNSInto(dst []byte, reply *dnsResponse, udp bool) []byte {
 	// Reserve the stream prefix before packing. DNS compression offsets
 	// are relative to the message, excluding the prefix.
 	prefix := 0
@@ -159,39 +242,46 @@ func packDNSInto(dst []byte, reply *dnsmessage.Message, udp bool) []byte {
 	} else {
 		dst = dst[:prefix]
 	}
-	data, err := reply.AppendPack(dst)
+	msg, err := buildDNSInto(dst[prefix:], reply, true)
 	if err != nil {
 		return nil
 	}
 	if !udp {
-		if len(data)-prefix > 65535 {
+		if len(msg) > 65535 {
 			return nil
 		}
-		binary.BigEndian.PutUint16(data, uint16(len(data)-prefix))
+		if cap(dst) < prefix+len(msg) {
+			out := make([]byte, prefix+len(msg))
+			binary.BigEndian.PutUint16(out, uint16(len(msg)))
+			copy(out[prefix:], msg)
+			return out
+		}
+		data := dst[:prefix+len(msg)]
+		binary.BigEndian.PutUint16(data, uint16(len(msg)))
 		return data
 	}
-	if len(data) > 512 {
-		reply.Truncated = true
-		reply.Answers = nil
-		data, err = reply.AppendPack(dst[:0])
+	if len(msg) > 512 {
+		reply.header.Truncated = true
+		reply.clearAnswers()
+		msg, err = buildDNSInto(dst[:0], reply, false)
 		if err != nil {
 			return nil
 		}
 	}
-	return data
+	return msg
 }
 
-func packDNS(reply *dnsmessage.Message, udp bool) []byte {
+func packDNS(reply *dnsResponse, udp bool) []byte {
 	return packDNSInto(nil, reply, udp)
 }
 
-func (dns *tunDNS) answerA(ctx context.Context, reply *dnsmessage.Message, question dnsmessage.Question, host string) {
+func (dns *tunDNS) answerA(ctx context.Context, reply *dnsResponse, host string) {
 	// The resolver coalesces lookups, but each waiter holds a DNS slot.
 	// Bound duplicates across both transports without caching failures.
 	dns.mu.Lock()
 	if dns.pendingByHost[host] >= dnsPerHost {
 		dns.mu.Unlock()
-		reply.RCode = dnsmessage.RCodeServerFailure
+		reply.header.RCode = dnsmessage.RCodeServerFailure
 		return
 	}
 	dns.pendingByHost[host]++
@@ -220,7 +310,7 @@ func (dns *tunDNS) answerA(ctx context.Context, reply *dnsmessage.Message, quest
 		ips, domainResource, err = dns.lookup(queryCtx, host)
 	}
 	if err != nil {
-		reply.RCode = dnsutil.LookupRCode(err)
+		reply.header.RCode = dnsutil.LookupRCode(err)
 		return
 	}
 
@@ -240,14 +330,11 @@ func (dns *tunDNS) answerA(ctx context.Context, reply *dnsmessage.Message, quest
 			ttl = min(ttl, secs)
 		}
 		if !ip.IsValid() || (!domainResource && dns.prefix.Contains(ip)) {
-			reply.RCode = dnsmessage.RCodeServerFailure
-			reply.Answers = nil
+			reply.header.RCode = dnsmessage.RCodeServerFailure
+			reply.clearAnswers()
 			return
 		}
-		reply.Answers = append(reply.Answers, dnsmessage.Resource{
-			Header: dnsmessage.ResourceHeader{Name: question.Name, Class: dnsmessage.ClassINET, TTL: ttl},
-			Body:   &dnsmessage.AResource{A: ip.As4()},
-		})
+		reply.addA(ip.As4(), ttl)
 		if domainResource {
 			return
 		}
@@ -299,10 +386,14 @@ func (dns *tunDNS) start(ctx context.Context, workers *sync.WaitGroup, packet []
 	if !limits.acquire(ctx.Done()) {
 		return
 	}
-	reply, host := dnsReply(packet)
+	reply, host, ok := dnsReply(packet)
 	workers.Go(func() {
 		defer limits.release()
-		send(dns.answer(ctx, reply, host, pending == nil))
+		if !ok {
+			send(nil)
+			return
+		}
+		send(dns.answer(ctx, &reply, host, pending == nil))
 	})
 }
 
