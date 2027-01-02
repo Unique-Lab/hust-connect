@@ -47,6 +47,7 @@ type Options struct {
 	StateFile          string
 	SOCKSAddr          string
 	HTTPAddr           string
+	UpstreamProxy      string
 	RootCAs            *x509.CertPool
 	LoginMethod        auth.LoginMethod
 	ChallengeHandler   authchallenge.Handler
@@ -303,6 +304,15 @@ func (status *Snapshot) applyProxy(ctx context.Context, proxy proxyTransaction, 
 }
 
 func connectionOptions(ctx context.Context, opts Options) (core.Options, error) {
+	if opts.UpstreamProxy != "" {
+		_, upstreamAddr, err := core.ParseUpstreamProxy(opts.UpstreamProxy)
+		if err != nil {
+			return core.Options{}, err
+		}
+		if upstreamAddr == opts.HTTPAddr || upstreamAddr == opts.SOCKSAddr {
+			return core.Options{}, errors.New("upstream proxy must not point to hust-connect's own listener")
+		}
+	}
 	clientData, save, err := state.LoadSession(ctx, opts.StateFile)
 	if err != nil {
 		return core.Options{}, fmt.Errorf("load session state: %w", err)
@@ -317,6 +327,7 @@ func connectionOptions(ctx context.Context, opts Options) (core.Options, error) 
 		ChallengeHandler: opts.ChallengeHandler,
 		ClientData:       clientData,
 		SaveClientData:   save,
+		UpstreamProxy:    opts.UpstreamProxy,
 	}, nil
 }
 

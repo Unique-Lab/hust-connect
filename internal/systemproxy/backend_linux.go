@@ -80,6 +80,22 @@ func (b kdeProxy) ID() string { return "kde:" + b.file }
 // The bypass list can change without taking ownership of the proxy endpoints.
 func (kdeProxy) preserveExternalChange(key string) bool { return key == "NoProxyFor" }
 
+func (kdeProxy) groupSuperseded(entries []change, current map[string]value) bool {
+	proxyType := current["ProxyType"]
+	if !proxyType.Present || proxyType.Text != "1" {
+		return true
+	}
+	for _, entry := range entries {
+		switch entry.Key {
+		case "httpProxy", "httpsProxy":
+			if current[entry.Key] == entry.After {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 func (kdeProxy) Plan(host, port string) []change {
 	address := "http://" + net.JoinHostPort(host, port)
 	return []change{
@@ -175,6 +191,27 @@ func (gnomeProxy) ID() string {
 }
 
 func (gnomeProxy) preserveExternalChange(key string) bool { return key == "ignore-hosts" }
+
+func (gnomeProxy) groupSuperseded(entries []change, current map[string]value) bool {
+	mode := current["mode"]
+	if !mode.Present || mode.Text != "'manual'" {
+		return true
+	}
+	var httpHost, httpPort, httpsHost, httpsPort bool
+	for _, entry := range entries {
+		switch entry.Key {
+		case "http/host":
+			httpHost = current[entry.Key] == entry.After
+		case "http/port":
+			httpPort = current[entry.Key] == entry.After
+		case "https/host":
+			httpsHost = current[entry.Key] == entry.After
+		case "https/port":
+			httpsPort = current[entry.Key] == entry.After
+		}
+	}
+	return !(httpHost && httpPort) && !(httpsHost && httpsPort)
+}
 
 func (gnomeProxy) Plan(host, port string) []change {
 	if strings.Contains(host, ":") {

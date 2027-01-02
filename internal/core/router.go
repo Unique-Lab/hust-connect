@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"strconv"
 	"strings"
 	"time"
 
@@ -67,6 +68,14 @@ func (d *Router) dial(ctx context.Context, network, host string, dst netip.AddrP
 	var selected *DomainResource
 	offset := 0
 	if host != "" {
+		// Forward non-campus hostnames directly to the upstream proxy so its
+		// own domain rules and Fake-IP handling remain intact. Campus hosts
+		// must still resolve so IP/CIDR tunnel rules can match them.
+		if d.upstream != nil && protocol == "tcp" && !isCampusHost(host) {
+			if rule := d.policy.domain.SelectTunnel(host, protocol, port); rule == nil {
+				return d.upstream(ctx, network, net.JoinHostPort(host, strconv.Itoa(port)))
+			}
+		}
 		var err error
 		ips, selected, err = d.resolve(ctx, host, protocol, port)
 		if err != nil {
@@ -118,6 +127,9 @@ func (d *Router) dial(ctx context.Context, network, host string, dst netip.AddrP
 func (r *Router) dispatch(ctx context.Context, decision routeDecision, network string, dst netip.AddrPort) (net.Conn, error) {
 	switch decision.kind {
 	case routeDirect:
+		if r.upstream != nil && (network == "tcp" || network == "tcp4" || network == "tcp6") {
+			return r.upstream(ctx, network, dst.String())
+		}
 		return r.direct(ctx, network, dst.String())
 	case routeTCP:
 		return r.stack.DialTCP(ctx, dst, decision.resource)

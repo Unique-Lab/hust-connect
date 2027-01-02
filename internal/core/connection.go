@@ -39,6 +39,10 @@ type Options struct {
 	// PublicDNS is a reachable DNS server outside the TUN. Its queries use
 	// UnderlayDialer. Required when serving TUN traffic.
 	PublicDNS netip.AddrPort
+	// UpstreamProxy optionally forwards non-campus TCP traffic to an HTTP or
+	// SOCKS5 proxy (e.g. "http://127.0.0.1:7890" or "socks5://127.0.0.1:7890").
+	// Campus resources and gateway/tunnel connections bypass this proxy.
+	UpstreamProxy string
 }
 
 type Connection struct {
@@ -63,6 +67,10 @@ func Connect(ctx context.Context, options Options) (*Connection, error) {
 	underlay := options.UnderlayDialer
 	if underlay == nil {
 		underlay = &net.Dialer{}
+	}
+	upstream, err := newUpstreamDialer(options.UpstreamProxy, underlay.DialContext)
+	if err != nil {
+		return nil, err
 	}
 	var resolver *net.Resolver
 	if options.PublicDNS.IsValid() {
@@ -95,7 +103,9 @@ func Connect(ctx context.Context, options Options) (*Connection, error) {
 		return nil, err
 	}
 	transport := atrust.NewDataPlane(ctx, setup)
-	data := dataSession{stack: transport, router: newSessionRouter(transport, snapshot, underlay.DialContext, resolver), tunReady: resolver != nil}
+	router := newSessionRouter(transport, snapshot, underlay.DialContext, resolver)
+	router.upstream = upstream
+	data := dataSession{stack: transport, router: router, tunReady: resolver != nil}
 	c := joinPlanes(control, data)
 	if err := c.Err(); err != nil {
 		c.Close()

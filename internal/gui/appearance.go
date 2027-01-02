@@ -6,6 +6,7 @@ package gui
 
 import (
 	"embed"
+	"sync"
 	"time"
 
 	s "github.com/egoist/mygo/style"
@@ -48,12 +49,45 @@ func registerFonts() error {
 	return ui.RegisterFont(resource("fonts/Connect-Mono.ttf"), monoFamily)
 }
 
+var (
+	assetCacheMu sync.Mutex
+	svgCache     = map[string]*ui.SVG{}
+	imageCache   = map[string]ui.ImageSource{}
+)
+
 func glyph(name string) *ui.SVG {
+	assetCacheMu.Lock()
+	if icon, ok := svgCache[name]; ok {
+		assetCacheMu.Unlock()
+		return icon
+	}
+	assetCacheMu.Unlock()
 	icon, err := ui.ParseSVG(resource("icons/" + name + ".svg"))
 	if err != nil {
 		panic(err)
 	}
+	assetCacheMu.Lock()
+	svgCache[name] = icon
+	assetCacheMu.Unlock()
 	return icon
+}
+
+func skinImage(skin, name string) ui.ImageSource {
+	key := skin + "-" + name
+	assetCacheMu.Lock()
+	if src, ok := imageCache[key]; ok {
+		assetCacheMu.Unlock()
+		return src
+	}
+	assetCacheMu.Unlock()
+	src, err := ui.DecodeImage(resource("skin/" + key))
+	if err != nil {
+		panic(err)
+	}
+	assetCacheMu.Lock()
+	imageCache[key] = src
+	assetCacheMu.Unlock()
+	return src
 }
 
 func at(x, y, width, height float32) s.Attr {
@@ -69,6 +103,9 @@ func (w *sessionWindow) view() {
 		if dark {
 			skin, top, bottom, ink = "graphite", "#3e4144", "#2c2f32", "#f2f1e9"
 		}
+		ui.ToastViewport(func(v ui.Element) {
+			v.Style(s.Top(14), s.Bottom(s.Auto))
+		})
 		ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), centered, s.Font(bodyFamily), s.FontSize(14), s.TextColor(s.Hex(ink)), ui.GradientFill(ui.LinearGradient{From: s.Hex(top), To: s.Hex(bottom), Angle: 180})).Children(func() {
 			w.titleBar(dark)
 			ui.Box().Style(s.Width(homeWidth), s.Height(homeHeight)).Children(func() {
@@ -87,18 +124,15 @@ func (w *sessionWindow) view() {
 
 func (w *sessionWindow) home(skin string, c sheetColors) {
 	part := func(name string, box s.Attr) {
-		src, err := ui.DecodeImage(resource("skin/" + skin + "-" + name))
-		if err != nil {
-			panic(err)
-		}
+		src := skinImage(skin, name)
 		ui.Image(func() ui.ImageSource { return src }).Style(box)
 	}
 	part("screw.png", at(26, 44, 17, 17))
 	part("screw.png", at(309, 44, 17, 17))
 	ui.Row().Style(at(48, 30, 256, 44), centered, s.Gap(8)).Children(func() {
-		ui.DynamicOn(func() bool { return w.face.Get().status == "连接中" }, func(connecting bool) {
+		ui.DynamicOn(func() bool { return w.face.Get().status == "连接中" && !w.reduceMotion.Get() }, func(pulsing bool) {
 			var pulse s.Attr = s.Opacity(1)
-			if connecting {
+			if pulsing {
 				level := ui.Keyframes([]ui.Keyframe{{Value: 1}, {At: 1400 * time.Millisecond, Value: .48}}, ui.KeyframeOptions{Repeat: ui.RepeatForever, Alternate: true})
 				pulse = s.Dynamic(func() s.Attr { return s.Opacity(level.Get()) })
 			}
@@ -132,7 +166,14 @@ func (w *sessionWindow) home(skin string, c sheetColors) {
 	// Track end centers are (116, 46) and (202, 46) in the 306×92 artwork.
 	part("track.png", at(23, 118, 306, 92))
 	offset := ui.NewSignal(float32(0))
-	travel := ui.AnimateTo(func() float32 { return min(86, max(0, w.face.Get().travel+offset.Get())) }, ui.Animation{Duration: 140 * time.Millisecond})
+	rawTravel := func() float32 { return min(86, max(0, w.face.Get().travel+offset.Get())) }
+	animatedTravel := ui.AnimateTo(rawTravel, ui.Animation{Duration: 140 * time.Millisecond})
+	travel := func() float32 {
+		if w.reduceMotion.Get() {
+			return rawTravel()
+		}
+		return animatedTravel.Get()
+	}
 	var pressX, origin float32
 	var dragging bool
 	pointer := func(e ui.PointerEvent) {
@@ -173,8 +214,8 @@ func (w *sessionWindow) home(skin string, c sheetColors) {
 			w.toggle()
 		}
 	}).Children(func() {
-		part("thumb.png", s.Of(s.Dynamic(func() s.Attr { return at(2+travel.Get(), 3-5.0/3, 82, 80) }), s.GroupPressed(s.Y(2))))
-		ui.Box().Style(s.Dynamic(func() s.Attr { return at(8+travel.Get(), 8, 70, 70) }), s.Radius(35), s.GroupHover(s.Background(s.Hex("#ffcc8844")), s.Shadow(s.BoxShadow{Blur: 10, Color: s.Hex("#ff96385a")})), s.GroupPressed(s.Y(2), s.Background(s.Hex("#32180022"))))
+		part("thumb.png", s.Of(s.Dynamic(func() s.Attr { return at(2+travel(), 3-5.0/3, 82, 80) }), s.GroupPressed(s.Y(2))))
+		ui.Box().Style(s.Dynamic(func() s.Attr { return at(8+travel(), 8, 70, 70) }), s.Radius(35), s.GroupHover(s.Background(s.Hex("#ffcc8844")), s.Shadow(s.BoxShadow{Blur: 10, Color: s.Hex("#ff96385a")})), s.GroupPressed(s.Y(2), s.Background(s.Hex("#32180022"))))
 	})
 	part("mode.png", at(22, 250, 308, 58))
 	ui.ButtonBase().Label("网络模式").Style(
@@ -197,6 +238,6 @@ func (w *sessionWindow) home(skin string, c sheetColors) {
 			ui.Icon(glyph(name)).Style(s.Width(20), s.Height(20))
 		})
 	}
-	key(21, "logs", "连接记录", w.showLogs)
+	key(21, "logs", "连接诊断", w.showLogs)
 	key(287, "settings", "设置", func() { w.page.Set("设置") })
 }

@@ -24,6 +24,7 @@ type Router struct {
 	stack     vpnDialer
 	policy    policySnapshot
 	direct    func(context.Context, string, string) (net.Conn, error)
+	upstream  func(context.Context, string, string) (net.Conn, error)
 	gateways  []gatewayDNS
 	campusDNS []gatewayDNS
 	system    *net.Resolver

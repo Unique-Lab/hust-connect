@@ -254,3 +254,126 @@ func TestClaimUsesOnlyProxyConfigDir(t *testing.T) {
 		t.Fatal("proxy claim touched the session directory", err)
 	}
 }
+
+type fakeKDEBackend struct {
+	kdeProxy
+	values map[string]value
+	writes []string
+}
+
+func (b *fakeKDEBackend) Read(_ context.Context, key string) (value, error) {
+	return b.values[key], nil
+}
+
+func (b *fakeKDEBackend) Write(ctx context.Context, entry change, _ bool) error {
+	if err := verify(ctx, b, entry.Key, entry.Before); err != nil {
+		return err
+	}
+	b.writes = append(b.writes, entry.Key)
+	b.values[entry.Key] = entry.After
+	return nil
+}
+
+func (*fakeKDEBackend) Notify(context.Context) error { return nil }
+
+func TestLinuxKDESupersededJournalRecovery(t *testing.T) {
+	endpoint := netip.MustParseAddrPort("127.0.0.1:1081")
+	t.Run("clash turned on then off", func(t *testing.T) {
+		b := &fakeKDEBackend{kdeProxy: kdeProxy{file: "/tmp/kioslaverc"}, values: map[string]value{}}
+		path := filepath.Join(t.TempDir(), "system-proxy.json")
+		txn := &Transaction{backend: b, path: path, unlock: func() {}}
+		if err := txn.Apply(t.Context(), endpoint); err != nil {
+			t.Fatal(err)
+		}
+		writesBefore := len(b.writes)
+		// Clash sets its own endpoint and later disables system proxy.
+		b.values["httpProxy"] = value{true, "http://127.0.0.1:7890"}
+		b.values["httpsProxy"] = value{true, "http://127.0.0.1:7890"}
+		b.values["ProxyType"] = value{true, "0"}
+		if err := txn.Rollback(); err != nil {
+			t.Fatalf("expected stale journal to retire cleanly, got %v", err)
+		}
+		if len(b.writes) != writesBefore || b.values["httpProxy"].Text != "http://127.0.0.1:7890" {
+			t.Fatalf("recovery overwrote external proxy settings: writes=%v values=%+v", b.writes[writesBefore:], b.values)
+		}
+		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("stale journal was not removed: %v", err)
+		}
+		if err := txn.Apply(t.Context(), endpoint); err != nil {
+			t.Fatalf("reconnect after external toggle failed: %v", err)
+		}
+	})
+
+	t.Run("clash still active", func(t *testing.T) {
+		b := &fakeKDEBackend{kdeProxy: kdeProxy{file: "/tmp/kioslaverc"}, values: map[string]value{}}
+		path := filepath.Join(t.TempDir(), "system-proxy.json")
+		txn := &Transaction{backend: b, path: path, unlock: func() {}}
+		if err := txn.Apply(t.Context(), endpoint); err != nil {
+			t.Fatal(err)
+		}
+		writesBefore := len(b.writes)
+		b.values["httpProxy"] = value{true, "http://127.0.0.1:7890"}
+		b.values["httpsProxy"] = value{true, "http://127.0.0.1:7890"}
+		if err := txn.Rollback(); err != nil {
+			t.Fatalf("expected superseded journal to retire cleanly, got %v", err)
+		}
+		if len(b.writes) != writesBefore {
+			t.Fatalf("recovery overwrote active Clash settings: %v", b.writes[writesBefore:])
+		}
+		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("stale journal was not removed: %v", err)
+		}
+	})
+
+	t.Run("partial ownership still conflicts", func(t *testing.T) {
+		b := &fakeKDEBackend{kdeProxy: kdeProxy{file: "/tmp/kioslaverc"}, values: map[string]value{}}
+		path := filepath.Join(t.TempDir(), "system-proxy.json")
+		txn := &Transaction{backend: b, path: path, unlock: func() {}}
+		if err := txn.Apply(t.Context(), endpoint); err != nil {
+			t.Fatal(err)
+		}
+		b.values["httpsProxy"] = value{true, "http://127.0.0.1:7890"}
+		if err := txn.Rollback(); !errors.Is(err, ErrConflict) {
+			t.Fatalf("expected conflict on partial ownership, got %v", err)
+		}
+		if _, err := os.Stat(path); err != nil {
+			t.Fatalf("journal should be preserved on partial ownership: %v", err)
+		}
+	})
+}
+
+func TestLinuxGNOMEGroupSuperseded(t *testing.T) {
+	var b gnomeProxy
+	plan := b.Plan("127.0.0.1", "1081")
+	after := map[string]value{}
+	for _, entry := range plan {
+		after[entry.Key] = entry.After
+	}
+	// Disabled mode -> superseded.
+	off := mapsCopy(after)
+	off["mode"] = value{true, "'none'"}
+	if !b.groupSuperseded(plan, off) {
+		t.Fatal("disabled GNOME proxy should be superseded")
+	}
+	// Both endpoints replaced -> superseded.
+	clash := mapsCopy(after)
+	clash["http/port"] = value{true, "7890"}
+	clash["https/port"] = value{true, "7890"}
+	if !b.groupSuperseded(plan, clash) {
+		t.Fatal("fully replaced GNOME proxy should be superseded")
+	}
+	// Partial ownership -> NOT superseded.
+	partial := mapsCopy(after)
+	partial["https/port"] = value{true, "7890"}
+	if b.groupSuperseded(plan, partial) {
+		t.Fatal("partially owned GNOME proxy must not be superseded")
+	}
+}
+
+func mapsCopy(src map[string]value) map[string]value {
+	dst := make(map[string]value, len(src))
+	for k, v := range src {
+		dst[k] = v
+	}
+	return dst
+}

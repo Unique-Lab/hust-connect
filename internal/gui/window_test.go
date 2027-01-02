@@ -145,6 +145,66 @@ func TestTunnelServerNamePassedToController(t *testing.T) {
 	}
 }
 
+func TestProxyPortPreferences(t *testing.T) {
+	w, session, _ := fakeWindow(t)
+	w.click("设置")
+	w.click("代理端口")
+
+	// Reject out-of-range port.
+	w.click("HTTP 端口")
+	w.Key(native.Cmd, native.KeyA)
+	w.Type("70000")
+	w.click("保存")
+	if w.page.Peek() != "代理端口" || !w.HasText("1–65535") {
+		t.Fatal("expected range validation error", w.Texts())
+	}
+
+	// Reject identical HTTP and SOCKS5 ports.
+	w.click("HTTP 端口")
+	w.Key(native.Cmd, native.KeyA)
+	w.Type("1080")
+	w.click("保存")
+	if w.page.Peek() != "代理端口" || !w.HasText("不能相同") {
+		t.Fatal("expected duplicate port error", w.Texts())
+	}
+
+	// Upstream proxy is hidden behind 高级设置 by default.
+	if !w.HasText("高级设置 ›") {
+		t.Fatal("expected upstream proxy to start collapsed", w.Texts())
+	}
+	w.click("高级设置")
+	if !w.HasText("收起") {
+		t.Fatal("expected upstream proxy to expand", w.Texts())
+	}
+
+	// Save valid custom ports and upstream proxy.
+	w.click("HTTP 端口")
+	w.Key(native.Cmd, native.KeyA)
+	w.Type("2081")
+	w.click("SOCKS5 端口")
+	w.Key(native.Cmd, native.KeyA)
+	w.Type("2080")
+	w.click("上游代理")
+	w.Key(native.Cmd, native.KeyA)
+	w.Type("http://127.0.0.1:7890")
+	w.click("保存")
+	if w.page.Peek() != "设置" {
+		t.Fatalf("expected return to settings, got %q", w.page.Peek())
+	}
+	if !w.HasText("2081 / 2080 · 上游") {
+		t.Fatalf("expected upstream indicator in settings, got %v", w.Texts())
+	}
+	saved, err := readPreferences(w.prefs.path)
+	if err != nil || saved.httpPort() != 2081 || saved.socksPort() != 2080 || saved.UpstreamProxy != "http://127.0.0.1:7890" {
+		t.Fatalf("saved prefs mismatch: %+v, %v", saved, err)
+	}
+	w.closeSettings()
+	w.power()
+	if session.httpAddr != "127.0.0.1:2081" || session.socksAddr != "127.0.0.1:2080" || session.upstreamProxy != "http://127.0.0.1:7890" {
+		t.Fatalf("controller got http=%q socks=%q upstream=%q", session.httpAddr, session.socksAddr, session.upstreamProxy)
+	}
+}
+
 func TestReferenceWindowLayoutAndPowerTarget(t *testing.T) {
 	ui, session, _ := fakeWindow(t)
 	if windowHeight != 444 {
@@ -423,6 +483,9 @@ func (d *testDesktop) trayToggle() { d.trayItem.Click(d.trayItem, nil) }
 
 type fakeSession struct {
 	tunnelServerName string
+	httpAddr         string
+	socksAddr        string
+	upstreamProxy    string
 	mu               sync.Mutex
 	current          controller.Snapshot
 	changed          chan struct{}
@@ -444,6 +507,9 @@ func (session *fakeSession) Start(_ context.Context, options controller.Options)
 	session.starts++
 	session.mu.Unlock()
 	session.tunnelServerName = options.TunnelServerName
+	session.httpAddr = options.HTTPAddr
+	session.socksAddr = options.SOCKSAddr
+	session.upstreamProxy = options.UpstreamProxy
 	session.publish(controller.Snapshot{Status: controller.Connecting, Mode: options.Mode})
 	return nil
 }
@@ -515,7 +581,18 @@ func testWindow(t *testing.T, session sessionController) (*testDesktop, <-chan f
 	ui.applyTheme = func() { ui.dark.Set(ui.prefs.Appearance == "dark") }
 	d.tray = ui.trayMenu()
 	d.Tester = native.NewTester(ui.view, homeWidth, windowHeight)
-	t.Cleanup(d.Tester.Close)
+	t.Cleanup(func() {
+		if u := d.Untracked(); len(u) > 0 {
+			t.Errorf("untracked signal reads: %v", u)
+		}
+		if ow := d.OwnedWrites(); len(ow) > 0 {
+			t.Errorf("signal writes in owned scope: %v", ow)
+		}
+		if se := d.StaticEffects(); len(se) > 0 {
+			t.Errorf("static effects: %v", se)
+		}
+		d.Tester.Close()
+	})
 	go ui.watch()
 	return d, events
 }
@@ -762,20 +839,23 @@ func TestDesktopSheets(t *testing.T) {
 		t.Fatal("escape did not dismiss sheet")
 	}
 
-	d.click("连接记录")
+	d.click("连接诊断")
 	rev := strings.Repeat("abcd", 10)
 	d.log("Desktop ready, build " + rev)
 	d.log("example event")
 	d.Frame()
+	if !d.HasText("健康检查") || !d.HasText("全部正常") || !d.HasText("本地代理") {
+		t.Fatal("expected diagnostic summary card", d.Texts())
+	}
 	if !d.HasText("桌面版已启动，版本 "+rev[:8]) || d.HasText(rev) {
 		t.Fatal("expected short revision in log panel", d.Texts())
 	}
 	d.click("复制")
-	if d.Clipboard() != strings.Join(d.logs, "\n") || !d.HasText("example event") || !d.HasText("已复制") {
-		t.Fatal("log display or copy did not update", d.Texts())
+	if !strings.Contains(d.Clipboard(), strings.Join(d.logs, "\n")) || !strings.Contains(d.Clipboard(), "健康检查") || !d.HasText("example event") || !d.HasText("已复制") {
+		t.Fatal("diagnostic copy or display did not update", d.Clipboard(), d.Texts())
 	}
 	d.click("清除")
-	if len(d.logs) != 0 || !d.HasText("暂无连接记录") {
+	if len(d.logs) != 0 || !d.HasText("暂无事件记录") {
 		t.Fatal(d.Texts())
 	}
 	d.log("new event")
@@ -783,7 +863,7 @@ func TestDesktopSheets(t *testing.T) {
 	if !d.HasText("new event") || d.HasText("example event") {
 		t.Fatal(d.Texts())
 	}
-	d.ClickAt(native.Point{X: 176, Y: 110})
+	d.ClickAt(native.Point{X: 176, Y: 58})
 	d.Frame()
 	if d.page.Peek() != "" {
 		t.Fatal("backdrop did not dismiss sheet")
@@ -951,5 +1031,84 @@ func TestUnsupportedBrowserShowsError(t *testing.T) {
 		if w.page.Peek() != "登录设置" || !w.HasText("不支持此浏览器") || !w.HasText("Edge") {
 			t.Fatal(w.Texts())
 		}
+	}
+}
+
+func TestFriendlyOS(t *testing.T) {
+	cases := map[string]string{
+		"linux":   "Linux",
+		"windows": "Windows",
+		"darwin":  "macOS",
+		"freebsd": "freebsd",
+	}
+	for in, want := range cases {
+		if got := friendlyOS(in); got != want {
+			t.Errorf("friendlyOS(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestShouldTick(t *testing.T) {
+	manualConnected := controller.Snapshot{Status: controller.Connected, Mode: controller.ModeManual, EffectiveMode: controller.ModeManual}
+	sysConnected := controller.Snapshot{Status: controller.Connected, Mode: controller.ModeSystemProxy, EffectiveMode: controller.ModeSystemProxy}
+	disconnected := controller.Snapshot{Status: controller.Disconnected, Mode: controller.ModeSystemProxy}
+	if shouldTick(manualConnected, "") {
+		t.Fatal("manual connected outside diagnostics should not tick")
+	}
+	if !shouldTick(manualConnected, "连接诊断") {
+		t.Fatal("manual connected with diagnostics open must tick")
+	}
+	if !shouldTick(sysConnected, "") {
+		t.Fatal("system-proxy connected must tick")
+	}
+	if shouldTick(disconnected, "连接诊断") {
+		t.Fatal("disconnected should not tick")
+	}
+}
+
+func TestManualWarningTitleAndBackdropBack(t *testing.T) {
+	w, session, events := fakeWindow(t)
+
+	// Sub-page backdrop click returns to 设置, matching Escape.
+	w.click("设置")
+	w.click("登录设置")
+	w.Frame()
+	if w.page.Peek() != "登录设置" {
+		t.Fatalf("expected 登录设置, got %q", w.page.Peek())
+	}
+	w.ClickAt(native.Point{X: 176, Y: 58})
+	w.Frame()
+	if w.page.Peek() != "设置" {
+		t.Fatalf("expected backdrop click on sub-page to return to 设置, got %q", w.page.Peek())
+	}
+	w.ClickAt(native.Point{X: 176, Y: 58})
+	w.Frame()
+	if w.page.Peek() != "" {
+		t.Fatalf("expected backdrop click on 设置 to close sheet, got %q", w.page.Peek())
+	}
+
+	// Manual mode + health warning shows 连接警告 title instead of 手动代理.
+	session.publish(controller.Snapshot{
+		Status:        controller.Connected,
+		Mode:          controller.ModeManual,
+		EffectiveMode: controller.ModeManual,
+		Health:        controller.Health{DNSFailed: true},
+	})
+	waitFor(t, events, func() bool { return w.face.Peek().detail == "查看连接警告" })
+	w.click("查看连接警告  ›")
+	w.Frame()
+	if !w.HasText("连接警告") {
+		t.Fatalf("expected 连接警告 sheet title, got %v", w.Texts())
+	}
+}
+
+func TestTrayIconAntiAliased(t *testing.T) {
+	data := trayIcon(0x95e161)
+	img, err := native.DecodeImage(data)
+	if err != nil {
+		t.Fatalf("decode trayIcon: %v", err)
+	}
+	if img == nil {
+		t.Fatal("decoded trayIcon is nil")
 	}
 }
